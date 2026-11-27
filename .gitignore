@@ -13,3 +13,7 @@ npm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# e2e（Playwright 浏览器缓存与截图产物）
+.pw-browsers/
+e2e/artifacts/

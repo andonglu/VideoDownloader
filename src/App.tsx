@@ -14,6 +14,11 @@ import {
   type TabVideosUpdatedMessage,
 } from "./types/video";
 
+import type {
+  HlsFetchResult,
+  TabHlsUpdatedMessage,
+} from "./types/hls";
+
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
   unknown: 1,
@@ -31,6 +36,11 @@ export default function App() {
   const [currentTabId, setCurrentTabId] =
     useState<number | null>(null);
 
+  // 按 M3U8 URL 保存解析结果
+  const [hlsResults, setHlsResults] = useState<
+    Map<string, HlsFetchResult>
+  >(() => new Map());
+
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
 
@@ -43,6 +53,32 @@ export default function App() {
       setVideos(list);
       setPageUrl(response.pageUrl);
       setStatus(null);
+    },
+    []
+  );
+
+  // 合并后台返回的 HLS 缓存
+  const applyHlsResults = useCallback(
+    (results: HlsFetchResult[]) => {
+      setHlsResults((old) => {
+        const next = new Map(old);
+        for (const result of results) {
+          next.set(result.url, result);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // 合并单条 HLS 更新
+  const applyHlsResult = useCallback(
+    (result: HlsFetchResult) => {
+      setHlsResults((old) => {
+        const next = new Map(old);
+        next.set(result.url, result);
+        return next;
+      });
     },
     []
   );
@@ -65,6 +101,7 @@ export default function App() {
       if (currentTabId !== tab.id) {
         sizeRequested.current.clear();
         setVideos([]);
+        setHlsResults(new Map());
         setCurrentTabId(tab.id);
       }
 
@@ -77,6 +114,18 @@ export default function App() {
 
       if (response?.type === "VIDEOS_FOUND") {
         applyResponse(response);
+
+        // 获取当前 Tab 已缓存的 HLS 解析结果
+        const hlsResponse = await chrome.runtime.sendMessage({
+          type: "GET_TAB_HLS_INFO",
+          tabId: tab.id,
+        }) as {
+          results?: HlsFetchResult[];
+        };
+
+        if (Array.isArray(hlsResponse?.results)) {
+          applyHlsResults(hlsResponse.results);
+        }
       } else {
         setStatus("当前页面暂未返回检测结果");
       }
@@ -84,7 +133,7 @@ export default function App() {
       setVideos([]);
       setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
     }
-  }, [applyResponse, currentTabId]);
+  }, [applyResponse, applyHlsResults, currentTabId]);
 
   // 初始化
   useEffect(() => {
@@ -113,6 +162,30 @@ export default function App() {
       chrome.runtime.onMessage.removeListener(listener);
     };
   }, [currentTabId, applyResponse]);
+
+  // 监听 Background 推送的 HLS 解析结果
+  useEffect(() => {
+    const listener = (
+      message: TabHlsUpdatedMessage
+    ) => {
+      if (message?.type !== "TAB_HLS_UPDATED") {
+        return;
+      }
+
+      // 只接收当前 Tab 的数据
+      if (message.tabId !== currentTabId) {
+        return;
+      }
+
+      applyHlsResult(message.result);
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [currentTabId, applyHlsResult]);
 
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
@@ -231,12 +304,13 @@ export default function App() {
 
       <VideoList
         videos={videos}
+        hlsResults={hlsResults}
         downloadingId={downloadingId}
         onDownload={handleDownload}
       />
 
       <footer className="app-footer">
-        V0.1.1 · MP4 / WebM · 实时检测
+        V0.2.1 · MP4 / WebM / HLS · 实时检测
       </footer>
     </div>
   );

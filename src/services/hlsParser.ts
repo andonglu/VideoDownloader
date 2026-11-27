@@ -308,9 +308,9 @@ function parseVariant(
     1
   );
 
-  const averageBandwidth = attributes.AVERAGE_BANDWIDTH
+  const averageBandwidth = attributes["AVERAGE-BANDWIDTH"]
     ? parseInteger(
-        attributes.AVERAGE_BANDWIDTH,
+        attributes["AVERAGE-BANDWIDTH"],
         "AVERAGE-BANDWIDTH",
         1
       )

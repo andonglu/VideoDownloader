@@ -1,14 +1,17 @@
 import { VideoCard } from "./VideoCard";
 import type { DetectedVideo } from "../types/video";
+import type { HlsFetchResult } from "../types/hls";
 
 interface Props {
   videos: DetectedVideo[];
+  hlsResults: Map<string, HlsFetchResult>;
   downloadingId: string | null;
   onDownload: (video: DetectedVideo) => void;
 }
 
 export function VideoList({
   videos,
+  hlsResults,
   downloadingId,
   onDownload,
 }: Props) {
@@ -28,6 +31,11 @@ export function VideoList({
         <VideoCard
           key={video.id}
           video={video}
+          hlsResult={
+            video.kind === "hls"
+              ? hlsResults.get(video.url)
+              : undefined
+          }
           downloading={downloadingId === video.id}
           onDownload={onDownload}
         />

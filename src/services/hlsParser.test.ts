@@ -31,7 +31,7 @@ describe("HLS Master Playlist", () => {
   it("解析多清晰度和相对 URI", () => {
     const content = `#EXTM3U
 #EXT-X-VERSION:3
-#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720,CODECS="avc1.640028,mp4a.40.2"
+#EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="avc1.640028,mp4a.40.2"
 720p/index.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=640000,RESOLUTION=640x360
 ../360p/index.m3u8
@@ -51,6 +51,12 @@ describe("HLS Master Playlist", () => {
     );
 
     expect(result.variants[0].bandwidth).toBe(1280000);
+
+    expect(result.variants[0].averageBandwidth).toBe(
+      1200000
+    );
+
+    expect(result.variants[1].averageBandwidth).toBeUndefined();
 
     expect(result.variants[0].resolution).toEqual({
       width: 1280,

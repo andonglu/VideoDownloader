@@ -1,10 +1,15 @@
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize } from "../types/video";
+import type {
+  HlsFetchResult,
+  HlsPlaylist,
+} from "../types/hls";
 
 interface Props {
   video: DetectedVideo;
   downloading: boolean;
   onDownload: (video: DetectedVideo) => void;
+  hlsResult?: HlsFetchResult;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -28,10 +33,259 @@ const KIND_LABEL: Record<DetectedVideo["kind"], string> = {
   unknown: "未知类型",
 };
 
+function formatBandwidth(value?: number): string {
+  if (
+    value === undefined ||
+    !Number.isFinite(value) ||
+    value <= 0
+  ) {
+    return "未知";
+  }
+
+  return `${(value / 1_000_000).toFixed(2)} Mbps`;
+}
+
+function formatPlaylistDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return "未知";
+  }
+
+  const minutes = Math.floor(seconds / 60);
+  const remaining = (seconds % 60).toFixed(1);
+
+  return minutes > 0
+    ? `${minutes} 分 ${remaining} 秒`
+    : `${remaining} 秒`;
+}
+
+function HlsDetails({
+  result,
+}: {
+  result?: HlsFetchResult;
+}) {
+  if (!result) {
+    return (
+      <div className="hls-panel">
+        <div className="hls-status">
+          正在获取 M3U8 播放列表…
+        </div>
+      </div>
+    );
+  }
+
+  if (!result.ok || !result.playlist) {
+    return (
+      <div className="hls-panel hls-error">
+        <div className="hls-section-title">
+          M3U8 解析失败
+        </div>
+        <div>
+          HTTP 状态：{result.httpStatus ?? "未知"}
+        </div>
+        <div className="hls-error-text">
+          {result.error ?? "未知错误"}
+        </div>
+      </div>
+    );
+  }
+
+  const playlist = result.playlist;
+
+  return (
+    <div className="hls-panel">
+      {playlist.type === "master" ? (
+        <MasterDetails playlist={playlist} />
+      ) : (
+        <MediaDetails playlist={playlist} />
+      )}
+    </div>
+  );
+}
+
+function MasterDetails({
+  playlist,
+}: {
+  playlist: Extract<HlsPlaylist, { type: "master" }>;
+}) {
+  const audioTracks = playlist.renditions.filter(
+    (item) => item.type === "AUDIO"
+  );
+
+  return (
+    <>
+      <div className="hls-section-title">
+        主播放列表 · Master Playlist
+      </div>
+
+      <div className="hls-section-label">
+        可用清晰度（{playlist.variants.length}）
+      </div>
+
+      {playlist.variants.length === 0 ? (
+        <div className="hls-empty">
+          未发现视频清晰度信息
+        </div>
+      ) : (
+        <div className="hls-variants">
+          {playlist.variants.map((variant, index) => {
+            const resolution = variant.resolution
+              ? `${variant.resolution.width}×${variant.resolution.height}`
+              : "分辨率未知";
+
+            return (
+              <div
+                className="hls-variant"
+                key={`${variant.uri}-${index}`}
+              >
+                <div className="hls-variant-top">
+                  <strong>
+                    {variant.name ?? resolution}
+                  </strong>
+                  <span>{resolution}</span>
+                </div>
+
+                <div className="hls-variant-meta">
+                  峰值带宽：{formatBandwidth(variant.bandwidth)}
+                </div>
+
+                {variant.averageBandwidth !== undefined && (
+                  <div className="hls-variant-meta">
+                    平均带宽：
+                    {formatBandwidth(variant.averageBandwidth)}
+                  </div>
+                )}
+
+                {variant.frameRate !== undefined && (
+                  <div className="hls-variant-meta">
+                    帧率：{variant.frameRate} FPS
+                  </div>
+                )}
+
+                {variant.codecs && (
+                  <div className="hls-codecs">
+                    编码：{variant.codecs}
+                  </div>
+                )}
+
+                {variant.audioGroup && (
+                  <div className="hls-variant-meta">
+                    音轨组：{variant.audioGroup}
+                  </div>
+                )}
+
+                {variant.iframeOnly && (
+                  <div className="hls-variant-meta">
+                    I-Frame 预览变体
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="hls-section-label">
+        音轨（{audioTracks.length}）
+      </div>
+
+      {audioTracks.length === 0 ? (
+        <div className="hls-empty">
+          未声明独立音轨，音频可能封装在视频变体中。
+        </div>
+      ) : (
+        audioTracks.map((track, index) => (
+          <div
+            className="hls-audio"
+            key={`${track.groupId}-${track.name}-${index}`}
+          >
+            <strong>{track.name}</strong>
+            {track.language && <span>{track.language}</span>}
+            {track.isDefault && (
+              <span className="hls-tag">默认</span>
+            )}
+            {track.autoselect && (
+              <span className="hls-tag">自动选择</span>
+            )}
+          </div>
+        ))
+      )}
+
+      <div className="hls-variant-meta">
+        播放列表版本：{playlist.version ?? "未知"}
+      </div>
+    </>
+  );
+}
+
+function MediaDetails({
+  playlist,
+}: {
+  playlist: Extract<HlsPlaylist, { type: "media" }>;
+}) {
+  const totalDuration = playlist.segments.reduce(
+    (sum, segment) => sum + segment.duration,
+    0
+  );
+
+  let status: string;
+  if (playlist.playlistType === "VOD") {
+    status = "VOD · 点播";
+  } else if (playlist.playlistType === "EVENT") {
+    status = playlist.endList
+      ? "EVENT · 已结束"
+      : "EVENT · 动态列表";
+  } else if (playlist.endList) {
+    status = "VOD · 已结束";
+  } else {
+    status = "动态列表 · 可能为直播";
+  }
+
+  return (
+    <>
+      <div className="hls-section-title">
+        媒体播放列表 · Media Playlist
+      </div>
+
+      <div className="hls-media-status">{status}</div>
+
+      <div className="hls-media-grid">
+        <div>
+          <strong>{playlist.segments.length}</strong>
+          <span>分片数量</span>
+        </div>
+        <div>
+          <strong>
+            {formatPlaylistDuration(totalDuration)}
+          </strong>
+          <span>累计时长</span>
+        </div>
+        <div>
+          <strong>
+            {playlist.targetDuration ?? "未知"}
+          </strong>
+          <span>目标分片时长（秒）</span>
+        </div>
+        <div>
+          <strong>{playlist.mediaSequence}</strong>
+          <span>起始序列号</span>
+        </div>
+      </div>
+
+      <div className="hls-variant-meta">
+        播放列表类型：{playlist.playlistType ?? "未声明"}
+      </div>
+      <div className="hls-variant-meta">
+        ENDLIST：{playlist.endList ? "是" : "否"}
+      </div>
+    </>
+  );
+}
+
 export function VideoCard({
   video,
   downloading,
   onDownload,
+  hlsResult,
 }: Props) {
   const res =
     video.width && video.height
@@ -95,6 +349,10 @@ export function VideoCard({
       <div className="video-source">
         来源：{sourceLabel}
       </div>
+
+      {video.kind === "hls" && (
+        <HlsDetails result={hlsResult} />
+      )}
 
       <div className="video-url" title={video.url}>
         {video.url}

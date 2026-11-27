@@ -222,3 +222,147 @@ body {
   font-size: 11px;
   color: #8c959f;
 }
+
+/* HLS 信息区域 */
+.hls-panel {
+  margin: 9px 0;
+  padding: 9px;
+  border-radius: 7px;
+  background: #f6f8fa;
+  border: 1px solid #d8dee4;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.hls-section-title {
+  font-weight: 600;
+  color: #0969da;
+  margin-bottom: 9px;
+}
+
+.hls-section-label {
+  font-weight: 600;
+  margin: 10px 0 6px;
+  color: #24292f;
+}
+
+.hls-variants {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hls-variant {
+  background: #fff;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.hls-variant-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.hls-variant-top strong {
+  color: #24292f;
+}
+
+.hls-variant-top span {
+  color: #0969da;
+  font-weight: 600;
+}
+
+.hls-variant-meta {
+  color: #57606a;
+  font-size: 11px;
+  margin-top: 4px;
+}
+
+.hls-codecs {
+  color: #57606a;
+  font-size: 11px;
+  margin-top: 5px;
+  word-break: break-all;
+}
+
+.hls-audio {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0;
+  border-bottom: 1px solid #eaeef2;
+}
+
+.hls-audio span {
+  color: #57606a;
+  font-size: 11px;
+}
+
+.hls-tag {
+  background: #ddf4ff;
+  color: #0969da !important;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
+.hls-empty {
+  color: #8c959f;
+  font-size: 11px;
+  padding: 5px 0;
+}
+
+.hls-media-status {
+  color: #1a7f37;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.hls-media-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px;
+}
+
+.hls-media-grid > div {
+  background: #fff;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hls-media-grid strong {
+  color: #24292f;
+  font-size: 14px;
+}
+
+.hls-media-grid span {
+  color: #8c959f;
+  font-size: 11px;
+}
+
+.hls-error {
+  background: #fff1f0;
+  border-color: #ffccc7;
+}
+
+.hls-error .hls-section-title {
+  color: #cf222e;
+}
+
+.hls-error-text {
+  color: #cf222e;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+
+.hls-status {
+  color: #57606a;
+  font-size: 12px;
+}
