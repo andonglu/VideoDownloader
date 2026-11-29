@@ -6,7 +6,8 @@
  *
  * 本文件负责：获取播放列表 → 规划分片 → 并发下载 → 上报进度，
  * 以及暂停 / 继续 / 取消 / 失败重试的状态管理。
- * 合并与落盘由后续版本处理。
+ * 已下载分片通过 hlsStorage 持久化到 IndexedDB；
+ * 合并与文件落盘由后续版本处理。
  */
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { pickAutoVariant } from "./services/hlsSelection";
@@ -18,7 +19,15 @@ import {
   downloadSegments,
   type SegmentDownloadResult,
 } from "./services/hlsDownloader";
-import type { HlsDownloadTask } from "./types/download";
+import {
+  deleteTaskData,
+  putTask,
+  saveSegments,
+} from "./services/hlsStorage";
+import type {
+  HlsDownloadTask,
+  StoredHlsSegment,
+} from "./types/download";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -194,6 +203,80 @@ async function resolveMediaPlaylist(
 }
 
 /**
+ * 把已成功下载的分片写入 IndexedDB。
+ *
+ * 同一 [taskId, type, index] 会被覆盖，因此重复执行是幂等的；
+ * 续传或重试后再次调用不会产生重复记录。
+ */
+async function persistSegments(
+  runtime: TaskRuntime
+): Promise<void> {
+  const downloadedAt = Date.now();
+  const stored: StoredHlsSegment[] = [];
+
+  if (runtime.init?.ok && runtime.init.blob) {
+    stored.push({
+      taskId: runtime.taskId,
+      type: "init",
+      index: 0,
+      uri: runtime.plan.init?.uri ?? runtime.playlistUrl,
+      blob: runtime.init.blob,
+      size: runtime.init.bytes,
+      downloadedAt,
+    });
+  }
+
+  runtime.plan.segments.forEach((fragment, index) => {
+    const result = runtime.results[index];
+
+    if (!result?.ok || !result.blob) return;
+
+    stored.push({
+      taskId: runtime.taskId,
+      type: "media",
+      index,
+      uri: fragment.uri,
+      blob: result.blob,
+      size: result.bytes,
+      downloadedAt,
+    });
+  });
+
+  await saveSegments(stored);
+}
+
+/**
+ * 先持久化分片，再写入任务摘要。
+ *
+ * 顺序很关键：只有分片确实写入 IndexedDB 之后，任务摘要才会
+ * 记录为已完成，避免出现「任务状态显示完成、分片却还没落库」
+ * 的不一致。
+ */
+async function persistTask(
+  runtime: TaskRuntime,
+  stats: {
+    completed: number;
+    failed: number;
+    bytes: number;
+  }
+): Promise<void> {
+  await persistSegments(runtime);
+
+  const task = tasks.get(runtime.taskId);
+  const now = Date.now();
+
+  await putTask({
+    taskId: runtime.taskId,
+    format: runtime.plan.init ? "fmp4" : "ts",
+    totalSegments: runtime.plan.segments.length,
+    completedSegments: stats.completed,
+    totalBytes: stats.bytes,
+    createdAt: task?.startedAt ?? now,
+    updatedAt: now,
+  });
+}
+
+/**
  * 执行（或续传）一个任务：
  * 1. 初始化段（EXT-X-MAP）必须先于媒体分片下载；
  * 2. 并发下载媒体分片，跳过已成功的分片；
@@ -281,6 +364,20 @@ async function execute(runtime: TaskRuntime): Promise<void> {
           sum + (result.ok ? result.bytes : 0),
         0
       );
+
+    // 先把分片落到 IndexedDB，成功后再标记最终状态
+    try {
+      await persistTask(runtime, {
+        completed,
+        failed: failedCount,
+        bytes,
+      });
+    } catch (error) {
+      console.warn("分片持久化失败：", error);
+    }
+
+    // 持久化期间可能被暂停 / 取消，此时交回旧流程处理
+    if (!alive()) return;
 
     runtime.state = "idle";
     runtime.controller = null;
@@ -452,6 +549,11 @@ function cancelTask(taskId: string): {
   update(taskId, {
     status: "canceled",
     error: undefined,
+  });
+
+  // 取消即清理该任务在 IndexedDB 中的分片与摘要
+  void deleteTaskData(taskId).catch((error) => {
+    console.warn("清理分片存储失败：", error);
   });
 
   return { ok: true };

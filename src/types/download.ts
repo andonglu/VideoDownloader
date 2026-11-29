@@ -74,3 +74,59 @@ export interface HlsDownloadControlMessage {
   taskId: string;
   tabId: number;
 }
+
+/** 分片类型：初始化段（EXT-X-MAP）或媒体分片 */
+export type StoredHlsSegmentType = "init" | "media";
+
+/**
+ * 已持久化到 IndexedDB 的分片。
+ *
+ * 主键为 [taskId, type, index]，因此同一任务的同一分片重复写入
+ * 只会覆盖、不会产生重复记录。
+ */
+export interface StoredHlsSegment {
+  /** 所属任务 ID */
+  taskId: string;
+
+  /** 分片类型 */
+  type: StoredHlsSegmentType;
+
+  /** 分片序号：媒体分片为播放顺序下标，初始化段固定为 0 */
+  index: number;
+
+  /** 分片地址 */
+  uri: string;
+
+  /** 分片内容 */
+  blob: Blob;
+
+  /** 分片字节数 */
+  size: number;
+
+  /** 写入时间 */
+  downloadedAt: number;
+}
+
+/** 已持久化到 IndexedDB 的任务摘要 */
+export interface HlsStorageTask {
+  /** 任务 ID */
+  taskId: string;
+
+  /** 媒体容器格式：存在初始化段即为 fmp4，否则为 ts */
+  format: "ts" | "fmp4";
+
+  /** 分片总数 */
+  totalSegments: number;
+
+  /** 已成功下载并持久化的分片数 */
+  completedSegments: number;
+
+  /** 已持久化的分片字节总数 */
+  totalBytes: number;
+
+  /** 创建时间 */
+  createdAt: number;
+
+  /** 最近更新时间 */
+  updatedAt: number;
+}

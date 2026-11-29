@@ -1,0 +1,273 @@
+/**
+ * HLS 分片持久化存储（IndexedDB）。
+ *
+ * 职责：把已经下载成功的分片与任务摘要落到 IndexedDB，
+ * 使分片不再只存在于内存中，并可在 Popup 关闭、扩展重载后重新读取。
+ *
+ * 不负责：网络请求、分片合并、文件落盘。
+ */
+import type {
+  HlsStorageTask,
+  StoredHlsSegment,
+} from "../types/download";
+
+const DB_NAME = "video-downloader-hls";
+const DB_VERSION = 1;
+const TASK_STORE = "tasks";
+const SEGMENT_STORE = "segments";
+const TASK_ID_INDEX = "taskId";
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDatabase(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+    request.onupgradeneeded = () => {
+      const db = request.result;
+
+      if (!db.objectStoreNames.contains(TASK_STORE)) {
+        db.createObjectStore(TASK_STORE, {
+          keyPath: "taskId",
+        });
+      }
+
+      if (!db.objectStoreNames.contains(SEGMENT_STORE)) {
+        const store = db.createObjectStore(SEGMENT_STORE, {
+          keyPath: ["taskId", "type", "index"],
+        });
+
+        store.createIndex(TASK_ID_INDEX, "taskId", {
+          unique: false,
+        });
+      }
+    };
+
+    request.onsuccess = () => resolve(request.result);
+
+    request.onerror = () => {
+      dbPromise = null;
+      reject(request.error);
+    };
+  });
+
+  return dbPromise;
+}
+
+function requestToPromise<T>(
+  request: IDBRequest<T>
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function transactionDone(
+  transaction: IDBTransaction
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+/** 初始化段排在最前，其余按序号升序 */
+function sortSegments(
+  segments: StoredHlsSegment[]
+): StoredHlsSegment[] {
+  return segments.sort((a, b) => {
+    if (a.type !== b.type) {
+      return a.type === "init" ? -1 : 1;
+    }
+
+    return a.index - b.index;
+  });
+}
+
+/** 批量写入分片；同一 [taskId, type, index] 会被覆盖 */
+export async function saveSegments(
+  segments: StoredHlsSegment[]
+): Promise<void> {
+  if (segments.length === 0) return;
+
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readwrite"
+  );
+  const store = transaction.objectStore(SEGMENT_STORE);
+
+  for (const segment of segments) {
+    store.put(segment);
+  }
+
+  await transactionDone(transaction);
+}
+
+/** 读取某任务的全部分片（初始化段在前，媒体分片按序） */
+export async function getSegments(
+  taskId: string
+): Promise<StoredHlsSegment[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readonly"
+  );
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  const segments = await requestToPromise<
+    StoredHlsSegment[]
+  >(index.getAll(taskId));
+
+  return sortSegments(segments);
+}
+
+/** 某任务的分片数量 */
+export async function countSegments(
+  taskId: string
+): Promise<number> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readonly"
+  );
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  return requestToPromise<number>(index.count(taskId));
+}
+
+/**
+ * 某任务已持久化分片的字节总数。
+ *
+ * 使用游标累加 size，避免把所有 Blob 读入内存。
+ */
+export async function getStoredBytes(
+  taskId: string
+): Promise<number> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readonly"
+  );
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  return new Promise<number>((resolve, reject) => {
+    let total = 0;
+    const request = index.openCursor(taskId);
+
+    request.onsuccess = () => {
+      const cursor = request.result;
+
+      if (!cursor) {
+        resolve(total);
+        return;
+      }
+
+      total += (cursor.value as StoredHlsSegment).size;
+      cursor.continue();
+    };
+
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/** 写入 / 更新任务摘要 */
+export async function putTask(
+  task: HlsStorageTask
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(TASK_STORE).put(task);
+
+  await transactionDone(transaction);
+}
+
+export async function getTask(
+  taskId: string
+): Promise<HlsStorageTask | undefined> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<HlsStorageTask | undefined>(
+    transaction.objectStore(TASK_STORE).get(taskId)
+  );
+}
+
+export async function listTasks(): Promise<HlsStorageTask[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<HlsStorageTask[]>(
+    transaction.objectStore(TASK_STORE).getAll()
+  );
+}
+
+/** 删除任务摘要及其全部分片 */
+export async function deleteTaskData(
+  taskId: string
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    [TASK_STORE, SEGMENT_STORE],
+    "readwrite"
+  );
+
+  transaction.objectStore(TASK_STORE).delete(taskId);
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  const request = index.openKeyCursor(taskId);
+
+  request.onsuccess = () => {
+    const cursor = request.result;
+
+    if (!cursor) return;
+
+    transaction
+      .objectStore(SEGMENT_STORE)
+      .delete(cursor.primaryKey);
+
+    cursor.continue();
+  };
+
+  await transactionDone(transaction);
+}
+
+/**
+ * 关闭当前连接并清空缓存。
+ *
+ * 用于模拟 Popup 关闭 / 扩展重载后重新打开数据库的场景。
+ */
+export async function closeHlsStorage(): Promise<void> {
+  if (!dbPromise) return;
+
+  const db = await dbPromise.catch(() => null);
+
+  db?.close();
+  dbPromise = null;
+}
