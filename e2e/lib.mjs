@@ -27,6 +27,12 @@ export function startStaticServer({ root, port, routes = {} }) {
     const route = routes[clean];
 
     if (route) {
+      // 有状态路由：用于模拟首次失败、重试成功等场景
+      if (typeof route.handler === "function") {
+        route.handler(req, res);
+        return;
+      }
+
       res.writeHead(route.status ?? 200, route.headers ?? {});
       res.end(route.body ?? "");
       return;

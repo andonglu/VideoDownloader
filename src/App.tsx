@@ -19,6 +19,11 @@ import type {
   TabHlsUpdatedMessage,
 } from "./types/hls";
 
+import type {
+  HlsDownloadTask,
+  HlsDownloadUpdatedMessage,
+} from "./types/download";
+
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
   unknown: 1,
@@ -44,6 +49,11 @@ export default function App() {
   // 每张卡片当前选中的 Variant URI（Key 为卡片/M3U8 的 URL）
   const [selectedVariants, setSelectedVariants] = useState<
     Map<string, string>
+  >(() => new Map());
+
+  // HLS 分片下载任务（Key 为卡片/M3U8 的 URL）
+  const [downloadTasks, setDownloadTasks] = useState<
+    Map<string, HlsDownloadTask>
   >(() => new Map());
 
   // 防止重复查询同一资源的文件大小
@@ -84,6 +94,20 @@ export default function App() {
         next.set(result.url, result);
         return next;
       });
+    },
+    []
+  );
+
+  // 用后台的任务快照重建下载任务表
+  const applyTasks = useCallback(
+    (tasks: HlsDownloadTask[]) => {
+      const next = new Map<string, HlsDownloadTask>();
+
+      for (const task of tasks) {
+        next.set(task.sourceUrl, task);
+      }
+
+      setDownloadTasks(next);
     },
     []
   );
@@ -154,6 +178,7 @@ export default function App() {
         setVideos([]);
         setHlsResults(new Map());
         setSelectedVariants(new Map());
+        setDownloadTasks(new Map());
         setCurrentTabId(tab.id);
       }
 
@@ -178,6 +203,18 @@ export default function App() {
         if (Array.isArray(hlsResponse?.results)) {
           applyHlsResults(hlsResponse.results);
         }
+
+        // 恢复当前 Tab 的下载任务进度
+        const taskResponse = await chrome.runtime.sendMessage({
+          type: "GET_DOWNLOAD_TASKS",
+          tabId: tab.id,
+        }) as {
+          tasks?: HlsDownloadTask[];
+        };
+
+        if (Array.isArray(taskResponse?.tasks)) {
+          applyTasks(taskResponse.tasks);
+        }
       } else {
         setStatus("当前页面暂未返回检测结果");
       }
@@ -185,7 +222,12 @@ export default function App() {
       setVideos([]);
       setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
     }
-  }, [applyResponse, applyHlsResults, currentTabId]);
+  }, [
+    applyResponse,
+    applyHlsResults,
+    applyTasks,
+    currentTabId,
+  ]);
 
   // 初始化
   useEffect(() => {
@@ -238,6 +280,36 @@ export default function App() {
       chrome.runtime.onMessage.removeListener(listener);
     };
   }, [currentTabId, applyHlsResult]);
+
+  // 监听 HLS 分片下载任务进度
+  useEffect(() => {
+    const listener = (
+      message: HlsDownloadUpdatedMessage
+    ) => {
+      if (message?.type !== "HLS_DOWNLOAD_UPDATED") {
+        return;
+      }
+
+      const task = message.task;
+
+      // 只接收当前 Tab 的任务
+      if (task.tabId !== currentTabId) {
+        return;
+      }
+
+      setDownloadTasks((old) => {
+        const next = new Map(old);
+        next.set(task.sourceUrl, task);
+        return next;
+      });
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [currentTabId]);
 
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
@@ -295,6 +367,29 @@ export default function App() {
       setStatus(null);
 
       try {
+        // HLS：走分片下载引擎，手动选择的清晰度会覆盖自动选择
+        if (video.kind === "hls") {
+          if (currentTabId === null) {
+            setStatus("找不到当前标签页");
+            return;
+          }
+
+          const result = (await chrome.runtime.sendMessage({
+            type: "START_HLS_DOWNLOAD",
+            tabId: currentTabId,
+            url: video.url,
+            variantUri: selectedVariants.get(video.url) ?? null,
+          })) as { ok?: boolean; error?: string };
+
+          if (!result?.ok) {
+            setStatus(result?.error ?? "启动 HLS 下载失败");
+          } else {
+            setStatus("已开始下载 HLS 分片…");
+          }
+
+          return;
+        }
+
         const result = await chrome.runtime.sendMessage({
           type: "DOWNLOAD_VIDEO",
           url: video.url,
@@ -312,7 +407,7 @@ export default function App() {
         setDownloadingId(null);
       }
     },
-    []
+    [currentTabId, selectedVariants]
   );
 
   const hostname = (() => {
@@ -360,12 +455,13 @@ export default function App() {
         selectedVariants={selectedVariants}
         onSelectVariant={selectVariant}
         onRequestPlaylist={requestPlaylist}
+        downloadTasks={downloadTasks}
         downloadingId={downloadingId}
         onDownload={handleDownload}
       />
 
       <footer className="app-footer">
-        V0.2.2 · MP4 / WebM / HLS · 实时检测
+        V0.2.3 · MP4 / WebM / HLS · 实时检测
       </footer>
     </div>
   );

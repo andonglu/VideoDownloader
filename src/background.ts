@@ -11,8 +11,18 @@ import type {
   HlsFetchResult,
 } from "./types/hls";
 
+import type { HlsDownloadTask } from "./types/download";
+
 // 每个 Tab 独立保存检测结果
 const tabVideos = new Map<number, VideoQueryResponse>();
+
+// HLS 分片下载任务（按任务 ID）
+const downloadTasks = new Map<string, HlsDownloadTask>();
+
+// Offscreen Document 路径
+const OFFSCREEN_PATH = "offscreen.html";
+
+let offscreenCreating: Promise<void> | null = null;
 
 // 文件大小缓存
 const sizeCache = new Map<string, VideoSizeResponse>();
@@ -442,6 +452,96 @@ function broadcastTabHls(
   });
 }
 
+/**
+ * 确保 Offscreen Document 已存在。
+ *
+ * 下载引擎跑在 Offscreen Document 中，避免 Service Worker 挂起中断任务。
+ */
+async function ensureOffscreenDocument(): Promise<void> {
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
+
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: [
+      chrome.runtime.ContextType.OFFSCREEN_DOCUMENT,
+    ],
+    documentUrls: [offscreenUrl],
+  });
+
+  if (contexts.length > 0) return;
+
+  // 并发创建时只允许一个，重复创建的错误可以忽略
+  offscreenCreating ??= chrome.offscreen
+    .createDocument({
+      url: OFFSCREEN_PATH,
+      reasons: [chrome.offscreen.Reason.BLOBS],
+      justification:
+        "在后台持续下载 HLS 分片并缓存为 Blob，避免 Service Worker 挂起导致任务中断。",
+    })
+    .catch((error: unknown) => {
+      if (!String(error).includes("Only a single offscreen")) {
+        throw error;
+      }
+    })
+    .finally(() => {
+      offscreenCreating = null;
+    });
+
+  await offscreenCreating;
+}
+
+/**
+ * 启动一个 HLS 分片下载任务，并转交给 Offscreen Document 执行。
+ */
+async function startHlsDownload(
+  tabId: number,
+  sourceUrl: string,
+  variantUri: string | null
+): Promise<HlsDownloadTask> {
+  await ensureOffscreenDocument();
+
+  const now = Date.now();
+
+  const task: HlsDownloadTask = {
+    id: `dl-${now.toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`,
+    tabId,
+    sourceUrl,
+    url: sourceUrl,
+    status: "queued",
+    total: 0,
+    completed: 0,
+    failed: 0,
+    bytes: 0,
+    retries: 0,
+    startedAt: now,
+    updatedAt: now,
+  };
+
+  downloadTasks.set(task.id, task);
+
+  // 广播给所有上下文，Offscreen Document 会接管执行
+  await chrome.runtime
+    .sendMessage({
+      type: "OFFSCREEN_START_TASK",
+      taskId: task.id,
+      tabId,
+      sourceUrl,
+      variantUri,
+    })
+    .catch((error: unknown) => {
+      throw new Error(
+        `无法启动下载引擎：${
+          error instanceof Error
+            ? error.message
+            : String(error)
+        }`
+      );
+    });
+
+  return task;
+}
+
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
 
@@ -569,6 +669,64 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 启动 HLS 分片下载
+    if (message?.type === "START_HLS_DOWNLOAD") {
+      const tabId = Number(message.tabId);
+      const sourceUrl = String(message.url ?? "");
+      const variantUri = message.variantUri
+        ? String(message.variantUri)
+        : null;
+
+      if (!Number.isInteger(tabId) || !validHttpUrl(sourceUrl)) {
+        sendResponse({
+          ok: false,
+          error: "无效的下载地址",
+        });
+
+        return false;
+      }
+
+      startHlsDownload(tabId, sourceUrl, variantUri)
+        .then((task) => {
+          sendResponse({
+            ok: true,
+            task,
+          });
+        })
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
+
+      return true;
+    }
+
+    // 查询指定 Tab 的下载任务
+    if (message?.type === "GET_DOWNLOAD_TASKS") {
+      const tabId = Number(message.tabId);
+
+      sendResponse({
+        tasks: [...downloadTasks.values()].filter(
+          (task) => task.tabId === tabId
+        ),
+      });
+
+      return false;
+    }
+
+    // Offscreen 上报下载进度
+    if (message?.type === "HLS_DOWNLOAD_UPDATED") {
+      const task = message.task as HlsDownloadTask | undefined;
+
+      if (task?.id) {
+        downloadTasks.set(task.id, task);
+      }
+
+      return false;
+    }
+
     // 下载视频
     if (message?.type === "DOWNLOAD_VIDEO") {
       const url = String(message.url ?? "");
@@ -586,7 +744,7 @@ chrome.runtime.onMessage.addListener(
       if (kind === "hls" || kind === "dash") {
         sendResponse({
           ok: false,
-          error: "HLS/DASH 合并下载将在 V0.2 支持。",
+          error: "该类型请使用分片下载流程。",
         });
 
         return false;
@@ -622,4 +780,10 @@ chrome.runtime.onMessage.addListener(
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabVideos.delete(tabId);
   tabHls.delete(tabId);
+
+  for (const [id, task] of downloadTasks) {
+    if (task.tabId === tabId) {
+      downloadTasks.delete(id);
+    }
+  }
 });

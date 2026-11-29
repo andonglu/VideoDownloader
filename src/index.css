@@ -460,3 +460,53 @@ body {
   color: #57606a;
   font-size: 12px;
 }
+
+.hls-download {
+  margin-top: 8px;
+  background: #f6f8fa;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.hls-download[data-task-status="completed"] {
+  background: #f0fff4;
+  border-color: #b7e0c3;
+}
+
+.hls-download[data-task-status="failed"] {
+  background: #fff5f5;
+  border-color: #f0b8b8;
+}
+
+.hls-download-text {
+  color: #24292f;
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.hls-download[data-task-status="failed"] .hls-download-text {
+  color: #b42318;
+}
+
+.hls-download-retry {
+  margin-top: 3px;
+  color: #9a6700;
+  font-size: 11px;
+}
+
+.hls-download-bar {
+  margin-top: 6px;
+  height: 4px;
+  border-radius: 2px;
+  background: #d8dee4;
+  overflow: hidden;
+}
+
+.hls-download-bar i {
+  display: block;
+  height: 100%;
+  background: #1f883d;
+  transition: width 200ms ease;
+}

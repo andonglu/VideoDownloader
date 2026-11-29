@@ -5,8 +5,10 @@ import { formatFileSize } from "../types/video";
 import type {
   HlsFetchResult,
   HlsPlaylist,
-  HlsVariant,
 } from "../types/hls";
+import type { HlsDownloadTask } from "../types/download";
+
+import { pickAutoVariant } from "../services/hlsSelection";
 
 interface Props {
   video: DetectedVideo;
@@ -16,26 +18,7 @@ interface Props {
   selectedVariantUri: string | null;
   onSelectVariant: (uri: string | null) => void;
   onRequestPlaylist: (uri: string) => void;
-}
-
-/**
- * 自动模式的目标：最高码率的可播放 Variant。
- *
- * I-Frame-only 变体只是预览轨道，不参与普通视频的默认选择。
- */
-function pickAutoVariant(
-  playlist: Extract<HlsPlaylist, { type: "master" }>
-): HlsVariant | undefined {
-  const playable = playlist.variants.filter(
-    (variant) => !variant.iframeOnly
-  );
-  const pool = playable.length > 0 ? playable : playlist.variants;
-
-  return pool.length > 0
-    ? pool.reduce((best, current) =>
-        current.bandwidth > best.bandwidth ? current : best
-      )
-    : undefined;
+  downloadTask?: HlsDownloadTask;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -514,6 +497,80 @@ function MediaDetails({
   );
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+/**
+ * HLS 分片下载进度：状态文案 + 进度条 + 重试提示。
+ */
+function HlsDownloadStatus({
+  task,
+}: {
+  task: HlsDownloadTask;
+}) {
+  let text: string;
+
+  switch (task.status) {
+    case "queued":
+      text = "准备下载分片…";
+      break;
+
+    case "downloading":
+      text =
+        `下载分片 ${task.completed}/${task.total}` +
+        ` · ${formatBytes(task.bytes)}`;
+      break;
+
+    case "completed":
+      text =
+        `分片下载完成（${task.completed}/${task.total}，` +
+        `${formatBytes(task.bytes)}）· 合并将在 V0.2.4 提供`;
+      break;
+
+    default:
+      text = `下载失败：${task.error ?? "未知错误"}`;
+  }
+
+  const percent =
+    task.total > 0
+      ? Math.round((task.completed / task.total) * 100)
+      : 0;
+
+  return (
+    <div
+      className="hls-download"
+      data-task-status={task.status}
+    >
+      <div className="hls-download-text">{text}</div>
+
+      {task.retries > 0 && (
+        <div className="hls-download-retry">
+          已重试 {task.retries} 次
+        </div>
+      )}
+
+      {task.total > 0 && (
+        <div className="hls-download-bar">
+          <i style={{ width: `${percent}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function VideoCard({
   video,
   downloading,
@@ -522,6 +579,7 @@ export function VideoCard({
   selectedVariantUri,
   onSelectVariant,
   onRequestPlaylist,
+  downloadTask,
 }: Props) {
   const hlsResult =
     video.kind === "hls"
@@ -581,7 +639,13 @@ export function VideoCard({
 
   const supported =
     video.kind === "file" ||
-    video.kind === "unknown";
+    video.kind === "unknown" ||
+    video.kind === "hls";
+
+  // HLS 分片任务进行中时不允许重复触发
+  const taskActive =
+    downloadTask?.status === "queued" ||
+    downloadTask?.status === "downloading";
 
   return (
     <div className="video-card">
@@ -627,15 +691,19 @@ export function VideoCard({
 
       <button
         className="download-btn"
-        disabled={downloading || !supported}
+        disabled={downloading || !supported || taskActive}
         onClick={() => onDownload(video)}
       >
         {!supported
           ? "暂不支持下载"
-          : downloading
+          : taskActive || downloading
             ? "下载中…"
             : "下载"}
       </button>
+
+      {video.kind === "hls" && downloadTask && (
+        <HlsDownloadStatus task={downloadTask} />
+      )}
     </div>
   );
 }
