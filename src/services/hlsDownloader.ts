@@ -1,9 +1,30 @@
 /**
  * HLS 分片下载引擎。
  *
- * 负责：并发下载、失败重试、进度统计。
+ * 负责：并发下载、字节范围下载、失败重试、进度统计。
  * 不负责：播放列表解析、分片合并、文件落盘。
  */
+
+/** 字节范围（含首含尾） */
+export interface DownloadByteRange {
+  /** 起始字节（含） */
+  start: number;
+
+  /** 结束字节（含） */
+  end: number;
+}
+
+/** 单个待下载片段 */
+export interface DownloadSegmentSpec {
+  /** 片段地址 */
+  uri: string;
+
+  /** 字节范围；不提供时下载整个资源 */
+  range?: DownloadByteRange;
+}
+
+/** 兼容简写：直接传 URI 字符串表示下载整个资源 */
+export type DownloadSegmentInput = string | DownloadSegmentSpec;
 
 export interface HlsDownloadProgress {
   /** 分片总数 */
@@ -25,6 +46,9 @@ export interface HlsDownloadProgress {
 export interface SegmentDownloadResult {
   /** 分片地址 */
   uri: string;
+
+  /** 该分片请求的字节范围（若为整段资源则省略） */
+  range?: DownloadByteRange;
 
   /** 是否下载成功 */
   ok: boolean;
@@ -72,10 +96,13 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * 下载单个分片，超时或非 2xx 时抛出异常。
+ * 下载单个片段，超时或非 2xx 时抛出异常。
+ *
+ * 指定字节范围时发送 Range 头：服务器返回 206 则直接使用；
+ * 若服务器忽略 Range 返回 200，则在本地裁剪出所需范围。
  */
 async function fetchSegmentBlob(
-  uri: string,
+  spec: DownloadSegmentSpec,
   fetchImpl: typeof fetch,
   timeoutMs: number
 ): Promise<Blob> {
@@ -85,12 +112,19 @@ async function fetchSegmentBlob(
     timeoutMs
   );
 
+  const headers: Record<string, string> = {};
+
+  if (spec.range) {
+    headers.Range = `bytes=${spec.range.start}-${spec.range.end}`;
+  }
+
   try {
-    const response = await fetchImpl(uri, {
+    const response = await fetchImpl(spec.uri, {
       method: "GET",
       credentials: "include",
       redirect: "follow",
       cache: "no-store",
+      headers,
       signal: controller.signal,
     });
 
@@ -102,17 +136,35 @@ async function fetchSegmentBlob(
       throw new Error(`HTTP ${response.status}`);
     }
 
-    return await response.blob();
+    let blob = await response.blob();
+
+    if (spec.range) {
+      const expected =
+        spec.range.end - spec.range.start + 1;
+
+      // 服务器忽略了 Range，本地裁剪出所需范围
+      if (response.status !== 206) {
+        blob = blob.slice(spec.range.start, spec.range.end + 1);
+      }
+
+      if (blob.size !== expected) {
+        throw new Error(
+          `字节范围长度不符：期望 ${expected}，实际 ${blob.size}`
+        );
+      }
+    }
+
+    return blob;
   } finally {
     clearTimeout(timeout);
   }
 }
 
 /**
- * 并发下载一组分片，返回每个分片的结果。
+ * 并发下载一组片段，返回每个片段的结果。
  */
 export async function downloadSegments(
-  uris: string[],
+  items: DownloadSegmentInput[],
   options: DownloadSegmentsOptions = {}
 ): Promise<SegmentDownloadResult[]> {
   const {
@@ -124,8 +176,13 @@ export async function downloadSegments(
     onProgress,
   } = options;
 
-  const results: SegmentDownloadResult[] = uris.map((uri) => ({
-    uri,
+  const specs: DownloadSegmentSpec[] = items.map((item) =>
+    typeof item === "string" ? { uri: item } : item
+  );
+
+  const results: SegmentDownloadResult[] = specs.map((spec) => ({
+    uri: spec.uri,
+    range: spec.range,
     ok: false,
     bytes: 0,
     retries: 0,
@@ -139,7 +196,7 @@ export async function downloadSegments(
 
   const report = () => {
     onProgress?.({
-      total: uris.length,
+      total: specs.length,
       completed,
       failed,
       bytes,
@@ -148,7 +205,7 @@ export async function downloadSegments(
   };
 
   const runOne = async (index: number): Promise<void> => {
-    const uri = uris[index];
+    const spec = specs[index];
 
     let lastError: unknown;
 
@@ -159,13 +216,14 @@ export async function downloadSegments(
     ) {
       try {
         const blob = await fetchSegmentBlob(
-          uri,
+          spec,
           fetchImpl,
           timeoutMs
         );
 
         results[index] = {
-          uri,
+          uri: spec.uri,
+          range: spec.range,
           ok: true,
           bytes: blob.size,
           retries: attempt,
@@ -188,7 +246,8 @@ export async function downloadSegments(
     }
 
     results[index] = {
-      uri,
+      uri: spec.uri,
+      range: spec.range,
       ok: false,
       bytes: 0,
       retries: maxRetries,
@@ -206,7 +265,7 @@ export async function downloadSegments(
 
   const workerCount = Math.max(
     1,
-    Math.min(concurrency, uris.length)
+    Math.min(concurrency, specs.length)
   );
 
   const workers = Array.from(
@@ -216,7 +275,7 @@ export async function downloadSegments(
         const index = nextIndex;
         nextIndex += 1;
 
-        if (index >= uris.length) return;
+        if (index >= specs.length) return;
 
         await runOne(index);
       }

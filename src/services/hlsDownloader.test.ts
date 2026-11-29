@@ -121,4 +121,69 @@ describe("HLS 分片下载引擎", () => {
       retries: 1,
     });
   });
+
+  it("按字节范围下载：发送 Range 头并使用 206 响应", async () => {
+    let rangeHeader: string | undefined;
+
+    const fetchImpl = (async (
+      _uri: string,
+      init?: RequestInit
+    ) => {
+      rangeHeader = (
+        init?.headers as Record<string, string>
+      )?.Range;
+
+      return new Response(new Blob(["x".repeat(100)]), {
+        status: 206,
+      });
+    }) as unknown as typeof fetch;
+
+    const results = await downloadSegments(
+      [{ uri: "all.mp4", range: { start: 200, end: 299 } }],
+      { maxRetries: 0, fetchImpl }
+    );
+
+    expect(rangeHeader).toBe("bytes=200-299");
+    expect(results[0].ok).toBe(true);
+    expect(results[0].bytes).toBe(100);
+    expect(results[0].range).toEqual({
+      start: 200,
+      end: 299,
+    });
+  });
+
+  it("服务器忽略 Range 返回 200 时本地裁剪出字节范围", async () => {
+    const full = "0123456789".repeat(100);
+
+    const fetchImpl = (async () =>
+      new Response(new Blob([full]), {
+        status: 200,
+      })) as unknown as typeof fetch;
+
+    const results = await downloadSegments(
+      [{ uri: "all.mp4", range: { start: 200, end: 299 } }],
+      { maxRetries: 0, fetchImpl }
+    );
+
+    expect(results[0].ok).toBe(true);
+    expect(results[0].bytes).toBe(100);
+    expect(await results[0].blob?.text()).toBe(
+      full.slice(200, 300)
+    );
+  });
+
+  it("字节范围长度不符时判定失败", async () => {
+    const fetchImpl = (async () =>
+      new Response(new Blob(["x".repeat(10)]), {
+        status: 206,
+      })) as unknown as typeof fetch;
+
+    const results = await downloadSegments(
+      [{ uri: "all.mp4", range: { start: 0, end: 99 } }],
+      { maxRetries: 0, fetchImpl }
+    );
+
+    expect(results[0].ok).toBe(false);
+    expect(results[0].error).toContain("字节范围长度不符");
+  });
 });
