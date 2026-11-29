@@ -1,7 +1,7 @@
 {
   "name": "video-downloader",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.3",
   "type": "module",
   "description": "Detect and download video resources from web pages (MV3, Chrome/Edge).",
   "scripts": {
