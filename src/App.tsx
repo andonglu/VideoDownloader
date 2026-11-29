@@ -366,7 +366,7 @@ export default function App() {
       />
 
       <footer className="app-footer">
-        V0.2.1 · MP4 / WebM / HLS · 实时检测
+        V0.2.2 · MP4 / WebM / HLS · 实时检测
       </footer>
     </div>
   );

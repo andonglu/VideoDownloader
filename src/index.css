@@ -312,6 +312,47 @@ body {
   word-break: break-all;
 }
 
+.hls-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.hls-segment {
+  background: #fff;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.hls-segment-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hls-segment-seq {
+  font-weight: 600;
+  color: #0969da;
+}
+
+.hls-segment-duration {
+  color: #57606a;
+}
+
+.hls-segment-uri {
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+.hls-segment-meta {
+  margin-top: 2px;
+  color: #57606a;
+  word-break: break-all;
+}
+
 .hls-variant-top {
   display: flex;
   justify-content: space-between;

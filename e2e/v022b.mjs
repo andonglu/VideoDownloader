@@ -200,7 +200,7 @@ await popup.evaluate(selectVariant, ["/master.m3u8", uri720]);
 const ok720 = await waitForPanel(
   popup,
   "/master.m3u8",
-  "已获取子播放列表"
+  "分片列表（3）"
 );
 
 const panel720 = await popup.evaluate(
@@ -213,10 +213,9 @@ check(
   "选择 Variant 后按 Variant URI 获取子播放列表",
   ok720 &&
     panel720.present &&
-    panel720.isSummary &&
     panel720.variantUri === uri720 &&
     panel720.text.includes("媒体播放列表") &&
-    panel720.text.includes("3 个分片") &&
+    panel720.text.includes("分片列表（3）") &&
     panel720.text.includes("15.0 秒"),
   JSON.stringify(panel720)
 );
@@ -230,7 +229,7 @@ await popup.evaluate(selectVariant, ["/master.m3u8", uri1080]);
 const ok1080 = await waitForPanel(
   popup,
   "/master.m3u8",
-  "2 个分片"
+  "分片列表（2）"
 );
 
 const panel1080 = await popup.evaluate(
@@ -243,7 +242,7 @@ check(
   "不同 Variant 获取到各自的子播放列表",
   ok1080 &&
     panel1080.variantUri === uri1080 &&
-    panel1080.text.includes("2 个分片") &&
+    panel1080.text.includes("分片列表（2）") &&
     panel1080.text.includes("20.0 秒"),
   JSON.stringify(panel1080)
 );
@@ -269,7 +268,7 @@ await popup.evaluate(selectVariant, ["/master.m3u8", uri720]);
 const okAgain = await waitForPanel(
   popup,
   "/master.m3u8",
-  "3 个分片"
+  "分片列表（3）"
 );
 
 check(

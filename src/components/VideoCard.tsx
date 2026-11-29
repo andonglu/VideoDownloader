@@ -307,8 +307,6 @@ function MasterDetails({
 
 /**
  * 已选中 Variant 对应的子播放列表。
- *
- * 仅展示「获取结果」的概要，详细分片列表在后续阶段补充。
  */
 function VariantPlaylist({
   uri,
@@ -317,14 +315,7 @@ function VariantPlaylist({
   uri: string;
   result?: HlsFetchResult;
 }) {
-  const shortUri = (() => {
-    try {
-      const parsed = new URL(uri);
-      return parsed.pathname.split("/").filter(Boolean).pop() ?? uri;
-    } catch {
-      return uri;
-    }
-  })();
+  const name = shortUri(uri);
 
   return (
     <div className="hls-subplaylist" data-variant-uri={uri}>
@@ -332,7 +323,7 @@ function VariantPlaylist({
 
       {!result ? (
         <div className="hls-status">
-          正在获取子播放列表（{shortUri}）…
+          正在获取子播放列表（{name}）…
         </div>
       ) : !result.ok || !result.playlist ? (
         <div className="hls-subplaylist-error">
@@ -343,23 +334,95 @@ function VariantPlaylist({
           </div>
         </div>
       ) : result.playlist.type === "media" ? (
-        <div className="hls-subplaylist-summary">
-          已获取子播放列表（{shortUri}）· 媒体播放列表 ·{" "}
-          {result.playlist.segments.length} 个分片 ·{" "}
-          {formatPlaylistDuration(
-            result.playlist.segments.reduce(
-              (sum, segment) => sum + segment.duration,
-              0
-            )
-          )}
-        </div>
+        <MediaDetails playlist={result.playlist} />
       ) : (
         <div className="hls-subplaylist-summary">
-          已获取子播放列表（{shortUri}）· 主播放列表 ·{" "}
+          已获取子播放列表（{name}）· 主播放列表 ·{" "}
           {result.playlist.variants.length} 个变体
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * 取 URI 的最后一段，便于在窄弹窗中展示。
+ */
+function shortUri(uri: string): string {
+  try {
+    const parsed = new URL(uri);
+    return parsed.pathname.split("/").filter(Boolean).pop() ?? uri;
+  } catch {
+    return uri;
+  }
+}
+
+/**
+ * 分片列表：序号、时长、URI、加密信息、初始化段信息。
+ */
+function SegmentList({
+  playlist,
+}: {
+  playlist: Extract<HlsPlaylist, { type: "media" }>;
+}) {
+  return (
+    <>
+      <div className="hls-section-label">
+        分片列表（{playlist.segments.length}）
+      </div>
+
+      {playlist.segments.length === 0 ? (
+        <div className="hls-empty">没有分片</div>
+      ) : (
+        <div className="hls-segments">
+          {playlist.segments.map((segment) => (
+            <div
+              className="hls-segment"
+              key={`${segment.sequence}-${segment.uri}`}
+              data-sequence={segment.sequence}
+            >
+              <div className="hls-segment-head">
+                <span className="hls-segment-seq">
+                  #{segment.sequence}
+                </span>
+                <span className="hls-segment-duration">
+                  {formatPlaylistDuration(segment.duration)}
+                </span>
+              </div>
+
+              <div className="hls-segment-uri" title={segment.uri}>
+                {shortUri(segment.uri)}
+              </div>
+
+              {segment.key && (
+                <div className="hls-segment-meta">
+                  加密：{segment.key.method}
+                  {segment.key.uri
+                    ? ` · ${shortUri(segment.key.uri)}`
+                    : ""}
+                  {segment.key.iv ? ` · IV ${segment.key.iv}` : ""}
+                </div>
+              )}
+
+              {segment.map && (
+                <div className="hls-segment-meta">
+                  初始化段：{shortUri(segment.map.uri)}
+                </div>
+              )}
+
+              {segment.byteRange && (
+                <div className="hls-segment-meta">
+                  字节范围：
+                  {segment.byteRange.offset !== undefined
+                    ? `${segment.byteRange.offset}+${segment.byteRange.length}`
+                    : `${segment.byteRange.length}`}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -423,6 +486,8 @@ function MediaDetails({
       <div className="hls-variant-meta">
         ENDLIST：{playlist.endList ? "是" : "否"}
       </div>
+
+      <SegmentList playlist={playlist} />
     </>
   );
 }
