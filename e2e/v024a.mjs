@@ -1,10 +1,12 @@
 /**
- * V0.2.4-A 端到端验收：分片持久化（D1–D5）
+ * V0.2.4-A 端到端验收：分片持久化（D1–D7）
  *
  * 覆盖：
  * - D1/D2 TS 播放列表下载完成后，分片与任务摘要写入 IndexedDB
  * - D3/D4 fMP4 播放列表：初始化段 + 媒体分片一并持久化
  * - D5  失败任务的分片会被持久化，取消后其数据被清理
+ * - D6  下载中途暂停：已完成分片已增量落库（不必等到任务结束）
+ * - D7  暂停后继续：已释放内存的分片不重复请求，最终补全并更新摘要
  *
  * 说明：验收在扩展页（Popup）上下文中直接读取 IndexedDB，
  * 与 Offscreen Document 同源，因此可验证真实落库结果。
@@ -37,9 +39,17 @@ const DIR = "/hls-fixtures/v024a";
 const TS_URL = `${DIR}/ts.m3u8`;
 const FMP4_URL = `${DIR}/fmp4.m3u8`;
 const FAIL_URL = `${DIR}/fail.m3u8`;
+const SLOW_URL = `${DIR}/slow.m3u8`;
 
 const SEG_SIZE = 1024;
 const TS_SEGMENTS = 3;
+
+// 慢速播放列表：前 4 个分片很快、后 2 个很慢，
+// 便于在「已完成 4 个」时稳定地命中暂停。
+const SLOW_FAST_COUNT = 4;
+const SLOW_SEGMENTS = 6;
+const SLOW_FAST_MS = 150;
+const SLOW_SLOW_MS = 4000;
 
 fs.mkdirSync(ARTIFACTS, { recursive: true });
 
@@ -90,9 +100,38 @@ const failPlaylist = [
   "",
 ].join("\n");
 
+const slowSegments = Array.from(
+  { length: SLOW_SEGMENTS },
+  (_item, index) => `s${index + 1}.ts`
+);
+
+const slowPlaylist = [
+  "#EXTM3U",
+  "#EXT-X-VERSION:3",
+  "#EXT-X-TARGETDURATION:5",
+  "#EXT-X-MEDIA-SEQUENCE:0",
+  "#EXT-X-PLAYLIST-TYPE:VOD",
+  ...slowSegments.flatMap((name) => [
+    "#EXTINF:5.0,",
+    name,
+  ]),
+  "#EXT-X-ENDLIST",
+  "",
+].join("\n");
+
 const segmentRoute = (name) => ({
   headers: { "content-type": "video/mp2t" },
   body: name.padEnd(SEG_SIZE, "."),
+});
+
+/** 带延时的分片路由：用于制造「下载中途」的稳定窗口 */
+const delayedSegmentRoute = (name, delayMs) => ({
+  handler: (_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "video/mp2t" });
+      res.end(name.padEnd(SEG_SIZE, "."));
+    }, delayMs);
+  },
 });
 
 const routes = {
@@ -104,6 +143,10 @@ const routes = {
   [FAIL_URL]: {
     headers: { "content-type": M3U8 },
     body: failPlaylist,
+  },
+  [SLOW_URL]: {
+    headers: { "content-type": M3U8 },
+    body: slowPlaylist,
   },
 
   [`${DIR}/t1.ts`]: segmentRoute("t1"),
@@ -122,6 +165,13 @@ const routes = {
     },
   },
 };
+
+slowSegments.forEach((name, index) => {
+  routes[`${DIR}/${name}`] = delayedSegmentRoute(
+    name.split(".")[0],
+    index < SLOW_FAST_COUNT ? SLOW_FAST_MS : SLOW_SLOW_MS
+  );
+});
 
 const { check, finish } = createChecker();
 
@@ -170,6 +220,34 @@ function clickCancel(frag) {
     c.querySelector(".video-url")?.textContent?.includes(frag)
   );
   const btn = card?.querySelector(".hls-download-cancel");
+
+  if (!(btn instanceof HTMLButtonElement)) return "missing";
+
+  btn.click();
+
+  return "clicked";
+}
+
+function clickPause(frag) {
+  const cards = [...document.querySelectorAll(".video-card")];
+  const card = cards.find((c) =>
+    c.querySelector(".video-url")?.textContent?.includes(frag)
+  );
+  const btn = card?.querySelector(".hls-download-pause");
+
+  if (!(btn instanceof HTMLButtonElement)) return "missing";
+
+  btn.click();
+
+  return "clicked";
+}
+
+function clickResume(frag) {
+  const cards = [...document.querySelectorAll(".video-card")];
+  const card = cards.find((c) =>
+    c.querySelector(".video-url")?.textContent?.includes(frag)
+  );
+  const btn = card?.querySelector(".hls-download-resume");
 
   if (!(btn instanceof HTMLButtonElement)) return "missing";
 
@@ -275,7 +353,7 @@ async function waitForStatus(
 // ---------- 准备 ----------
 console.log("--- 分片持久化 ---");
 
-for (const url of [TS_URL, FMP4_URL, FAIL_URL]) {
+for (const url of [TS_URL, FMP4_URL, FAIL_URL, SLOW_URL]) {
   await testPage.evaluate(
     (u) => fetch(u).catch(() => {}),
     `${BASE}${url}`
@@ -300,12 +378,17 @@ const okFail = await waitForCard(
   "/v024a/fail.m3u8",
   "媒体播放列表"
 );
+const okSlow = await waitForCard(
+  popup,
+  "/v024a/slow.m3u8",
+  "媒体播放列表"
+);
 
 check(
   "D0",
   "测试页加载并展示三个 HLS 卡片",
-  okTs && okFmp4 && okFail,
-  JSON.stringify({ okTs, okFmp4, okFail })
+  okTs && okFmp4 && okFail && okSlow,
+  JSON.stringify({ okTs, okFmp4, okFail, okSlow })
 );
 
 check(
@@ -480,6 +563,119 @@ check(
 );
 
 await shoot(popup, path.join(ARTIFACTS, "v024a-d5-cancel.png"));
+
+// ---------- D6：下载中途暂停 → 已完成分片增量落库 ----------
+const clickSlow = await popup.evaluate(
+  clickDownload,
+  "/v024a/slow.m3u8"
+);
+
+// 前 4 个分片很快、后 2 个很慢，因此「4/6」会稳定停留数秒
+const slowPartial = await waitForStatus(
+  popup,
+  "/v024a/slow.m3u8",
+  "downloading",
+  `${SLOW_FAST_COUNT}/${SLOW_SEGMENTS}`
+);
+
+const pauseClick = await popup.evaluate(
+  clickPause,
+  "/v024a/slow.m3u8"
+);
+const pausedOk = await waitForStatus(
+  popup,
+  "/v024a/slow.m3u8",
+  "paused",
+  "已暂停"
+);
+
+const pausedInfo = await popup.evaluate(
+  readTask,
+  "/v024a/slow.m3u8"
+);
+const pausedCount = Number(
+  /已暂停（(\d+)\//.exec(pausedInfo.text ?? "")?.[1] ?? 0
+);
+
+// 等待在途落库完成
+await popup.waitForTimeout(800);
+
+const afterPause = await popup.evaluate(readStored);
+
+const slowTask = afterPause.tasks.find(
+  (task) => task.totalSegments === SLOW_SEGMENTS
+);
+const slowStored = afterPause.segments.filter(
+  (item) => item.taskId === slowTask?.taskId
+);
+
+check(
+  "D6",
+  "下载中途暂停：已完成分片已增量落库",
+  clickSlow === "clicked" &&
+    slowPartial &&
+    pauseClick === "clicked" &&
+    pausedOk &&
+    pausedCount > 0 &&
+    pausedCount < SLOW_SEGMENTS &&
+    !!slowTask &&
+    slowTask.completedSegments === pausedCount &&
+    slowStored.length === pausedCount &&
+    slowStored.every(
+      (item) =>
+        item.type === "media" && item.size === SEG_SIZE
+    ),
+  JSON.stringify({
+    clickSlow,
+    slowPartial,
+    pauseClick,
+    pausedOk,
+    pausedInfo,
+    pausedCount,
+    slowTask,
+    slowStored,
+  })
+);
+
+// ---------- D7：暂停后继续 → 只补下剩余分片并更新摘要 ----------
+const resumeClick = await popup.evaluate(
+  clickResume,
+  "/v024a/slow.m3u8"
+);
+const slowDone = await waitForStatus(
+  popup,
+  "/v024a/slow.m3u8",
+  "completed",
+  `分片下载完成（${SLOW_SEGMENTS}/${SLOW_SEGMENTS}`
+);
+
+const afterDone = await popup.evaluate(readStored);
+
+const doneTask = afterDone.tasks.find(
+  (task) => task.taskId === slowTask?.taskId
+);
+const doneStored = afterDone.segments.filter(
+  (item) => item.taskId === slowTask?.taskId
+);
+
+check(
+  "D7",
+  "暂停后继续：补下剩余分片并更新摘要",
+  resumeClick === "clicked" &&
+    slowDone &&
+    doneTask?.completedSegments === SLOW_SEGMENTS &&
+    doneTask?.totalBytes === SLOW_SEGMENTS * SEG_SIZE &&
+    doneStored.length === SLOW_SEGMENTS &&
+    doneStored.every((item) => item.size === SEG_SIZE),
+  JSON.stringify({
+    resumeClick,
+    slowDone,
+    doneTask,
+    storedCount: doneStored.length,
+  })
+);
+
+await shoot(popup, path.join(ARTIFACTS, "v024a-d6-d7-slow.png"));
 
 await context.close();
 await closeServer(server);

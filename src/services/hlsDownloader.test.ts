@@ -300,4 +300,67 @@ describe("HLS 分片下载引擎", () => {
       retries: 0,
     });
   });
+
+  it("onSegment 逐片上报结果与下标，且与结果数组是同一对象", async () => {
+    const fetchImpl = (async () =>
+      okResponse(10)) as unknown as typeof fetch;
+
+    const seen: Array<{
+      index: number;
+      uri: string;
+      outcome: string;
+      hasBlob: boolean;
+    }> = [];
+
+    const captured: SegmentDownloadResult[] = [];
+
+    const results = await downloadSegments(["a", "b", "c"], {
+      concurrency: 1,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fetchImpl,
+      onSegment: (result, index) => {
+        captured[index] = result;
+        seen.push({
+          index,
+          uri: result.uri,
+          outcome: result.outcome,
+          hasBlob: !!result.blob,
+        });
+      },
+    });
+
+    expect(seen).toEqual([
+      { index: 0, uri: "a", outcome: "success", hasBlob: true },
+      { index: 1, uri: "b", outcome: "success", hasBlob: true },
+      { index: 2, uri: "c", outcome: "success", hasBlob: true },
+    ]);
+
+    // 回调拿到的是结果数组中的同一对象：置空其 Blob 即真正释放内存
+    captured.forEach((result, index) => {
+      expect(result).toBe(results[index]);
+
+      result.blob = undefined;
+      expect(results[index].blob).toBeUndefined();
+    });
+  });
+
+  it("onSegment 在失败分片上也会触发", async () => {
+    const fetchImpl = (async () => {
+      throw new Error("down");
+    }) as unknown as typeof fetch;
+
+    const outcomes: string[] = [];
+
+    await downloadSegments(["a"], {
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fetchImpl,
+      onSegment: (result) => {
+        outcomes.push(result.outcome);
+      },
+    });
+
+    expect(outcomes).toEqual(["failed"]);
+  });
 });

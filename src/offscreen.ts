@@ -6,8 +6,8 @@
  *
  * 本文件负责：获取播放列表 → 规划分片 → 并发下载 → 上报进度，
  * 以及暂停 / 继续 / 取消 / 失败重试的状态管理。
- * 已下载分片通过 hlsStorage 持久化到 IndexedDB；
- * 合并与文件落盘由后续版本处理。
+ * 分片在下载完成时增量写入 IndexedDB，写入成功后立即释放内存中的 Blob，
+ * 因此大文件不会把全部分片常驻内存；合并与文件落盘由后续版本处理。
  */
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { pickAutoVariant } from "./services/hlsSelection";
@@ -27,6 +27,7 @@ import {
 import type {
   HlsDownloadTask,
   StoredHlsSegment,
+  StoredHlsSegmentType,
 } from "./types/download";
 
 const CONCURRENCY = 4;
@@ -46,6 +47,16 @@ type RuntimeState =
   | "paused"
   | "idle"
   | "canceled";
+
+/**
+ * 待落库的分片：持有下载结果引用，写入成功后释放其 Blob。
+ */
+interface PendingSegment {
+  type: StoredHlsSegmentType;
+  index: number;
+  uri: string;
+  result: SegmentDownloadResult;
+}
 
 /**
  * 单个任务的运行期状态。
@@ -68,6 +79,12 @@ interface TaskRuntime {
   /** 媒体分片结果（续传时作为 previous 传入） */
   results: SegmentDownloadResult[];
 
+  /** 待落库分片队列 */
+  pending: PendingSegment[];
+
+  /** 正在进行的落库流程，用于串行化与收尾等待 */
+  draining: Promise<void> | null;
+
   state: RuntimeState;
 
   /** 递增代号：每次启动执行都会变化，用于让旧的执行流程失效 */
@@ -84,6 +101,16 @@ function errorText(error: unknown): string {
   return error instanceof Error
     ? error.message
     : String(error);
+}
+
+/**
+ * 读取运行期状态。
+ *
+ * 用函数读取可避免 TS 因 execute 内部对 state 的赋值而收窄类型，
+ * 从而能正确判断暂停 / 取消（状态由 pauseTask / cancelTask 在异步过程中改写）。
+ */
+function stateOf(runtime: TaskRuntime): RuntimeState {
+  return runtime.state;
 }
 
 function broadcast(task: HlsDownloadTask) {
@@ -207,6 +234,9 @@ async function resolveMediaPlaylist(
  *
  * 同一 [taskId, type, index] 会被覆盖，因此重复执行是幂等的；
  * 续传或重试后再次调用不会产生重复记录。
+ *
+ * 增量落库时 Blob 已在写入成功后释放，这里只作为收尾兜底：
+ * 扫描仍持有 Blob 的分片，避免因落库中断而漏写。
  */
 async function persistSegments(
   runtime: TaskRuntime
@@ -246,6 +276,125 @@ async function persistSegments(
 }
 
 /**
+ * 把分片加入待落库队列，并异步触发写入。
+ *
+ * 只有 IndexedDB 写入成功后才会释放该分片的 Blob，因此
+ * 「内存中保留」始终不晚于「已经落库」，暂停 / 崩溃也不会丢数据。
+ */
+function enqueueSegment(
+  runtime: TaskRuntime,
+  item: PendingSegment
+): void {
+  runtime.pending.push(item);
+  void drainPending(runtime);
+}
+
+/**
+ * 逐批把待落库分片写入 IndexedDB：成功一批就释放一批的 Blob。
+ *
+ * 写入失败时把该批放回队列并保留 Blob，交给收尾阶段重试，
+ * 避免出现「摘要说完成、分片却还在内存里」的假象。
+ */
+async function drainPending(runtime: TaskRuntime): Promise<void> {
+  if (runtime.draining) return;
+
+  runtime.draining = (async () => {
+    while (runtime.pending.length > 0) {
+      const batch = runtime.pending.splice(0);
+
+      const stored = batch
+        .filter((item) => !!item.result.blob)
+        .map((item) => ({
+          taskId: runtime.taskId,
+          type: item.type,
+          index: item.index,
+          uri: item.uri,
+          blob: item.result.blob as Blob,
+          size: item.result.bytes,
+          downloadedAt: Date.now(),
+        }));
+
+      if (stored.length > 0) {
+        try {
+          await saveSegments(stored);
+        } catch (error) {
+          runtime.pending.unshift(...batch);
+          console.warn("分片增量持久化失败：", error);
+          return;
+        }
+      }
+
+      // 落库成功后再释放内存，顺序不可颠倒
+      for (const item of batch) {
+        item.result.blob = undefined;
+      }
+    }
+  })().finally(() => {
+    runtime.draining = null;
+  });
+
+  await runtime.draining;
+}
+
+/** 等待所有在途与排队的分片落库完成 */
+async function flushPending(runtime: TaskRuntime): Promise<void> {
+  if (runtime.draining) {
+    await runtime.draining.catch(() => {});
+  }
+
+  if (runtime.pending.length > 0) {
+    await drainPending(runtime);
+  }
+}
+
+/** 写入任务摘要（分片必须先落库，见 persistTask） */
+async function writeSummary(
+  runtime: TaskRuntime,
+  stats: {
+    completed: number;
+    failed: number;
+    bytes: number;
+  }
+): Promise<void> {
+  const task = tasks.get(runtime.taskId);
+  const now = Date.now();
+
+  await putTask({
+    taskId: runtime.taskId,
+    format: runtime.plan.init ? "fmp4" : "ts",
+    totalSegments: runtime.plan.segments.length,
+    completedSegments: stats.completed,
+    totalBytes: stats.bytes,
+    createdAt: task?.startedAt ?? now,
+    updatedAt: now,
+  });
+}
+
+/** 汇总分片结果（含初始化段字节） */
+function summarize(
+  results: SegmentDownloadResult[],
+  initBytes: number
+): {
+  completed: number;
+  failed: number;
+  bytes: number;
+} {
+  const completed = results.filter(
+    (result) => result.ok
+  ).length;
+
+  const bytes =
+    initBytes +
+    results.reduce(
+      (sum, result) =>
+        sum + (result.ok ? result.bytes : 0),
+      0
+    );
+
+  return { completed, failed: results.length - completed, bytes };
+}
+
+/**
  * 先持久化分片，再写入任务摘要。
  *
  * 顺序很关键：只有分片确实写入 IndexedDB 之后，任务摘要才会
@@ -260,20 +409,9 @@ async function persistTask(
     bytes: number;
   }
 ): Promise<void> {
+  await flushPending(runtime);
   await persistSegments(runtime);
-
-  const task = tasks.get(runtime.taskId);
-  const now = Date.now();
-
-  await putTask({
-    taskId: runtime.taskId,
-    format: runtime.plan.init ? "fmp4" : "ts",
-    totalSegments: runtime.plan.segments.length,
-    completedSegments: stats.completed,
-    totalBytes: stats.bytes,
-    createdAt: task?.startedAt ?? now,
-    updatedAt: now,
-  });
+  await writeSummary(runtime, stats);
 }
 
 /**
@@ -308,6 +446,15 @@ async function execute(runtime: TaskRuntime): Promise<void> {
 
       if (initResult.ok) {
         runtime.init = initResult;
+
+        // 初始化段也要增量落库，fMP4 缺少它就无法解析
+        enqueueSegment(runtime, {
+          type: "init",
+          index: 0,
+          uri:
+            runtime.plan.init.uri ?? runtime.playlistUrl,
+          result: initResult,
+        });
       }
 
       if (!alive()) return;
@@ -332,6 +479,17 @@ async function execute(runtime: TaskRuntime): Promise<void> {
         maxRetries: MAX_RETRIES,
         previous: runtime.results,
         signal: controller.signal,
+        onSegment: (result, index) => {
+          if (!result.ok) return;
+
+          // 下载完成即落库，成功写入后 drainPending 会释放其 Blob
+          enqueueSegment(runtime, {
+            type: "media",
+            index,
+            uri: runtime.plan.segments[index].uri,
+            result,
+          });
+        },
         onProgress: (progress) => {
           if (!alive()) return;
 
@@ -349,21 +507,22 @@ async function execute(runtime: TaskRuntime): Promise<void> {
     // 即使被中断也保留已下载的分片，供续传使用
     runtime.results = results;
 
-    if (!alive()) return;
+    // 取消时存储已被清理，不能再写回；暂停 / 结束时先补完在途落库
+    if (stateOf(runtime) !== "canceled") {
+      await flushPending(runtime);
+    }
 
-    const completed = results.filter(
-      (result) => result.ok
-    ).length;
+    if (!alive()) {
+      // 暂停也要写入摘要，重启后据此判断该任务已下载多少
+      if (stateOf(runtime) === "paused") {
+        await writeSummary(runtime, summarize(results, initBytes));
+      }
 
-    const failedCount = results.length - completed;
+      return;
+    }
 
-    const bytes =
-      initBytes +
-      results.reduce(
-        (sum, result) =>
-          sum + (result.ok ? result.bytes : 0),
-        0
-      );
+    const { completed, failed: failedCount, bytes } =
+      summarize(results, initBytes);
 
     // 先把分片落到 IndexedDB，成功后再标记最终状态
     try {
@@ -438,6 +597,8 @@ async function startTask(message: StartTaskMessage) {
       playlistUrl,
       plan,
       results: [],
+      pending: [],
+      draining: null,
       state: "idle",
       gen: 0,
       controller: null,
@@ -551,10 +712,16 @@ function cancelTask(taskId: string): {
     error: undefined,
   });
 
-  // 取消即清理该任务在 IndexedDB 中的分片与摘要
-  void deleteTaskData(taskId).catch((error) => {
-    console.warn("清理分片存储失败：", error);
-  });
+  // 取消即清理该任务在 IndexedDB 中的分片与摘要。
+  // 先等在途落库结束，避免删除之后又被写回。
+  const inflight = runtime?.draining ?? Promise.resolve();
+
+  void inflight
+    .catch(() => {})
+    .then(() => deleteTaskData(taskId))
+    .catch((error) => {
+      console.warn("清理分片存储失败：", error);
+    });
 
   return { ok: true };
 }

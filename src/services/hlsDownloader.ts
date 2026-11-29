@@ -102,6 +102,18 @@ export interface DownloadSegmentsOptions {
   /** 进度回调，每次分片完成后触发 */
   onProgress?: (progress: HlsDownloadProgress) => void;
 
+  /**
+   * 单个分片落到终态（成功 / 失败 / 中断）时触发。
+   *
+   * 区别于 onProgress：这里能拿到该分片本身与它在结果数组中的下标，
+   * 便于调用方对成功的分片做增量持久化。
+   * 回调同步执行，不应在其中做耗时操作。
+   */
+  onSegment?: (
+    result: SegmentDownloadResult,
+    index: number
+  ) => void;
+
   /** 中断信号：暂停/取消时终止在途请求与后续调度 */
   signal?: AbortSignal;
 
@@ -272,6 +284,7 @@ export async function downloadSegments(
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = fetch,
     onProgress,
+    onSegment,
     signal,
     previous,
   } = options;
@@ -349,6 +362,7 @@ export async function downloadSegments(
     add(contribution(after));
     results[index] = after;
     report();
+    onSegment?.(after, index);
   };
 
   const markAborted = (
