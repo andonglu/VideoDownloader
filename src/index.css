@@ -259,6 +259,33 @@ body {
   padding: 8px;
 }
 
+.hls-variant-selectable {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.hls-variant-selectable:hover {
+  border-color: #0969da;
+}
+
+.hls-variant-selectable.is-selected {
+  border-color: #0969da;
+  background: #ddf4ff;
+}
+
+.hls-variant-selectable input {
+  margin: 3px 0 0;
+  accent-color: #0969da;
+  flex: none;
+}
+
+.hls-variant-body {
+  flex: 1;
+  min-width: 0;
+}
+
 .hls-variant-top {
   display: flex;
   justify-content: space-between;

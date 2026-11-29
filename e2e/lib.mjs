@@ -1,0 +1,220 @@
+/**
+ * e2e 共享脚手架：
+ * - 静态服务器（含可注入的合成路由）
+ * - 加载未打包扩展的持久化 Chromium 上下文
+ * - Popup「以普通标签页打开 + 切回测试页触发刷新」的绕行封装
+ * - 断言收集与截图
+ *
+ * 注意：PLAYWRIGHT_BROWSERS_PATH 必须在加载 playwright-core 之前设置，
+ * 因此 playwright-core 一律用动态 import。
+ */
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".m3u8": "application/vnd.apple.mpegurl",
+  ".ts": "video/mp2t",
+  ".mp4": "video/mp4",
+};
+
+export function startStaticServer({ root, port, routes = {} }) {
+  const server = http.createServer((req, res) => {
+    const clean = decodeURIComponent(req.url.split("?")[0]);
+
+    const route = routes[clean];
+
+    if (route) {
+      res.writeHead(route.status ?? 200, route.headers ?? {});
+      res.end(route.body ?? "");
+      return;
+    }
+
+    const file = path.join(root, clean);
+
+    if (!file.startsWith(root)) {
+      res.writeHead(403).end("Forbidden");
+      return;
+    }
+
+    fs.readFile(file, (err, data) => {
+      if (err) {
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("Not Found");
+        return;
+      }
+
+      res.writeHead(200, {
+        "content-type":
+          MIME[path.extname(file)] ?? "application/octet-stream",
+      });
+      res.end(data);
+    });
+  });
+
+  return new Promise((resolve) =>
+    server.listen(port, () => resolve(server))
+  );
+}
+
+export function closeServer(server) {
+  return new Promise((resolve) => server.close(resolve));
+}
+
+export async function launchExtension({ dist, browsersPath }) {
+  process.env.PLAYWRIGHT_BROWSERS_PATH ||= browsersPath;
+
+  const { chromium } = await import("playwright-core");
+
+  const userDataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "vd-e2e-")
+  );
+
+  const context = await chromium.launchPersistentContext(
+    userDataDir,
+    {
+      headless: false,
+      viewport: { width: 420, height: 900 },
+      args: [
+        `--disable-extensions-except=${dist}`,
+        `--load-extension=${dist}`,
+        "--disable-features=DisableLoadExtensionCommandLineSwitch",
+      ],
+    }
+  );
+
+  let serviceWorker = context.serviceWorkers()[0];
+
+  if (!serviceWorker) {
+    serviceWorker = await context.waitForEvent("serviceworker", {
+      timeout: 20000,
+    });
+  }
+
+  const extensionId = serviceWorker
+    .url()
+    .match(/chrome-extension:\/\/([a-z]+)\//)?.[1];
+
+  return { context, extensionId };
+}
+
+export async function openPopup(context, extensionId) {
+  const page = await context.newPage();
+  await page.goto(
+    `chrome-extension://${extensionId}/index.html`,
+    { waitUntil: "load" }
+  );
+  return page;
+}
+
+/**
+ * 让测试页成为 active tab，并主动触发 Popup 重新检测。
+ *
+ * 扩展 action 弹窗无法被程序化打开，所以 Popup 是当普通标签页打开的；
+ * 只有测试页处于 active 时，Popup 的 tabs.query 才会取到测试页。
+ */
+export async function refreshFrom(popup, testPage) {
+  await testPage.bringToFront();
+
+  await popup.evaluate(() => {
+    const btn = document.querySelector(".refresh-btn");
+    if (btn instanceof HTMLElement) btn.click();
+  });
+}
+
+/** 等待某个卡片出现指定文本，返回是否成功 */
+export async function waitForCard(
+  popup,
+  fragment,
+  expected,
+  timeout = 20000
+) {
+  try {
+    await popup.waitForFunction(
+      ({ frag, expect }) => {
+        const cards = [...document.querySelectorAll(".video-card")];
+
+        const card = cards.find((c) =>
+          c.querySelector(".video-url")?.textContent?.includes(frag)
+        );
+
+        return (
+          !!card &&
+          (card.textContent ?? "").includes(expect)
+        );
+      },
+      { frag: fragment, expect: expected },
+      { timeout }
+    );
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 取某个卡片的完整文本 */
+export function cardText(popup, fragment) {
+  return popup.evaluate((frag) => {
+    const cards = [...document.querySelectorAll(".video-card")];
+
+    const card = cards.find((c) =>
+      c.querySelector(".video-url")?.textContent?.includes(frag)
+    );
+
+    return card ? card.textContent ?? "" : "";
+  }, fragment);
+}
+
+export async function shoot(page, filePath) {
+  try {
+    await page.screenshot({ path: filePath, fullPage: true });
+  } catch (err) {
+    console.log(`  (screenshot ${filePath} failed: ${String(err)})`);
+  }
+}
+
+export function createChecker() {
+  const results = [];
+
+  function check(id, name, pass, detail = "") {
+    results.push({ id, name, pass, detail });
+
+    console.log(
+      `[${pass ? "PASS" : "FAIL"}] ${id} ${name}${
+        detail ? " — " + detail : ""
+      }`
+    );
+  }
+
+  function finish(reportPath) {
+    const failed = results.filter((r) => !r.pass);
+
+    if (reportPath) {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify(
+          { results, failed: failed.length },
+          null,
+          2
+        )
+      );
+    }
+
+    console.log(
+      `\n===== 汇总：${results.length - failed.length}/${results.length} 通过 =====`
+    );
+
+    if (failed.length) {
+      console.log(
+        "失败项：" + failed.map((f) => f.id).join(", ")
+      );
+    }
+
+    return failed.length;
+  }
+
+  return { check, finish, results };
+}

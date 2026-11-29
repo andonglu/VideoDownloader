@@ -1,3 +1,5 @@
+import { useState } from "react";
+
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize } from "../types/video";
 import type {
@@ -60,8 +62,12 @@ function formatPlaylistDuration(seconds: number): string {
 
 function HlsDetails({
   result,
+  selectedVariantUri,
+  onSelectVariant,
 }: {
   result?: HlsFetchResult;
+  selectedVariantUri: string | null;
+  onSelectVariant: (uri: string | null) => void;
 }) {
   if (!result) {
     return (
@@ -94,7 +100,11 @@ function HlsDetails({
   return (
     <div className="hls-panel">
       {playlist.type === "master" ? (
-        <MasterDetails playlist={playlist} />
+        <MasterDetails
+          playlist={playlist}
+          selectedVariantUri={selectedVariantUri}
+          onSelectVariant={onSelectVariant}
+        />
       ) : (
         <MediaDetails playlist={playlist} />
       )}
@@ -104,12 +114,38 @@ function HlsDetails({
 
 function MasterDetails({
   playlist,
+  selectedVariantUri,
+  onSelectVariant,
 }: {
   playlist: Extract<HlsPlaylist, { type: "master" }>;
+  selectedVariantUri: string | null;
+  onSelectVariant: (uri: string | null) => void;
 }) {
   const audioTracks = playlist.renditions.filter(
     (item) => item.type === "AUDIO"
   );
+
+  // 自动选择：在可播放变体中取峰值带宽最高者。
+  // I-Frame-only 变体只是预览轨道，不作为默认目标。
+  const playable = playlist.variants.filter(
+    (variant) => !variant.iframeOnly
+  );
+  const pool = playable.length > 0 ? playable : playlist.variants;
+
+  const autoVariant =
+    pool.length > 0
+      ? pool.reduce((best, current) =>
+          current.bandwidth > best.bandwidth ? current : best
+        )
+      : undefined;
+
+  const autoLabel = autoVariant
+    ? `${
+        autoVariant.resolution
+          ? `${autoVariant.resolution.width}×${autoVariant.resolution.height}`
+          : "分辨率未知"
+      } · ${formatBandwidth(autoVariant.bandwidth)}`
+    : "无可用变体";
 
   return (
     <>
@@ -127,58 +163,97 @@ function MasterDetails({
         </div>
       ) : (
         <div className="hls-variants">
+          <label
+            className={
+              "hls-variant hls-variant-selectable" +
+              (selectedVariantUri === null ? " is-selected" : "")
+            }
+            data-variant-uri="__auto__"
+          >
+            <input
+              type="radio"
+              name={`hls-variant-${playlist.url}`}
+              checked={selectedVariantUri === null}
+              onChange={() => onSelectVariant(null)}
+            />
+
+            <div className="hls-variant-body">
+              <div className="hls-variant-top">
+                <strong>自动（最高码率）</strong>
+                <span>{autoLabel}</span>
+              </div>
+            </div>
+          </label>
+
           {playlist.variants.map((variant, index) => {
             const resolution = variant.resolution
               ? `${variant.resolution.width}×${variant.resolution.height}`
               : "分辨率未知";
 
             return (
-              <div
-                className="hls-variant"
+              <label
+                className={
+                  "hls-variant hls-variant-selectable" +
+                  (selectedVariantUri === variant.uri
+                    ? " is-selected"
+                    : "")
+                }
+                data-variant-uri={variant.uri}
                 key={`${variant.uri}-${index}`}
               >
-                <div className="hls-variant-top">
-                  <strong>
-                    {variant.name ?? resolution}
-                  </strong>
-                  <span>{resolution}</span>
+                <input
+                  type="radio"
+                  name={`hls-variant-${playlist.url}`}
+                  checked={selectedVariantUri === variant.uri}
+                  onChange={() =>
+                    onSelectVariant(variant.uri)
+                  }
+                />
+
+                <div className="hls-variant-body">
+                  <div className="hls-variant-top">
+                    <strong>
+                      {variant.name ?? resolution}
+                    </strong>
+                    <span>{resolution}</span>
+                  </div>
+
+                  <div className="hls-variant-meta">
+                    峰值带宽：{formatBandwidth(variant.bandwidth)}
+                  </div>
+
+                  {variant.averageBandwidth !== undefined && (
+                    <div className="hls-variant-meta">
+                      平均带宽：
+                      {formatBandwidth(variant.averageBandwidth)}
+                    </div>
+                  )}
+
+                  {variant.frameRate !== undefined && (
+                    <div className="hls-variant-meta">
+                      帧率：{variant.frameRate} FPS
+                    </div>
+                  )}
+
+                  {variant.codecs && (
+                    <div className="hls-codecs">
+                      编码：{variant.codecs}
+                    </div>
+                  )}
+
+                  {variant.audioGroup && (
+                    <div className="hls-variant-meta">
+                      音轨组：{variant.audioGroup}
+                    </div>
+                  )}
+
+                  {variant.iframeOnly && (
+                    <div className="hls-variant-meta">
+                      I-Frame 预览变体
+                    </div>
+                  )}
                 </div>
-
-                <div className="hls-variant-meta">
-                  峰值带宽：{formatBandwidth(variant.bandwidth)}
-                </div>
-
-                {variant.averageBandwidth !== undefined && (
-                  <div className="hls-variant-meta">
-                    平均带宽：
-                    {formatBandwidth(variant.averageBandwidth)}
-                  </div>
-                )}
-
-                {variant.frameRate !== undefined && (
-                  <div className="hls-variant-meta">
-                    帧率：{variant.frameRate} FPS
-                  </div>
-                )}
-
-                {variant.codecs && (
-                  <div className="hls-codecs">
-                    编码：{variant.codecs}
-                  </div>
-                )}
-
-                {variant.audioGroup && (
-                  <div className="hls-variant-meta">
-                    音轨组：{variant.audioGroup}
-                  </div>
-                )}
-
-                {variant.iframeOnly && (
-                  <div className="hls-variant-meta">
-                    I-Frame 预览变体
-                  </div>
-                )}
-              </div>
+              </label>
             );
           })}
         </div>
@@ -287,6 +362,10 @@ export function VideoCard({
   onDownload,
   hlsResult,
 }: Props) {
+  const [selectedVariantUri, setSelectedVariantUri] = useState<
+    string | null
+  >(null);
+
   const res =
     video.width && video.height
       ? `${video.width}×${video.height}`
@@ -351,7 +430,11 @@ export function VideoCard({
       </div>
 
       {video.kind === "hls" && (
-        <HlsDetails result={hlsResult} />
+        <HlsDetails
+          result={hlsResult}
+          selectedVariantUri={selectedVariantUri}
+          onSelectVariant={setSelectedVariantUri}
+        />
       )}
 
       <div className="video-url" title={video.url}>
