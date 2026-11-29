@@ -88,13 +88,15 @@ export default function App() {
     []
   );
 
-  // 请求某个 M3U8（例如选中的 Variant 子播放列表）
-  const requestHlsPlaylist = useCallback(
-    async (url: string, tabId: number) => {
+  // 请求某个 M3U8（例如 Variant 对应的子播放列表）
+  const requestPlaylist = useCallback(
+    async (url: string) => {
+      if (currentTabId === null) return;
+
       try {
         const res = (await chrome.runtime.sendMessage({
           type: "GET_HLS_PLAYLIST",
-          tabId,
+          tabId: currentTabId,
           url,
         })) as { result?: HlsFetchResult };
 
@@ -111,7 +113,7 @@ export default function App() {
         });
       }
     },
-    [applyHlsResult]
+    [currentTabId, applyHlsResult]
   );
 
   // 选择清晰度：uri 为 null 表示恢复自动选择
@@ -128,12 +130,8 @@ export default function App() {
 
         return next;
       });
-
-      if (uri !== null && currentTabId !== null) {
-        void requestHlsPlaylist(uri, currentTabId);
-      }
     },
-    [currentTabId, requestHlsPlaylist]
+    []
   );
 
   const refresh = useCallback(async () => {
@@ -361,6 +359,7 @@ export default function App() {
         hlsResults={hlsResults}
         selectedVariants={selectedVariants}
         onSelectVariant={selectVariant}
+        onRequestPlaylist={requestPlaylist}
         downloadingId={downloadingId}
         onDownload={handleDownload}
       />

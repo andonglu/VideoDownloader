@@ -1,10 +1,11 @@
 /**
- * V0.2.2-B 端到端验收：获取 Variant Playlist（B1–B5）
+ * V0.2.2-B 端到端验收：获取 Variant Playlist（B0–B5）
  *
  * 覆盖：
+ * - 自动模式默认获取最高码率 Variant 的子 M3U8
  * - 选择 Variant 后按 Variant URI 请求子 M3U8
  * - 子播放列表内容对应所选 Variant（不同 Variant 内容不同）
- * - 切回自动时隐藏子播放列表面板
+ * - 切回自动时回到自动目标的子播放列表
  * - 子播放列表 404 时展示失败状态
  * - 重复选择命中缓存仍正常展示
  *
@@ -193,8 +194,31 @@ await testPage.waitForTimeout(300);
 await refreshFrom(popup, testPage);
 await waitForCard(popup, "/master.m3u8", "自动（最高码率）");
 
-// ---------- B1：选择 720p 变体后获取子播放列表 ----------
 const uri720 = `${BASE}${PLAYLIST_720}`;
+const uri1080 = `${BASE}${PLAYLIST_1080}`;
+
+// ---------- B0：自动模式自动获取最高码率 Variant 的子播放列表 ----------
+const okAuto = await waitForPanel(
+  popup,
+  "/master.m3u8",
+  "分片列表（2）"
+);
+
+const panelAutoInitial = await popup.evaluate(
+  readVariantPanel,
+  "/master.m3u8"
+);
+
+check(
+  "B0",
+  "自动模式默认获取最高码率 Variant 的子播放列表",
+  okAuto &&
+    panelAutoInitial.variantUri === uri1080 &&
+    panelAutoInitial.text.includes("子播放列表（自动目标）"),
+  JSON.stringify(panelAutoInitial)
+);
+
+// ---------- B1：选择 720p 变体后获取子播放列表 ----------
 await popup.evaluate(selectVariant, ["/master.m3u8", uri720]);
 
 const ok720 = await waitForPanel(
@@ -223,7 +247,6 @@ check(
 await shoot(popup, path.join(ARTIFACTS, "b1-variant-720.png"));
 
 // ---------- B2：切换 Variant 后内容随之变化 ----------
-const uri1080 = `${BASE}${PLAYLIST_1080}`;
 await popup.evaluate(selectVariant, ["/master.m3u8", uri1080]);
 
 const ok1080 = await waitForPanel(
@@ -247,9 +270,14 @@ check(
   JSON.stringify(panel1080)
 );
 
-// ---------- B3：切回自动后隐藏子播放列表面板 ----------
+// ---------- B3：切回自动后回到自动目标的子播放列表 ----------
 await popup.evaluate(selectVariant, ["/master.m3u8", "__auto__"]);
-await popup.waitForTimeout(200);
+
+const okBackAuto = await waitForPanel(
+  popup,
+  "/master.m3u8",
+  "子播放列表（自动目标）"
+);
 
 const panelAuto = await popup.evaluate(
   readVariantPanel,
@@ -258,9 +286,12 @@ const panelAuto = await popup.evaluate(
 
 check(
   "B3",
-  "切回自动选择时隐藏子播放列表面板",
-  !panelAuto.present,
-  `present=${panelAuto.present}`
+  "切回自动选择后展示自动目标的子播放列表",
+  okBackAuto &&
+    panelAuto.present &&
+    panelAuto.variantUri === uri1080 &&
+    panelAuto.text.includes("分片列表（2）"),
+  JSON.stringify(panelAuto)
 );
 
 // ---------- B5：重复选择命中缓存仍正常 ----------

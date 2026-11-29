@@ -1,18 +1,41 @@
+import { useEffect } from "react";
+
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize } from "../types/video";
 import type {
   HlsFetchResult,
   HlsPlaylist,
+  HlsVariant,
 } from "../types/hls";
 
 interface Props {
   video: DetectedVideo;
   downloading: boolean;
   onDownload: (video: DetectedVideo) => void;
-  hlsResult?: HlsFetchResult;
+  hlsResults: Map<string, HlsFetchResult>;
   selectedVariantUri: string | null;
-  variantResult?: HlsFetchResult;
   onSelectVariant: (uri: string | null) => void;
+  onRequestPlaylist: (uri: string) => void;
+}
+
+/**
+ * 自动模式的目标：最高码率的可播放 Variant。
+ *
+ * I-Frame-only 变体只是预览轨道，不参与普通视频的默认选择。
+ */
+function pickAutoVariant(
+  playlist: Extract<HlsPlaylist, { type: "master" }>
+): HlsVariant | undefined {
+  const playable = playlist.variants.filter(
+    (variant) => !variant.iframeOnly
+  );
+  const pool = playable.length > 0 ? playable : playlist.variants;
+
+  return pool.length > 0
+    ? pool.reduce((best, current) =>
+        current.bandwidth > best.bandwidth ? current : best
+      )
+    : undefined;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -133,17 +156,7 @@ function MasterDetails({
 
   // 自动选择：在可播放变体中取峰值带宽最高者。
   // I-Frame-only 变体只是预览轨道，不作为默认目标。
-  const playable = playlist.variants.filter(
-    (variant) => !variant.iframeOnly
-  );
-  const pool = playable.length > 0 ? playable : playlist.variants;
-
-  const autoVariant =
-    pool.length > 0
-      ? pool.reduce((best, current) =>
-          current.bandwidth > best.bandwidth ? current : best
-        )
-      : undefined;
+  const autoVariant = pickAutoVariant(playlist);
 
   const autoLabel = autoVariant
     ? `${
@@ -152,6 +165,10 @@ function MasterDetails({
           : "分辨率未知"
       } · ${formatBandwidth(autoVariant.bandwidth)}`
     : "无可用变体";
+
+  // 当前生效的 Variant：手动选择优先，否则回落到自动目标。
+  const effectiveVariantUri =
+    selectedVariantUri ?? autoVariant?.uri ?? null;
 
   return (
     <>
@@ -265,9 +282,10 @@ function MasterDetails({
         </div>
       )}
 
-      {selectedVariantUri && (
+      {effectiveVariantUri && (
         <VariantPlaylist
-          uri={selectedVariantUri}
+          uri={effectiveVariantUri}
+          auto={selectedVariantUri === null}
           result={variantResult}
         />
       )}
@@ -306,20 +324,24 @@ function MasterDetails({
 }
 
 /**
- * 已选中 Variant 对应的子播放列表。
+ * 当前生效 Variant 对应的子播放列表。
  */
 function VariantPlaylist({
   uri,
+  auto,
   result,
 }: {
   uri: string;
+  auto: boolean;
   result?: HlsFetchResult;
 }) {
   const name = shortUri(uri);
 
   return (
     <div className="hls-subplaylist" data-variant-uri={uri}>
-      <div className="hls-section-label">子播放列表</div>
+      <div className="hls-section-label">
+        子播放列表{auto ? "（自动目标）" : ""}
+      </div>
 
       {!result ? (
         <div className="hls-status">
@@ -496,11 +518,37 @@ export function VideoCard({
   video,
   downloading,
   onDownload,
-  hlsResult,
+  hlsResults,
   selectedVariantUri,
-  variantResult,
   onSelectVariant,
+  onRequestPlaylist,
 }: Props) {
+  const hlsResult =
+    video.kind === "hls"
+      ? hlsResults.get(video.url)
+      : undefined;
+
+  // 自动模式下的目标 Variant
+  const autoVariant =
+    hlsResult?.playlist?.type === "master"
+      ? pickAutoVariant(hlsResult.playlist)
+      : undefined;
+
+  const effectiveVariantUri =
+    selectedVariantUri ?? autoVariant?.uri ?? null;
+
+  const variantResult = effectiveVariantUri
+    ? hlsResults.get(effectiveVariantUri)
+    : undefined;
+
+  // 自动模式也要获取对应子播放列表；手动选择后同样由这里驱动。
+  useEffect(() => {
+    if (!effectiveVariantUri) return;
+    if (hlsResults.has(effectiveVariantUri)) return;
+
+    onRequestPlaylist(effectiveVariantUri);
+  }, [effectiveVariantUri, hlsResults, onRequestPlaylist]);
+
   const res =
     video.width && video.height
       ? `${video.width}×${video.height}`
