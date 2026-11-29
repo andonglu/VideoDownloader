@@ -564,6 +564,7 @@ const CONTROL_MESSAGES: Record<string, string> = {
   PAUSE_HLS_DOWNLOAD: "OFFSCREEN_PAUSE_TASK",
   RESUME_HLS_DOWNLOAD: "OFFSCREEN_RESUME_TASK",
   CANCEL_HLS_DOWNLOAD: "OFFSCREEN_CANCEL_TASK",
+  MERGE_HLS_DOWNLOAD: "OFFSCREEN_MERGE_TASK",
 };
 
 /**
@@ -767,11 +768,12 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    // 暂停 / 继续 / 取消 HLS 下载
+    // 暂停 / 继续 / 取消 / 合并 HLS 下载
     if (
       message?.type === "PAUSE_HLS_DOWNLOAD" ||
       message?.type === "RESUME_HLS_DOWNLOAD" ||
-      message?.type === "CANCEL_HLS_DOWNLOAD"
+      message?.type === "CANCEL_HLS_DOWNLOAD" ||
+      message?.type === "MERGE_HLS_DOWNLOAD"
     ) {
       controlHlsDownload(
         String(message.type),

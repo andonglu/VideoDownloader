@@ -12,6 +12,30 @@ export type HlsDownloadStatus =
   | "failed"
   | "canceled";
 
+/** 合并状态：由 Offscreen 在执行合并时上报 */
+export type HlsMergeStatus = "merging" | "merged" | "failed";
+
+/** 分片合并结果摘要（不含 Blob，Blob 保留在 Offscreen 供导出） */
+export interface HlsMergeState {
+  /** 合并状态 */
+  status: HlsMergeStatus;
+
+  /** 输出容器格式：存在初始化段即为 fmp4，否则为 ts */
+  format?: "ts" | "fmp4";
+
+  /** 参与合并的媒体分片数 */
+  segmentCount?: number;
+
+  /** 合并后字节数 */
+  bytes?: number;
+
+  /** 失败原因 */
+  error?: string;
+
+  /** 最近更新时间 */
+  updatedAt: number;
+}
+
 export interface HlsDownloadTask {
   /** 任务 ID */
   id: string;
@@ -46,6 +70,9 @@ export interface HlsDownloadTask {
   /** 失败原因 */
   error?: string;
 
+  /** 分片合并状态（点击「合并」后由 Offscreen 上报） */
+  merge?: HlsMergeState;
+
   /** 创建时间 */
   startedAt: number;
 
@@ -63,14 +90,16 @@ export interface HlsDownloadUpdatedMessage {
 export type HlsDownloadAction =
   | "pause"
   | "resume"
-  | "cancel";
+  | "cancel"
+  | "merge";
 
 /** Popup 请求控制某个下载任务 */
 export interface HlsDownloadControlMessage {
   type:
     | "PAUSE_HLS_DOWNLOAD"
     | "RESUME_HLS_DOWNLOAD"
-    | "CANCEL_HLS_DOWNLOAD";
+    | "CANCEL_HLS_DOWNLOAD"
+    | "MERGE_HLS_DOWNLOAD";
   taskId: string;
   tabId: number;
 }

@@ -24,6 +24,10 @@ import {
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
+import {
+  mergeTaskSegments,
+  type HlsMergeResult,
+} from "./services/hlsMerger";
 import type {
   HlsDownloadTask,
   StoredHlsSegment,
@@ -96,6 +100,12 @@ interface TaskRuntime {
 
 const tasks = new Map<string, HlsDownloadTask>();
 const runtimes = new Map<string, TaskRuntime>();
+
+/**
+ * 已合并产物（含 Blob），按任务 ID 保留在 Offscreen，
+ * 供后续导出与完整性验证阶段（V0.2.4-C）落盘使用。
+ */
+const merged = new Map<string, HlsMergeResult>();
 
 function errorText(error: unknown): string {
   return error instanceof Error
@@ -707,6 +717,9 @@ function cancelTask(taskId: string): {
     runtimes.delete(taskId);
   }
 
+  // 取消即丢弃已合并产物，避免占用内存
+  merged.delete(taskId);
+
   update(taskId, {
     status: "canceled",
     error: undefined,
@@ -724,6 +737,65 @@ function cancelTask(taskId: string): {
     });
 
   return { ok: true };
+}
+
+/**
+ * 合并任务分片：从 IndexedDB 读取已持久化分片，按播放顺序合成一个文件。
+ *
+ * 合并产物（Blob）保留在 Offscreen，供后续导出阶段落盘；
+ * 卡片只展示分片数 / 格式 / 大小等摘要。
+ */
+async function mergeTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  const task = tasks.get(taskId);
+
+  if (!task) {
+    return { ok: false, error: "任务不存在" };
+  }
+
+  if (task.status !== "completed") {
+    return {
+      ok: false,
+      error: "任务尚未下载完成，无法合并",
+    };
+  }
+
+  update(taskId, {
+    merge: { status: "merging", updatedAt: Date.now() },
+  });
+
+  try {
+    const result = await mergeTaskSegments(taskId);
+
+    // 产物保留给导出阶段，摘要通过任务广播回卡片
+    merged.set(taskId, result);
+
+    update(taskId, {
+      merge: {
+        status: "merged",
+        format: result.format,
+        segmentCount: result.segmentCount,
+        bytes: result.bytes,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return { ok: true };
+  } catch (error) {
+    const message = errorText(error);
+
+    update(taskId, {
+      merge: {
+        status: "failed",
+        error: message,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return { ok: false, error: message };
+  }
 }
 
 chrome.runtime.onMessage.addListener(
@@ -750,6 +822,12 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "OFFSCREEN_CANCEL_TASK") {
       sendResponse(cancelTask(String(message.taskId)));
       return false;
+    }
+
+    if (message?.type === "OFFSCREEN_MERGE_TASK") {
+      // 合并需要读取全部分片，异步完成后回报结果
+      void mergeTask(String(message.taskId)).then(sendResponse);
+      return true;
     }
 
     return false;

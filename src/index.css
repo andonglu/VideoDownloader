@@ -556,3 +556,13 @@ body {
 .hls-download-cancel:hover {
   background: #fff5f5;
 }
+
+.hls-download-merge {
+  color: #0b6bcb;
+  border-color: #a9cbef;
+  font-weight: 500;
+}
+
+.hls-download-merge:hover {
+  background: #f0f7ff;
+}

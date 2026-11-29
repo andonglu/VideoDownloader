@@ -411,7 +411,7 @@ export default function App() {
     [currentTabId, selectedVariants]
   );
 
-  // 控制 HLS 下载任务：暂停 / 继续 / 取消
+  // 控制 HLS 下载任务：暂停 / 继续 / 取消 / 合并
   const controlTask = useCallback(
     async (task: HlsDownloadTask, action: HlsDownloadAction) => {
       const type =
@@ -419,7 +419,9 @@ export default function App() {
           ? "PAUSE_HLS_DOWNLOAD"
           : action === "resume"
             ? "RESUME_HLS_DOWNLOAD"
-            : "CANCEL_HLS_DOWNLOAD";
+            : action === "merge"
+              ? "MERGE_HLS_DOWNLOAD"
+              : "CANCEL_HLS_DOWNLOAD";
 
       setStatus(null);
 
