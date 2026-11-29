@@ -495,6 +495,39 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // Popup 按需获取某个 M3U8（例如选中的 Variant 子播放列表）
+    if (message?.type === "GET_HLS_PLAYLIST") {
+      const tabId = Number(message.tabId);
+      const url = String(message.url ?? "");
+
+      if (!Number.isInteger(tabId)) {
+        sendResponse({
+          ok: false,
+          error: "缺少 Tab 信息",
+        });
+
+        return false;
+      }
+
+      // 复用与 HLS_DETECTED 相同的获取链路：
+      // 12 秒超时、2 MB 限制、跟随重定向、按 Tab + URL 缓存
+      getHlsPlaylist(tabId, url)
+        .then((result) => {
+          sendResponse({
+            ok: result.ok,
+            result,
+          });
+        })
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
+
+      return true;
+    }
+
     // 查询指定 Tab 的 HLS 解析结果
     if (message?.type === "GET_TAB_HLS_INFO") {
       const tabId = Number(message.tabId);

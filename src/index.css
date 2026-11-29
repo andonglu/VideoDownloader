@@ -286,6 +286,32 @@ body {
   min-width: 0;
 }
 
+.hls-subplaylist {
+  border-top: 1px dashed #d8dee4;
+  margin-top: 10px;
+  padding-top: 2px;
+}
+
+.hls-subplaylist-summary {
+  background: #f6f8fa;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+  color: #24292f;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.hls-subplaylist-error {
+  background: #fff5f5;
+  border: 1px solid #f0b8b8;
+  border-radius: 6px;
+  padding: 8px;
+  color: #b42318;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
 .hls-variant-top {
   display: flex;
   justify-content: space-between;

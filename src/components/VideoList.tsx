@@ -5,6 +5,8 @@ import type { HlsFetchResult } from "../types/hls";
 interface Props {
   videos: DetectedVideo[];
   hlsResults: Map<string, HlsFetchResult>;
+  selectedVariants: Map<string, string>;
+  onSelectVariant: (videoUrl: string, uri: string | null) => void;
   downloadingId: string | null;
   onDownload: (video: DetectedVideo) => void;
 }
@@ -12,6 +14,8 @@ interface Props {
 export function VideoList({
   videos,
   hlsResults,
+  selectedVariants,
+  onSelectVariant,
   downloadingId,
   onDownload,
 }: Props) {
@@ -27,19 +31,33 @@ export function VideoList({
 
   return (
     <div className="video-list">
-      {videos.map((video) => (
-        <VideoCard
-          key={video.id}
-          video={video}
-          hlsResult={
-            video.kind === "hls"
-              ? hlsResults.get(video.url)
-              : undefined
-          }
-          downloading={downloadingId === video.id}
-          onDownload={onDownload}
-        />
-      ))}
+      {videos.map((video) => {
+        const selectedVariantUri =
+          selectedVariants.get(video.url) ?? null;
+
+        return (
+          <VideoCard
+            key={video.id}
+            video={video}
+            hlsResult={
+              video.kind === "hls"
+                ? hlsResults.get(video.url)
+                : undefined
+            }
+            selectedVariantUri={selectedVariantUri}
+            variantResult={
+              selectedVariantUri
+                ? hlsResults.get(selectedVariantUri)
+                : undefined
+            }
+            onSelectVariant={(uri) =>
+              onSelectVariant(video.url, uri)
+            }
+            downloading={downloadingId === video.id}
+            onDownload={onDownload}
+          />
+        );
+      })}
     </div>
   );
 }

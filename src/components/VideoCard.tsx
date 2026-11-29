@@ -1,5 +1,3 @@
-import { useState } from "react";
-
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize } from "../types/video";
 import type {
@@ -12,6 +10,9 @@ interface Props {
   downloading: boolean;
   onDownload: (video: DetectedVideo) => void;
   hlsResult?: HlsFetchResult;
+  selectedVariantUri: string | null;
+  variantResult?: HlsFetchResult;
+  onSelectVariant: (uri: string | null) => void;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -63,10 +64,12 @@ function formatPlaylistDuration(seconds: number): string {
 function HlsDetails({
   result,
   selectedVariantUri,
+  variantResult,
   onSelectVariant,
 }: {
   result?: HlsFetchResult;
   selectedVariantUri: string | null;
+  variantResult?: HlsFetchResult;
   onSelectVariant: (uri: string | null) => void;
 }) {
   if (!result) {
@@ -103,6 +106,7 @@ function HlsDetails({
         <MasterDetails
           playlist={playlist}
           selectedVariantUri={selectedVariantUri}
+          variantResult={variantResult}
           onSelectVariant={onSelectVariant}
         />
       ) : (
@@ -115,10 +119,12 @@ function HlsDetails({
 function MasterDetails({
   playlist,
   selectedVariantUri,
+  variantResult,
   onSelectVariant,
 }: {
   playlist: Extract<HlsPlaylist, { type: "master" }>;
   selectedVariantUri: string | null;
+  variantResult?: HlsFetchResult;
   onSelectVariant: (uri: string | null) => void;
 }) {
   const audioTracks = playlist.renditions.filter(
@@ -259,6 +265,13 @@ function MasterDetails({
         </div>
       )}
 
+      {selectedVariantUri && (
+        <VariantPlaylist
+          uri={selectedVariantUri}
+          result={variantResult}
+        />
+      )}
+
       <div className="hls-section-label">
         音轨（{audioTracks.length}）
       </div>
@@ -289,6 +302,64 @@ function MasterDetails({
         播放列表版本：{playlist.version ?? "未知"}
       </div>
     </>
+  );
+}
+
+/**
+ * 已选中 Variant 对应的子播放列表。
+ *
+ * 仅展示「获取结果」的概要，详细分片列表在后续阶段补充。
+ */
+function VariantPlaylist({
+  uri,
+  result,
+}: {
+  uri: string;
+  result?: HlsFetchResult;
+}) {
+  const shortUri = (() => {
+    try {
+      const parsed = new URL(uri);
+      return parsed.pathname.split("/").filter(Boolean).pop() ?? uri;
+    } catch {
+      return uri;
+    }
+  })();
+
+  return (
+    <div className="hls-subplaylist" data-variant-uri={uri}>
+      <div className="hls-section-label">子播放列表</div>
+
+      {!result ? (
+        <div className="hls-status">
+          正在获取子播放列表（{shortUri}）…
+        </div>
+      ) : !result.ok || !result.playlist ? (
+        <div className="hls-subplaylist-error">
+          <div>子播放列表获取失败</div>
+          <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
+          <div className="hls-error-text">
+            {result.error ?? "未知错误"}
+          </div>
+        </div>
+      ) : result.playlist.type === "media" ? (
+        <div className="hls-subplaylist-summary">
+          已获取子播放列表（{shortUri}）· 媒体播放列表 ·{" "}
+          {result.playlist.segments.length} 个分片 ·{" "}
+          {formatPlaylistDuration(
+            result.playlist.segments.reduce(
+              (sum, segment) => sum + segment.duration,
+              0
+            )
+          )}
+        </div>
+      ) : (
+        <div className="hls-subplaylist-summary">
+          已获取子播放列表（{shortUri}）· 主播放列表 ·{" "}
+          {result.playlist.variants.length} 个变体
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -361,11 +432,10 @@ export function VideoCard({
   downloading,
   onDownload,
   hlsResult,
+  selectedVariantUri,
+  variantResult,
+  onSelectVariant,
 }: Props) {
-  const [selectedVariantUri, setSelectedVariantUri] = useState<
-    string | null
-  >(null);
-
   const res =
     video.width && video.height
       ? `${video.width}×${video.height}`
@@ -433,7 +503,8 @@ export function VideoCard({
         <HlsDetails
           result={hlsResult}
           selectedVariantUri={selectedVariantUri}
-          onSelectVariant={setSelectedVariantUri}
+          variantResult={variantResult}
+          onSelectVariant={onSelectVariant}
         />
       )}
 

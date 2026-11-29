@@ -41,6 +41,11 @@ export default function App() {
     Map<string, HlsFetchResult>
   >(() => new Map());
 
+  // 每张卡片当前选中的 Variant URI（Key 为卡片/M3U8 的 URL）
+  const [selectedVariants, setSelectedVariants] = useState<
+    Map<string, string>
+  >(() => new Map());
+
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
 
@@ -83,6 +88,54 @@ export default function App() {
     []
   );
 
+  // 请求某个 M3U8（例如选中的 Variant 子播放列表）
+  const requestHlsPlaylist = useCallback(
+    async (url: string, tabId: number) => {
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: "GET_HLS_PLAYLIST",
+          tabId,
+          url,
+        })) as { result?: HlsFetchResult };
+
+        if (res?.result) {
+          applyHlsResult(res.result);
+        }
+      } catch (err) {
+        // 消息通道异常时也落一条失败结果，避免一直停留在加载中
+        applyHlsResult({
+          ok: false,
+          url,
+          error: String(err),
+          fetchedAt: Date.now(),
+        });
+      }
+    },
+    [applyHlsResult]
+  );
+
+  // 选择清晰度：uri 为 null 表示恢复自动选择
+  const selectVariant = useCallback(
+    (videoUrl: string, uri: string | null) => {
+      setSelectedVariants((old) => {
+        const next = new Map(old);
+
+        if (uri === null) {
+          next.delete(videoUrl);
+        } else {
+          next.set(videoUrl, uri);
+        }
+
+        return next;
+      });
+
+      if (uri !== null && currentTabId !== null) {
+        void requestHlsPlaylist(uri, currentTabId);
+      }
+    },
+    [currentTabId, requestHlsPlaylist]
+  );
+
   const refresh = useCallback(async () => {
     setStatus(null);
 
@@ -102,6 +155,7 @@ export default function App() {
         sizeRequested.current.clear();
         setVideos([]);
         setHlsResults(new Map());
+        setSelectedVariants(new Map());
         setCurrentTabId(tab.id);
       }
 
@@ -305,6 +359,8 @@ export default function App() {
       <VideoList
         videos={videos}
         hlsResults={hlsResults}
+        selectedVariants={selectedVariants}
+        onSelectVariant={selectVariant}
         downloadingId={downloadingId}
         onDownload={handleDownload}
       />
