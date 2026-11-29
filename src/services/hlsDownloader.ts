@@ -1,8 +1,11 @@
 /**
  * HLS 分片下载引擎。
  *
- * 负责：并发下载、字节范围下载、失败重试、进度统计。
+ * 负责：并发下载、字节范围下载、失败重试、进度统计、中断（暂停/取消）。
  * 不负责：播放列表解析、分片合并、文件落盘。
+ *
+ * 通过 `signal` 支持中断：暂停或取消时终止在途请求并停止调度，
+ * 已经下载完成的分片会被保留，续传时通过 `previous` 跳过它们。
  */
 
 /** 字节范围（含首含尾） */
@@ -25,6 +28,17 @@ export interface DownloadSegmentSpec {
 
 /** 兼容简写：直接传 URI 字符串表示下载整个资源 */
 export type DownloadSegmentInput = string | DownloadSegmentSpec;
+
+/** 单个分片的完成情况 */
+export type SegmentOutcome =
+  /** 尚未尝试 */
+  | "pending"
+  /** 下载成功 */
+  | "success"
+  /** 重试耗尽后仍然失败 */
+  | "failed"
+  /** 被中断（暂停或取消） */
+  | "aborted";
 
 export interface HlsDownloadProgress {
   /** 分片总数 */
@@ -56,14 +70,17 @@ export interface SegmentDownloadResult {
   /** 下载字节数 */
   bytes: number;
 
-  /** 该分片实际重试次数 */
+  /** 该分片累计重试次数 */
   retries: number;
 
   /** 成功时的分片内容 */
   blob?: Blob;
 
-  /** 失败原因 */
+  /** 失败或中断原因 */
   error?: string;
+
+  /** 完成情况分类，便于续传时区分 */
+  outcome: SegmentOutcome;
 }
 
 export interface DownloadSegmentsOptions {
@@ -84,6 +101,12 @@ export interface DownloadSegmentsOptions {
 
   /** 进度回调，每次分片完成后触发 */
   onProgress?: (progress: HlsDownloadProgress) => void;
+
+  /** 中断信号：暂停/取消时终止在途请求与后续调度 */
+  signal?: AbortSignal;
+
+  /** 已有结果（续传）：ok 的分片会直接保留并跳过 */
+  previous?: SegmentDownloadResult[];
 }
 
 const DEFAULT_CONCURRENCY = 4;
@@ -91,8 +114,33 @@ const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 800;
 const DEFAULT_TIMEOUT_MS = 20_000;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** 可被中断的休眠：中断时立即返回，由调用方判断是否继续 */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      cleanup();
+      resolve();
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    signal?.addEventListener("abort", onAbort, {
+      once: true,
+    });
+  });
 }
 
 /**
@@ -104,9 +152,23 @@ function sleep(ms: number): Promise<void> {
 async function fetchSegmentBlob(
   spec: DownloadSegmentSpec,
   fetchImpl: typeof fetch,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<Blob> {
   const controller = new AbortController();
+
+  const onAbort = () => controller.abort();
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onAbort, {
+        once: true,
+      });
+    }
+  }
+
   const timeout = setTimeout(
     () => controller.abort(),
     timeoutMs
@@ -144,7 +206,10 @@ async function fetchSegmentBlob(
 
       // 服务器忽略了 Range，本地裁剪出所需范围
       if (response.status !== 206) {
-        blob = blob.slice(spec.range.start, spec.range.end + 1);
+        blob = blob.slice(
+          spec.range.start,
+          spec.range.end + 1
+        );
       }
 
       if (blob.size !== expected) {
@@ -157,11 +222,44 @@ async function fetchSegmentBlob(
     return blob;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** 单个结果对汇总指标的贡献 */
+function contribution(result: SegmentDownloadResult) {
+  switch (result.outcome) {
+    case "success":
+      return {
+        completed: 1,
+        failed: 0,
+        bytes: result.bytes,
+        retries: result.retries,
+      };
+
+    case "failed":
+      return {
+        completed: 0,
+        failed: 1,
+        bytes: 0,
+        retries: result.retries,
+      };
+
+    default:
+      return {
+        completed: 0,
+        failed: 0,
+        bytes: 0,
+        retries: 0,
+      };
   }
 }
 
 /**
  * 并发下载一组片段，返回每个片段的结果。
+ *
+ * 传入 `previous` 时按「续传」处理：已经成功的分片会被保留，
+ * 只处理仍处于 pending / failed / aborted 的分片。
  */
 export async function downloadSegments(
   items: DownloadSegmentInput[],
@@ -174,24 +272,62 @@ export async function downloadSegments(
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = fetch,
     onProgress,
+    signal,
+    previous,
   } = options;
 
   const specs: DownloadSegmentSpec[] = items.map((item) =>
     typeof item === "string" ? { uri: item } : item
   );
 
-  const results: SegmentDownloadResult[] = specs.map((spec) => ({
-    uri: spec.uri,
-    range: spec.range,
-    ok: false,
-    bytes: 0,
-    retries: 0,
-  }));
+  // 续传时保留已有结果（含 blob），否则全部初始化为 pending
+  const results: SegmentDownloadResult[] = specs.map(
+    (spec, index) => {
+      const prev = previous?.[index];
+
+      if (prev) {
+        return { ...prev };
+      }
+
+      return {
+        uri: spec.uri,
+        range: spec.range,
+        ok: false,
+        bytes: 0,
+        retries: 0,
+        outcome: "pending",
+      };
+    }
+  );
 
   let completed = 0;
   let failed = 0;
   let bytes = 0;
   let retries = 0;
+
+  const add = (
+    part: ReturnType<typeof contribution>
+  ) => {
+    completed += part.completed;
+    failed += part.failed;
+    bytes += part.bytes;
+    retries += part.retries;
+  };
+
+  const subtract = (
+    part: ReturnType<typeof contribution>
+  ) => {
+    completed -= part.completed;
+    failed -= part.failed;
+    bytes -= part.bytes;
+    retries -= part.retries;
+  };
+
+  // 以已有结果作为累计基线
+  for (const result of results) {
+    add(contribution(result));
+  }
+
   let nextIndex = 0;
 
   const report = () => {
@@ -204,8 +340,35 @@ export async function downloadSegments(
     });
   };
 
+  const setResult = (
+    index: number,
+    before: SegmentDownloadResult,
+    after: SegmentDownloadResult
+  ) => {
+    subtract(contribution(before));
+    add(contribution(after));
+    results[index] = after;
+    report();
+  };
+
+  const markAborted = (
+    index: number,
+    before: SegmentDownloadResult
+  ) => {
+    setResult(index, before, {
+      uri: specs[index].uri,
+      range: specs[index].range,
+      ok: false,
+      bytes: 0,
+      retries: before.retries,
+      error: "已中断",
+      outcome: "aborted",
+    });
+  };
+
   const runOne = async (index: number): Promise<void> => {
     const spec = specs[index];
+    const before = results[index];
 
     let lastError: unknown;
 
@@ -214,54 +377,61 @@ export async function downloadSegments(
       attempt <= maxRetries;
       attempt++
     ) {
+      if (signal?.aborted) {
+        markAborted(index, before);
+        return;
+      }
+
       try {
         const blob = await fetchSegmentBlob(
           spec,
           fetchImpl,
-          timeoutMs
+          timeoutMs,
+          signal
         );
 
-        results[index] = {
+        setResult(index, before, {
           uri: spec.uri,
           range: spec.range,
           ok: true,
           bytes: blob.size,
-          retries: attempt,
+          retries: before.retries + attempt,
           blob,
-        };
+          outcome: "success",
+        });
 
-        completed += 1;
-        bytes += blob.size;
-        retries += attempt;
-
-        report();
         return;
       } catch (error) {
         lastError = error;
 
+        // 被中断时不再重试，保留为可续传状态
+        if (signal?.aborted) {
+          markAborted(index, before);
+          return;
+        }
+
         if (attempt < maxRetries) {
-          await sleep(retryDelayMs * (attempt + 1));
+          await sleep(retryDelayMs * (attempt + 1), signal);
         }
       }
     }
 
-    results[index] = {
+    setResult(index, before, {
       uri: spec.uri,
       range: spec.range,
       ok: false,
       bytes: 0,
-      retries: maxRetries,
+      retries: before.retries + maxRetries,
       error:
         lastError instanceof Error
           ? lastError.message
           : String(lastError),
-    };
-
-    failed += 1;
-    retries += maxRetries;
-
-    report();
+      outcome: "failed",
+    });
   };
+
+  // 先上报一次基线，便于「无待处理分片」时也能更新进度
+  report();
 
   const workerCount = Math.max(
     1,
@@ -272,10 +442,15 @@ export async function downloadSegments(
     { length: workerCount },
     async () => {
       while (true) {
+        if (signal?.aborted) return;
+
         const index = nextIndex;
         nextIndex += 1;
 
         if (index >= specs.length) return;
+
+        // 续传：跳过已经成功的分片
+        if (results[index].ok) continue;
 
         await runOne(index);
       }

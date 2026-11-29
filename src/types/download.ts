@@ -7,8 +7,10 @@
 export type HlsDownloadStatus =
   | "queued"
   | "downloading"
+  | "paused"
   | "completed"
-  | "failed";
+  | "failed"
+  | "canceled";
 
 export interface HlsDownloadTask {
   /** 任务 ID */
@@ -55,4 +57,20 @@ export interface HlsDownloadTask {
 export interface HlsDownloadUpdatedMessage {
   type: "HLS_DOWNLOAD_UPDATED";
   task: HlsDownloadTask;
+}
+
+/** 用户对下载任务可执行的控制操作 */
+export type HlsDownloadAction =
+  | "pause"
+  | "resume"
+  | "cancel";
+
+/** Popup 请求控制某个下载任务 */
+export interface HlsDownloadControlMessage {
+  type:
+    | "PAUSE_HLS_DOWNLOAD"
+    | "RESUME_HLS_DOWNLOAD"
+    | "CANCEL_HLS_DOWNLOAD";
+  taskId: string;
+  tabId: number;
 }

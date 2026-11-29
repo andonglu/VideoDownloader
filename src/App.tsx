@@ -20,6 +20,7 @@ import type {
 } from "./types/hls";
 
 import type {
+  HlsDownloadAction,
   HlsDownloadTask,
   HlsDownloadUpdatedMessage,
 } from "./types/download";
@@ -410,6 +411,35 @@ export default function App() {
     [currentTabId, selectedVariants]
   );
 
+  // 控制 HLS 下载任务：暂停 / 继续 / 取消
+  const controlTask = useCallback(
+    async (task: HlsDownloadTask, action: HlsDownloadAction) => {
+      const type =
+        action === "pause"
+          ? "PAUSE_HLS_DOWNLOAD"
+          : action === "resume"
+            ? "RESUME_HLS_DOWNLOAD"
+            : "CANCEL_HLS_DOWNLOAD";
+
+      setStatus(null);
+
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type,
+          taskId: task.id,
+          tabId: task.tabId,
+        })) as { ok?: boolean; error?: string };
+
+        if (!res?.ok) {
+          setStatus(res?.error ?? "操作失败");
+        }
+      } catch (err) {
+        setStatus(`操作失败：${String(err)}`);
+      }
+    },
+    []
+  );
+
   const hostname = (() => {
     try {
       return pageUrl ? new URL(pageUrl).hostname : "…";
@@ -458,6 +488,7 @@ export default function App() {
         downloadTasks={downloadTasks}
         downloadingId={downloadingId}
         onDownload={handleDownload}
+        onTaskAction={controlTask}
       />
 
       <footer className="app-footer">

@@ -479,6 +479,20 @@ body {
   border-color: #f0b8b8;
 }
 
+.hls-download[data-task-status="paused"] {
+  background: #fffbf0;
+  border-color: #e6cf95;
+}
+
+.hls-download[data-task-status="canceled"] {
+  background: #f6f8fa;
+  border-color: #d8dee4;
+}
+
+.hls-download[data-task-status="canceled"] .hls-download-text {
+  color: #57606a;
+}
+
 .hls-download-text {
   color: #24292f;
   font-size: 12px;
@@ -509,4 +523,36 @@ body {
   height: 100%;
   background: #1f883d;
   transition: width 200ms ease;
+}
+
+.hls-download[data-task-status="paused"] .hls-download-bar i {
+  background: #bf8700;
+}
+
+.hls-download-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.hls-download-action {
+  border: 1px solid #d0d7de;
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 3px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hls-download-action:hover {
+  background: #eaeef2;
+}
+
+.hls-download-cancel {
+  color: #b42318;
+  border-color: #f0b8b8;
+}
+
+.hls-download-cancel:hover {
+  background: #fff5f5;
 }

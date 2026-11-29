@@ -499,6 +499,23 @@ async function startHlsDownload(
 ): Promise<HlsDownloadTask> {
   await ensureOffscreenDocument();
 
+  // 同一卡片重新下载时先清理旧任务，避免任务表累积
+  for (const [id, existing] of downloadTasks) {
+    if (
+      existing.tabId === tabId &&
+      existing.sourceUrl === sourceUrl
+    ) {
+      downloadTasks.delete(id);
+
+      void chrome.runtime
+        .sendMessage({
+          type: "OFFSCREEN_CANCEL_TASK",
+          taskId: id,
+        })
+        .catch(() => {});
+    }
+  }
+
   const now = Date.now();
 
   const task: HlsDownloadTask = {
@@ -540,6 +557,53 @@ async function startHlsDownload(
     });
 
   return task;
+}
+
+/** Popup 控制消息 → Offscreen 控制消息的映射 */
+const CONTROL_MESSAGES: Record<string, string> = {
+  PAUSE_HLS_DOWNLOAD: "OFFSCREEN_PAUSE_TASK",
+  RESUME_HLS_DOWNLOAD: "OFFSCREEN_RESUME_TASK",
+  CANCEL_HLS_DOWNLOAD: "OFFSCREEN_CANCEL_TASK",
+};
+
+/**
+ * 把暂停 / 继续 / 取消转发给 Offscreen Document 执行。
+ */
+async function controlHlsDownload(
+  type: string,
+  taskId: string,
+  tabId: number
+): Promise<{ ok: boolean; error?: string }> {
+  const task = downloadTasks.get(taskId);
+
+  if (
+    !task ||
+    (Number.isInteger(tabId) && task.tabId !== tabId)
+  ) {
+    return { ok: false, error: "任务不存在" };
+  }
+
+  const target = CONTROL_MESSAGES[type];
+
+  if (!target) {
+    return { ok: false, error: "不支持的操作" };
+  }
+
+  await ensureOffscreenDocument();
+
+  const response = (await chrome.runtime.sendMessage({
+    type: target,
+    taskId,
+  })) as { ok?: boolean; error?: string } | undefined;
+
+  if (response && response.ok === false) {
+    return {
+      ok: false,
+      error: response.error ?? "操作失败",
+    };
+  }
+
+  return { ok: true };
 }
 
 chrome.runtime.onMessage.addListener(
@@ -703,6 +767,28 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 暂停 / 继续 / 取消 HLS 下载
+    if (
+      message?.type === "PAUSE_HLS_DOWNLOAD" ||
+      message?.type === "RESUME_HLS_DOWNLOAD" ||
+      message?.type === "CANCEL_HLS_DOWNLOAD"
+    ) {
+      controlHlsDownload(
+        String(message.type),
+        String(message.taskId ?? ""),
+        Number(message.tabId)
+      )
+        .then(sendResponse)
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
+
+      return true;
+    }
+
     // 查询指定 Tab 的下载任务
     if (message?.type === "GET_DOWNLOAD_TASKS") {
       const tabId = Number(message.tabId);
@@ -784,6 +870,14 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   for (const [id, task] of downloadTasks) {
     if (task.tabId === tabId) {
       downloadTasks.delete(id);
+
+      // 通知引擎停止仍在进行的下载，释放已缓存分片
+      void chrome.runtime
+        .sendMessage({
+          type: "OFFSCREEN_CANCEL_TASK",
+          taskId: id,
+        })
+        .catch(() => {});
     }
   }
 });

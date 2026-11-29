@@ -6,7 +6,7 @@ import type {
   HlsFetchResult,
   HlsPlaylist,
 } from "../types/hls";
-import type { HlsDownloadTask } from "../types/download";
+import type { HlsDownloadTask, HlsDownloadAction } from "../types/download";
 
 import { pickAutoVariant } from "../services/hlsSelection";
 
@@ -19,6 +19,7 @@ interface Props {
   onSelectVariant: (uri: string | null) => void;
   onRequestPlaylist: (uri: string) => void;
   downloadTask?: HlsDownloadTask;
+  onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -514,12 +515,17 @@ function formatBytes(bytes: number): string {
 }
 
 /**
- * HLS 分片下载进度：状态文案 + 进度条 + 重试提示。
+ * HLS 分片下载进度：状态文案 + 进度条 + 重试提示 + 操作按钮。
  */
 function HlsDownloadStatus({
   task,
+  onAction,
 }: {
   task: HlsDownloadTask;
+  onAction: (
+    task: HlsDownloadTask,
+    action: HlsDownloadAction
+  ) => void;
 }) {
   let text: string;
 
@@ -532,6 +538,16 @@ function HlsDownloadStatus({
       text =
         `下载分片 ${task.completed}/${task.total}` +
         ` · ${formatBytes(task.bytes)}`;
+      break;
+
+    case "paused":
+      text =
+        `已暂停（${task.completed}/${task.total}，` +
+        `${formatBytes(task.bytes)}）`;
+      break;
+
+    case "canceled":
+      text = "已取消";
       break;
 
     case "completed":
@@ -548,6 +564,29 @@ function HlsDownloadStatus({
     task.total > 0
       ? Math.round((task.completed / task.total) * 100)
       : 0;
+
+  // 进行中 / 已暂停 / 失败 时提供操作按钮
+  const actions: {
+    key: HlsDownloadAction;
+    label: string;
+  }[] =
+    task.status === "downloading" ||
+    task.status === "queued"
+      ? [
+          { key: "pause", label: "暂停" },
+          { key: "cancel", label: "取消" },
+        ]
+      : task.status === "paused"
+        ? [
+            { key: "resume", label: "继续" },
+            { key: "cancel", label: "取消" },
+          ]
+        : task.status === "failed"
+          ? [
+              { key: "resume", label: "重试" },
+              { key: "cancel", label: "取消" },
+            ]
+          : [];
 
   return (
     <div
@@ -567,6 +606,21 @@ function HlsDownloadStatus({
           <i style={{ width: `${percent}%` }} />
         </div>
       )}
+
+      {actions.length > 0 && (
+        <div className="hls-download-actions">
+          {actions.map((action) => (
+            <button
+              key={action.key}
+              type="button"
+              className={`hls-download-action hls-download-${action.key}`}
+              onClick={() => onAction(task, action.key)}
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -580,6 +634,7 @@ export function VideoCard({
   onSelectVariant,
   onRequestPlaylist,
   downloadTask,
+  onTaskAction,
 }: Props) {
   const hlsResult =
     video.kind === "hls"
@@ -642,10 +697,11 @@ export function VideoCard({
     video.kind === "unknown" ||
     video.kind === "hls";
 
-  // HLS 分片任务进行中时不允许重复触发
+  // HLS 分片任务未结束时不允许重复触发
   const taskActive =
     downloadTask?.status === "queued" ||
-    downloadTask?.status === "downloading";
+    downloadTask?.status === "downloading" ||
+    downloadTask?.status === "paused";
 
   return (
     <div className="video-card">
@@ -696,13 +752,20 @@ export function VideoCard({
       >
         {!supported
           ? "暂不支持下载"
-          : taskActive || downloading
+          : downloading
             ? "下载中…"
-            : "下载"}
+            : downloadTask?.status === "paused"
+              ? "已暂停"
+              : taskActive
+                ? "下载中…"
+                : "下载"}
       </button>
 
       {video.kind === "hls" && downloadTask && (
-        <HlsDownloadStatus task={downloadTask} />
+        <HlsDownloadStatus
+          task={downloadTask}
+          onAction={onTaskAction}
+        />
       )}
     </div>
   );

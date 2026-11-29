@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   downloadSegments,
   type HlsDownloadProgress,
+  type SegmentDownloadResult,
 } from "./hlsDownloader";
 
 function okResponse(bytes: number): Response {
@@ -112,7 +113,15 @@ describe("HLS 分片下载引擎", () => {
 
     expect(results[2].ok).toBe(false);
 
-    expect(progress).toHaveLength(3);
+    // 首次为基线上报，其后每个分片完成各上报一次
+    expect(progress).toHaveLength(4);
+    expect(progress[0]).toEqual({
+      total: 3,
+      completed: 0,
+      failed: 0,
+      bytes: 0,
+      retries: 0,
+    });
     expect(progress[progress.length - 1]).toEqual({
       total: 3,
       completed: 2,
@@ -185,5 +194,110 @@ describe("HLS 分片下载引擎", () => {
 
     expect(results[0].ok).toBe(false);
     expect(results[0].error).toContain("字节范围长度不符");
+  });
+
+  it("中断在途请求并标记为 aborted", async () => {
+    const controller = new AbortController();
+
+    const fetchImpl = (async (
+      _uri: string,
+      init?: RequestInit
+    ) => {
+      const signal = init?.signal as AbortSignal;
+
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(
+          () => resolve(okResponse(10)),
+          1000
+        );
+
+        signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new Error("aborted"));
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    setTimeout(() => controller.abort(), 5);
+
+    const results = await downloadSegments(["a", "b"], {
+      concurrency: 1,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      signal: controller.signal,
+      fetchImpl,
+    });
+
+    expect(results[0].outcome).toBe("aborted");
+    expect(results[0].ok).toBe(false);
+    expect(results[0].error).toBe("已中断");
+    expect(results[1].outcome).toBe("pending");
+  });
+
+  it("续传时跳过已成功的分片", async () => {
+    const called: string[] = [];
+
+    const fetchImpl = (async (uri: string) => {
+      called.push(uri);
+      return okResponse(10);
+    }) as unknown as typeof fetch;
+
+    const previous: SegmentDownloadResult[] = [
+      {
+        uri: "a",
+        ok: true,
+        bytes: 10,
+        retries: 0,
+        blob: new Blob(["x".repeat(10)]),
+        outcome: "success",
+      },
+    ];
+
+    const results = await downloadSegments(["a", "b"], {
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fetchImpl,
+      previous,
+    });
+
+    expect(called).toEqual(["b"]);
+    expect(results[0].ok).toBe(true);
+    expect(results[1].ok).toBe(true);
+    expect(results[1].outcome).toBe("success");
+  });
+
+  it("续传时以已有结果作为进度基线", async () => {
+    const fetchImpl = (async () =>
+      okResponse(10)) as unknown as typeof fetch;
+
+    const progress: HlsDownloadProgress[] = [];
+
+    const previous: SegmentDownloadResult[] = [
+      {
+        uri: "a",
+        ok: true,
+        bytes: 10,
+        retries: 0,
+        blob: new Blob(["x".repeat(10)]),
+        outcome: "success",
+      },
+    ];
+
+    const results = await downloadSegments(["a", "b"], {
+      maxRetries: 0,
+      retryDelayMs: 0,
+      fetchImpl,
+      previous,
+      onProgress: (p) => progress.push({ ...p }),
+    });
+
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(progress[progress.length - 1]).toEqual({
+      total: 2,
+      completed: 2,
+      failed: 0,
+      bytes: 20,
+      retries: 0,
+    });
   });
 });
