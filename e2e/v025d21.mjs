@@ -411,6 +411,23 @@ const newTabId = await popup2.evaluate(activeTabIdFn);
 const globalList = await popup2.evaluate(readGlobalListFn);
 const domTask = globalList.find((t) => t.id === restored?.id) ?? null;
 
+// D2.2-C：Tab ID 变化是 D2.1-1 的前提，独立断言并显式报告环境限制，
+// 避免「Tab ID 没变」时仍误以为验证了「不依赖 tabId」。
+check(
+  "D2.1-1 TabID",
+  "浏览器重启后当前 Tab ID 必须与原 Tab ID 不同（否则无法证明全局列表不依赖 tabId）",
+  newTabId !== tabIdBefore,
+  JSON.stringify({
+    tabIdBefore,
+    newTabId,
+    tabIdChanged: newTabId !== tabIdBefore,
+    note:
+      newTabId === tabIdBefore
+        ? "环境未产生新的 Tab ID（部分浏览器会复用 tabId），本用例在该环境下无法独立验证"
+        : "ok",
+  })
+);
+
 check(
   "D2.1-1",
   "浏览器重启后原 Tab ID 改变，任务仍在「下载任务（全部）」列表显示（含状态、分片数与来源 tabId）",

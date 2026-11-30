@@ -479,3 +479,172 @@ describe("V0.2.5-D2.1 初始化段与分片完整性校验", () => {
     expect(data?.audioResults.every((item) => item.ok)).toBe(true);
   });
 });
+
+/**
+ * V0.2.5-D2.2 初始化段数据有效性。
+ *
+ * 记录存在但 Blob 缺失 / 为空 / 与 size 不一致时都属于损坏数据，
+ * 不能被当作有效初始化段；同时普通 TS 任务不得因此被误判为不完整。
+ */
+describe("V0.2.5-D2.2 初始化段数据有效性", () => {
+  it("D2.2-B1 视频 init 记录存在但 Blob 缺失时不得标记完成，且恢复时需重新下载", () => {
+    const taskId = "d22-b1";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["f0.mp4"], "init.mp4"),
+    });
+
+    // 记录存在，但 Blob 字段损坏（空引用）
+    const segments = [
+      {
+        ...segment(taskId, "init", 0, "init.mp4", 10),
+        blob: undefined as unknown as Blob,
+      },
+      segment(taskId, "media", 0, "f0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("视频轨");
+    expect(snapshot.error).toContain("初始化段");
+
+    // 损坏的初始化段不能被标记为 success，应重新下载
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.init).toBeUndefined();
+    expect(data?.results.every((item) => item.ok)).toBe(true);
+  });
+
+  it("D2.2-B2 视频 init 为空 Blob（0 字节）时不得标记完成", () => {
+    const taskId = "d22-b2";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["f0.mp4"], "init.mp4"),
+    });
+
+    // 空 Blob：size 为 0
+    const segments = [
+      segment(taskId, "init", 0, "init.mp4", 0),
+      segment(taskId, "media", 0, "f0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("初始化段");
+
+    expect(rebuildRuntimeData(rec, segments)?.init).toBeUndefined();
+  });
+
+  it("D2.2-B3 音轨 audio-init 为空 Blob 时不得标记完成", () => {
+    const taskId = "d22-b3";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["v0.mp4"], "vinit.mp4"),
+      audio: {
+        format: "fmp4",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: 10,
+        url: "https://cdn.test/audio.m3u8",
+        rendition: { groupId: "aac", name: "zh" },
+        plan: plan(["a0.mp4"], "ainit.mp4"),
+      },
+    });
+
+    // 视频轨完整；音轨初始化段为空 Blob
+    const segments = [
+      segment(taskId, "init", 0, "vinit.mp4", 10),
+      segment(taskId, "media", 0, "v0.mp4", 10),
+      segment(taskId, "audio-init", 0, "ainit.mp4", 0),
+      segment(taskId, "audio", 0, "a0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("音轨");
+    expect(snapshot.error).toContain("初始化段");
+
+    const data = rebuildRuntimeData(rec, segments);
+
+    // 视频轨仍正常，音轨初始化段因数据无效而需重新下载
+    expect(data?.init?.ok).toBe(true);
+    expect(data?.audioInit).toBeUndefined();
+  });
+
+  it("D2.2-B4 初始化段 Blob 字节数与记录 size 不一致时不得标记完成", () => {
+    const taskId = "d22-b4";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["f0.mp4"], "init.mp4"),
+    });
+
+    // Blob 实际 4 字节，记录却声称 10 字节
+    const segments = [
+      {
+        ...segment(taskId, "init", 0, "init.mp4", 10),
+        blob: new Blob([new Uint8Array(4)]),
+      },
+      segment(taskId, "media", 0, "f0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("初始化段");
+
+    expect(rebuildRuntimeData(rec, segments)?.init).toBeUndefined();
+  });
+
+  it("D2.2-B5 普通 TS 任务不引入初始化段要求，恢复不受影响", () => {
+    const taskId = "d22-b5";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "ts",
+      totalSegments: 3,
+      completedSegments: 3,
+      plan: plan(["s0.ts", "s1.ts", "s2.ts"]),
+    });
+
+    // 无 EXT-X-MAP，只有媒体分片，且带真实字节
+    const segments = [
+      segment(taskId, "media", 0, "s0.ts", 8),
+      segment(taskId, "media", 1, "s1.ts", 12),
+      segment(taskId, "media", 2, "s2.ts", 16),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("completed");
+
+    const data = rebuildRuntimeData(rec, segments);
+
+    // TS 本就无初始化段，这不构成「缺失」
+    expect(data?.init).toBeUndefined();
+    expect(data?.results.every((item) => item.ok)).toBe(true);
+    expect(data?.results.map((item) => item.bytes)).toEqual([
+      8, 12, 16,
+    ]);
+  });
+});
