@@ -945,6 +945,23 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 查询全部下载任务（不区分 Tab）
+    //
+    // 浏览器重启后标签页 ID 会变化，仅按 tabId 查询会丢失历史任务；
+    // 全局列表保留原始 tabId / sourceUrl 作为来源信息，供 Popup 展示与
+    // 对恢复出的任务执行继续 / 取消 / 合并 / 导出。
+    if (message?.type === "GET_ALL_DOWNLOAD_TASKS") {
+      hydrateDownloadTasks()
+        .catch(() => {})
+        .then(() => {
+          sendResponse({
+            tasks: [...downloadTasks.values()],
+          });
+        });
+
+      return true;
+    }
+
     // Offscreen 上报下载进度
     if (message?.type === "HLS_DOWNLOAD_UPDATED") {
       const task = message.task as HlsDownloadTask | undefined;

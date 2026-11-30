@@ -176,6 +176,14 @@ interface TaskRuntime {
 
   /** 当前执行流程的中断控制器 */
   controller: AbortController | null;
+
+  /**
+   * 任务元数据是否已成功写入 IndexedDB。
+   *
+   * 首次写入失败时为 false：此时不能启动下载（否则会产生无法归属到任务
+   * 的分片记录），任务置为 failed，用户重试时再重新初始化存储。
+   */
+  initialized: boolean;
 }
 
 const tasks = new Map<string, HlsDownloadTask>();
@@ -1045,6 +1053,7 @@ async function startTask(message: StartTaskMessage) {
       state: "idle",
       gen: 0,
       controller: null,
+      initialized: false,
     });
 
     const audioState: HlsAudioTrackState | undefined = audio
@@ -1071,28 +1080,52 @@ async function startTask(message: StartTaskMessage) {
 
     const runtime = runtimes.get(message.taskId);
 
-    if (runtime) {
-      // 首次落盘任务记录（含完整分片计划），使任务在 Offscreen /
-      // Service Worker / 浏览器重启后仍可被重建与续传。
-      try {
-        await writeSummary(
-          runtime,
-          { completed: 0, failed: 0, bytes: 0 },
-          audioSummary(runtime),
-          "downloading"
-        );
-      } catch (error) {
-        console.warn("任务摘要首次落库失败：", error);
-      }
+    if (!runtime) return;
 
-      void execute(runtime);
+    // 首次落盘任务记录（含完整分片计划），使任务在 Offscreen /
+    // Service Worker / 浏览器重启后仍可被重建与续传。
+    // 写入失败时不能启动下载：分片将无法归属到任务，故直接置为失败并
+    // 保留 runtime，用户点击「重试」可重新初始化存储。
+    try {
+      await writeInitialSummary(runtime);
+    } catch (error) {
+      runtime.state = "paused";
+
+      update(message.taskId, {
+        status: "failed",
+        error: storageErrorText(error),
+      });
+
+      return;
     }
+
+    void execute(runtime);
   } catch (error) {
     update(message.taskId, {
       status: "failed",
       error: errorText(error),
     });
   }
+}
+
+/** 首次写入任务元数据；失败时抛出，由调用方决定是否中止启动 */
+async function writeInitialSummary(runtime: TaskRuntime): Promise<void> {
+  await writeSummary(
+    runtime,
+    { completed: 0, failed: 0, bytes: 0 },
+    audioSummary(runtime),
+    "downloading"
+  );
+
+  runtime.initialized = true;
+}
+
+/** 存储不可用（任务元数据写入失败）时给用户的明确提示 */
+function storageErrorText(error: unknown): string {
+  return (
+    `任务初始化失败：无法写入本地存储（${errorText(error)}）。` +
+    `已保存的下载未被启动，请点击「重试」重新初始化。`
+  );
 }
 
 /** 恢复流程的在途 Promise，避免重复初始化导致并发恢复 */
@@ -1154,6 +1187,8 @@ async function restoreTasks(): Promise<void> {
           state: status === "completed" ? "idle" : "paused",
           gen: 0,
           controller: null,
+          // 恢复自 IndexedDB：任务记录已存在，无需再次初始化存储
+          initialized: true,
         });
       }
 
@@ -1197,10 +1232,10 @@ function pauseTask(taskId: string): {
 }
 
 /** 继续：从暂停或失败状态恢复，只处理未完成的分片 */
-function resumeTask(taskId: string): {
+async function resumeTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-} {
+}> {
   const runtime = runtimes.get(taskId);
   const task = tasks.get(taskId);
 
@@ -1221,6 +1256,22 @@ function resumeTask(taskId: string): {
     task.status !== "failed"
   ) {
     return { ok: false, error: "当前状态无法继续" };
+  }
+
+  // 首次任务元数据可能因存储故障未写入（见 startTask）。重试时先重新
+  // 初始化存储，写入失败就不再启动下载，保持可重试的失败态，避免产生
+  // 无法归属到任务的分片记录。
+  if (!runtime.initialized) {
+    try {
+      await writeInitialSummary(runtime);
+    } catch (error) {
+      update(taskId, {
+        status: "failed",
+        error: storageErrorText(error),
+      });
+
+      return { ok: false, error: errorText(error) };
+    }
   }
 
   update(taskId, { status: "downloading" });
@@ -1583,10 +1634,13 @@ chrome.runtime.onMessage.addListener(
           if (message.type === "OFFSCREEN_PAUSE_TASK") {
             sendResponse(pauseTask(taskId));
           } else if (message.type === "OFFSCREEN_RESUME_TASK") {
-            sendResponse(resumeTask(taskId));
+            // resumeTask 可能先重新初始化存储，故为异步
+            return resumeTask(taskId).then(sendResponse);
           } else {
             sendResponse(cancelTask(taskId));
           }
+
+          return undefined;
         });
 
       return true;

@@ -6,6 +6,7 @@ import {
 } from "react";
 
 import { VideoList } from "./components/VideoList";
+import { HlsDownloadStatus } from "./components/VideoCard";
 
 import {
   type DetectedVideo,
@@ -56,6 +57,14 @@ export default function App() {
   const [downloadTasks, setDownloadTasks] = useState<
     Map<string, HlsDownloadTask>
   >(() => new Map());
+
+  // 全部下载任务（不依赖当前 tabId）
+  //
+  // 浏览器重启后标签页 ID 会变化，仅按 tabId 查询会丢失历史任务；这里保存
+  // 全局任务列表，与「当前页面检测结果」完全分离，避免两者混淆。
+  const [globalTasks, setGlobalTasks] = useState<
+    HlsDownloadTask[]
+  >([]);
 
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
@@ -113,6 +122,33 @@ export default function App() {
     []
   );
 
+  // 合并一条全局任务快照（存在则覆盖，不存在则追加）
+  const upsertGlobalTask = useCallback(
+    (task: HlsDownloadTask) => {
+      setGlobalTasks((old) => {
+        const next = old.filter((item) => item.id !== task.id);
+        next.push(task);
+        return next;
+      });
+    },
+    []
+  );
+
+  // 拉取全部下载任务（与当前标签页无关）
+  const refreshGlobalTasks = useCallback(async () => {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: "GET_ALL_DOWNLOAD_TASKS",
+      })) as { tasks?: HlsDownloadTask[] };
+
+      if (Array.isArray(res?.tasks)) {
+        setGlobalTasks(res.tasks);
+      }
+    } catch {
+      // 拉取失败时保留已有列表，避免界面闪烁
+    }
+  }, []);
+
   // 请求某个 M3U8（例如 Variant 对应的子播放列表）
   const requestPlaylist = useCallback(
     async (url: string) => {
@@ -161,6 +197,9 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     setStatus(null);
+
+    // 全局任务列表与当前标签页无关，始终刷新
+    void refreshGlobalTasks();
 
     try {
       const [tab] = await chrome.tabs.query({
@@ -227,6 +266,7 @@ export default function App() {
     applyResponse,
     applyHlsResults,
     applyTasks,
+    refreshGlobalTasks,
     currentTabId,
   ]);
 
@@ -293,7 +333,10 @@ export default function App() {
 
       const task = message.task;
 
-      // 只接收当前 Tab 的任务
+      // 全局任务列表与 Tab 无关，任何任务的更新都要反映到列表
+      upsertGlobalTask(task);
+
+      // 当前页面卡片只关心当前 Tab 的任务
       if (task.tabId !== currentTabId) {
         return;
       }
@@ -310,7 +353,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [currentTabId]);
+  }, [currentTabId, upsertGlobalTask]);
 
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
@@ -494,6 +537,38 @@ export default function App() {
         onDownload={handleDownload}
         onTaskAction={controlTask}
       />
+
+      {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
+      {globalTasks.length > 0 && (
+        <section className="download-tasks">
+          <div className="summary download-tasks-head">
+            <span>下载任务（全部）{globalTasks.length}</span>
+          </div>
+
+          <div className="download-task-list">
+            {globalTasks.map((task) => (
+              <div
+                className="download-task"
+                key={task.id}
+                data-task-id={task.id}
+                data-task-tab={task.tabId}
+              >
+                <div
+                  className="download-task-url"
+                  title={task.sourceUrl}
+                >
+                  {task.sourceUrl}
+                </div>
+
+                <HlsDownloadStatus
+                  task={task}
+                  onAction={controlTask}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <footer className="app-footer">
         V0.2.3 · MP4 / WebM / HLS · 实时检测

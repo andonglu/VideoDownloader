@@ -624,8 +624,10 @@ function audioText(task: HlsDownloadTask): string {
 
 /**
  * HLS 分片下载进度：状态文案 + 进度条 + 重试提示 + 操作按钮。
+ *
+ * 同时供当前页面卡片与「全部下载任务」列表复用，保证两处状态与操作一致。
  */
-function HlsDownloadStatus({
+export function HlsDownloadStatus({
   task,
   onAction,
 }: {

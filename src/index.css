@@ -106,6 +106,40 @@ body {
   overflow-y: auto;
 }
 
+/* 全局下载任务：与上方「当前页面检测结果」独立分区 */
+.download-tasks {
+  margin-top: 14px;
+}
+
+.download-tasks-head {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+.download-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.download-task {
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  padding: 10px;
+  background: #fff;
+}
+
+.download-task-url {
+  font-size: 12px;
+  color: #57606a;
+  margin-bottom: 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .video-card {
   border: 1px solid #d0d7de;
   border-radius: 8px;

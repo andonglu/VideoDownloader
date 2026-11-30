@@ -21,6 +21,7 @@ import type {
   StoredAudioRendition,
   StoredHlsSegment,
   StoredHlsSegmentType,
+  StoredTrackPlan,
 } from "../types/download";
 import type { HlsRendition } from "../types/hls";
 import type { SegmentDownloadResult } from "./hlsDownloader";
@@ -102,26 +103,115 @@ function audioTotal(record: HlsStorageTask): number {
   );
 }
 
-/** 已持久化的分片是否已覆盖全部轨道 */
-function isComplete(
+/** 恢复完整性评估结果 */
+export interface RecoveryAssessment {
+  /** 该任务的必需数据是否都已持久化 */
+  complete: boolean;
+
+  /** 不可完整恢复时的缺失原因（用于提示用户） */
+  reason?: string;
+}
+
+/**
+ * 校验单个轨道（视频 / 独立音轨）的持久化完整性，返回缺失原因。
+ *
+ * 检查项：
+ * - 计划含初始化段（EXT-X-MAP）时必须存在对应类型的初始化段记录；
+ * - 媒体分片下标必须从 0 连续覆盖到计划总数；
+ * - 已落库分片的 URI 必须与计划一致（避免把过期分片当作已下载）。
+ *
+ * 完整时返回 undefined。旧记录没有计划时只能退化为「按分片数 + 下标连续」
+ * 判定，URI 一致性无法校验。
+ */
+function assessTrack(
+  segments: StoredHlsSegment[],
+  mediaType: StoredHlsSegmentType,
+  initType: StoredHlsSegmentType,
+  plan: StoredTrackPlan | undefined,
+  total: number,
+  label: string
+): string | undefined {
+  if (
+    plan?.init &&
+    !segments.some((item) => item.type === initType)
+  ) {
+    return `${label}缺少初始化段（EXT-X-MAP）`;
+  }
+
+  const expected = plan?.segments.length ?? total;
+
+  if (expected === 0) return undefined;
+
+  const stored = new Map<number, StoredHlsSegment>();
+
+  for (const segment of segments) {
+    if (segment.type === mediaType) {
+      stored.set(segment.index, segment);
+    }
+  }
+
+  for (let index = 0; index < expected; index++) {
+    const segment = stored.get(index);
+
+    if (!segment) {
+      return `${label}分片不连续：缺少第 ${index + 1} 个分片`;
+    }
+
+    const planned = plan?.segments[index];
+
+    if (planned && planned.uri !== segment.uri) {
+      return `${label}分片地址与计划不一致：第 ${index + 1} 个分片`;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * 评估任务能否从持久化数据完整恢复。
+ *
+ * 只要任意一条轨道缺少必需数据（初始化段 / 分片不连续 / URI 不匹配），
+ * 就不能判定为「已完成」，避免把不完整任务当成可合并对象。
+ */
+export function assessRecovery(
   record: HlsStorageTask,
   segments: StoredHlsSegment[]
-): boolean {
-  const videoDone = countType(segments, VIDEO_MEDIA);
-  const audioDone = countType(segments, AUDIO_MEDIA);
-
-  return (
-    videoDone >= videoTotal(record) &&
-    (audioTotal(record) === 0 || audioDone >= audioTotal(record))
+): RecoveryAssessment {
+  const videoReason = assessTrack(
+    segments,
+    VIDEO_MEDIA,
+    VIDEO_INIT,
+    record.plan,
+    videoTotal(record),
+    "视频轨"
   );
+
+  if (videoReason) return { complete: false, reason: videoReason };
+
+  if (record.audio) {
+    const audioReason = assessTrack(
+      segments,
+      AUDIO_MEDIA,
+      AUDIO_INIT,
+      record.audio.plan,
+      audioTotal(record),
+      "音轨"
+    );
+
+    if (audioReason) {
+      return { complete: false, reason: audioReason };
+    }
+  }
+
+  return { complete: true };
 }
 
 /**
  * 归一化任务状态。
  *
  * 「下载中」在重启后无法自动继续，统一转为「已暂停」等待用户操作；
- * 已取消保留原样（由调用方决定是否跳过）；缺片的任务即使曾标记完成
- * 也会降级为「已暂停」，避免把不完整任务当成可合并对象。
+ * 已取消保留原样（由调用方决定是否跳过）；缺片 / 缺初始化段的任务即使
+ * 曾标记完成也会降级为「已暂停」，避免把不完整任务当成可合并对象。
  */
 export function normalizeStatus(
   record: HlsStorageTask,
@@ -131,7 +221,7 @@ export function normalizeStatus(
 
   if (raw === "canceled") return "canceled";
 
-  const complete = isComplete(record, segments);
+  const { complete } = assessRecovery(record, segments);
 
   switch (raw) {
     case "failed":
@@ -165,8 +255,8 @@ function rebuildResults(
   return plan.segments.map((fragment, index) => {
     const segment = stored.get(index);
 
-    if (segment) {
-      // 已落库：标记成功，续传时跳过；Blob 从存储按需读取
+    if (segment && segment.uri === fragment.uri) {
+      // 已落库且与计划一致：标记成功，续传时跳过；Blob 从存储按需读取
       return {
         uri: segment.uri,
         range: fragment.range,
@@ -177,6 +267,7 @@ function rebuildResults(
       };
     }
 
+    // 缺失或地址与计划不一致：不能当作已下载，必须重新下载
     return {
       uri: fragment.uri,
       range: fragment.range,
@@ -192,7 +283,7 @@ function rebuildResults(
 function rebuildInit(
   segments: StoredHlsSegment[],
   initType: StoredHlsSegmentType,
-  fallbackUri?: string
+  plannedUri?: string
 ): SegmentDownloadResult | undefined {
   const segment = segments.find(
     (item) => item.type === initType
@@ -200,8 +291,13 @@ function rebuildInit(
 
   if (!segment) return undefined;
 
+  // 计划中记录了初始化段地址时，地址不一致说明是过期数据，需重新下载
+  if (plannedUri && segment.uri && segment.uri !== plannedUri) {
+    return undefined;
+  }
+
   return {
-    uri: segment.uri || fallbackUri || "",
+    uri: segment.uri || plannedUri || "",
     ok: true,
     bytes: segment.size,
     retries: 0,
@@ -294,13 +390,20 @@ function toExportState(
  * 由持久化记录与分片重建对外任务快照。
  *
  * 进度以实际落库的分片为准，因此即使摘要与实际不一致也能校正。
+ * 已完成任务缺少必需数据时降级为「已暂停」，并把缺失原因写入 error，
+ * 供 Popup 提示用户（例如「视频轨缺少初始化段（EXT-X-MAP）」）。
  */
 export function rebuildTaskSnapshot(
   record: HlsStorageTask,
   segments: StoredHlsSegment[]
 ): HlsDownloadTask {
+  const assessment = assessRecovery(record, segments);
   const status = normalizeStatus(record, segments);
   const total = videoTotal(record);
+
+  // 曾标记完成、但缺少必需数据而被降级：提示缺失原因，便于用户重试
+  const downgraded =
+    record.status === "completed" && status !== "completed";
 
   return {
     id: record.taskId,
@@ -316,7 +419,10 @@ export function rebuildTaskSnapshot(
     failed: 0,
     bytes: sumBytes(segments, [VIDEO_INIT, VIDEO_MEDIA]),
     retries: 0,
-    error: record.error,
+    error:
+      downgraded && assessment.reason
+        ? assessment.reason
+        : record.error,
     merge: toMergeState(record.merge),
     export: toExportState(record.export),
     audioExport: toExportState(record.audioExport),
