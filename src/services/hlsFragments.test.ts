@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type {
   HlsByteRange,
+  HlsKey,
   HlsMap,
   HlsMediaPlaylist,
   HlsSegment,
@@ -13,7 +14,8 @@ function segment(
   index: number,
   uri: string,
   byteRange?: HlsByteRange,
-  map?: HlsMap
+  map?: HlsMap,
+  key?: HlsKey
 ): HlsSegment {
   return {
     sequence: index,
@@ -22,6 +24,7 @@ function segment(
     uri,
     byteRange,
     map,
+    key,
     discontinuity: false,
     gap: false,
   };
@@ -132,5 +135,88 @@ describe("HLS 分片规划", () => {
       { uri: "a.mp4", range: { start: 0, end: 511 } },
       { uri: "b.mp4", range: { start: 0, end: 511 } },
     ]);
+  });
+});
+
+describe("HLS 分片加密信息", () => {
+  const aes128: HlsKey = {
+    method: "AES-128",
+    uri: "https://cdn.example.com/key.bin",
+    iv: "0x0F1E2D3C4B5A69788796A5B4C3D2E1F0",
+  };
+
+  it("EXT-X-KEY 带到分片上并归一化 IV", () => {
+    const plan = planHlsFragments(
+      playlist([
+        segment(0, "a.ts", undefined, undefined, aes128),
+      ])
+    );
+
+    expect(plan.segments[0].key).toEqual({
+      method: "AES-128",
+      uri: "https://cdn.example.com/key.bin",
+      iv: "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    });
+  });
+
+  it("缺省 IV 时按分片序号推导", () => {
+    const plan = planHlsFragments(
+      playlist([
+        segment(2, "a.ts", undefined, undefined, {
+          method: "AES-128",
+          uri: "https://cdn.example.com/key.bin",
+        }),
+        segment(3, "b.ts", undefined, undefined, {
+          method: "AES-128",
+          uri: "https://cdn.example.com/key.bin",
+        }),
+      ])
+    );
+
+    expect(plan.segments[0].key?.iv).toBe(
+      "00000000000000000000000000000002"
+    );
+    expect(plan.segments[1].key?.iv).toBe(
+      "00000000000000000000000000000003"
+    );
+  });
+
+  it("未加密的分片不携带加密信息", () => {
+    const plan = planHlsFragments(
+      playlist([
+        segment(0, "a.ts"),
+        segment(1, "b.ts", undefined, undefined, {
+          method: "NONE",
+        }),
+      ])
+    );
+
+    expect(plan.segments[0].key).toBeUndefined();
+    expect(plan.segments[1].key).toBeUndefined();
+  });
+
+  it("初始化段按未加密处理", () => {
+    const map: HlsMap = { uri: "init.mp4" };
+
+    const plan = planHlsFragments(
+      playlist([
+        segment(0, "seg.m4s", undefined, map, aes128),
+      ])
+    );
+
+    expect(plan.init).toEqual({ uri: "init.mp4" });
+  });
+
+  it("不支持的加密方式在规划阶段抛出异常", () => {
+    expect(() =>
+      planHlsFragments(
+        playlist([
+          segment(0, "a.ts", undefined, undefined, {
+            method: "SAMPLE-AES",
+            uri: "https://cdn.example.com/key.bin",
+          }),
+        ])
+      )
+    ).toThrow(/暂不支持 SAMPLE-AES 加密/);
   });
 });

@@ -1,12 +1,17 @@
 /**
  * HLS 分片下载引擎。
  *
- * 负责：并发下载、字节范围下载、失败重试、进度统计、中断（暂停/取消）。
- * 不负责：播放列表解析、分片合并、文件落盘。
+ * 负责：并发下载、字节范围下载、AES-128 解密、失败重试、进度统计、中断
+ * （暂停/取消）。不负责：播放列表解析、分片合并、文件落盘。
  *
  * 通过 `signal` 支持中断：暂停或取消时终止在途请求并停止调度，
  * 已经下载完成的分片会被保留，续传时通过 `previous` 跳过它们。
  */
+import {
+  decryptAes128,
+  fetchAes128Key,
+  type HlsKeyBytes,
+} from "./hlsDecrypt";
 
 /** 字节范围（含首含尾） */
 export interface DownloadByteRange {
@@ -17,6 +22,18 @@ export interface DownloadByteRange {
   end: number;
 }
 
+/** 分片加密信息；目前支持整段 AES-128 */
+export interface DownloadSegmentKey {
+  /** 加密方式 */
+  method: string;
+
+  /** 密钥地址 */
+  uri?: string;
+
+  /** 归一化后的 16 字节 IV（hex） */
+  iv?: string;
+}
+
 /** 单个待下载片段 */
 export interface DownloadSegmentSpec {
   /** 片段地址 */
@@ -24,6 +41,9 @@ export interface DownloadSegmentSpec {
 
   /** 字节范围；不提供时下载整个资源 */
   range?: DownloadByteRange;
+
+  /** 加密信息；未加密时省略 */
+  key?: DownloadSegmentKey;
 }
 
 /** 兼容简写：直接传 URI 字符串表示下载整个资源 */
@@ -238,6 +258,61 @@ async function fetchSegmentBlob(
   }
 }
 
+/**
+ * 取 AES-128 密钥：同一下载批次内按 URI 复用请求；失败时不缓存，
+ * 便于下一个分片重试时重新拉取。
+ */
+function loadAes128Key(
+  uri: string,
+  cache: Map<string, Promise<HlsKeyBytes>>,
+  fetchImpl: typeof fetch
+): Promise<HlsKeyBytes> {
+  const cached = cache.get(uri);
+
+  if (cached) return cached;
+
+  const pending = fetchAes128Key(uri, fetchImpl);
+
+  cache.set(uri, pending);
+  pending.catch(() => cache.delete(uri));
+
+  return pending;
+}
+
+/**
+ * 按 EXT-X-KEY 解密分片；未声明加密时原样返回。
+ *
+ * `iv` 已在分片规划阶段归一化（显式 IV 或按媒体序号推导）。
+ */
+async function decodeSegmentBlob(
+  key: DownloadSegmentKey,
+  blob: Blob,
+  cache: Map<string, Promise<HlsKeyBytes>>,
+  fetchImpl: typeof fetch
+): Promise<Blob> {
+  if (key.method === "AES-128") {
+    if (!key.uri || !key.iv) {
+      throw new Error("AES-128 分片缺少密钥地址或 IV");
+    }
+
+    const keyBytes = await loadAes128Key(
+      key.uri,
+      cache,
+      fetchImpl
+    );
+
+    const plain = await decryptAes128(
+      await blob.arrayBuffer(),
+      keyBytes,
+      key.iv
+    );
+
+    return new Blob([plain], { type: blob.type });
+  }
+
+  throw new Error(`暂不支持 ${key.method} 加密`);
+}
+
 /** 单个结果对汇总指标的贡献 */
 function contribution(result: SegmentDownloadResult) {
   switch (result.outcome) {
@@ -312,6 +387,9 @@ export async function downloadSegments(
       };
     }
   );
+
+  // 同一批下载内按密钥地址复用密钥请求
+  const keyCache = new Map<string, Promise<HlsKeyBytes>>();
 
   let completed = 0;
   let failed = 0;
@@ -397,12 +475,22 @@ export async function downloadSegments(
       }
 
       try {
-        const blob = await fetchSegmentBlob(
+        const raw = await fetchSegmentBlob(
           spec,
           fetchImpl,
           timeoutMs,
           signal
         );
+
+        // 声明 EXT-X-KEY 时先解密，落库与合并拿到的都是明文
+        const blob = spec.key
+          ? await decodeSegmentBlob(
+              spec.key,
+              raw,
+              keyCache,
+              fetchImpl
+            )
+          : raw;
 
         setResult(index, before, {
           uri: spec.uri,

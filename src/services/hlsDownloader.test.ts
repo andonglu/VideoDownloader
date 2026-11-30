@@ -1,3 +1,5 @@
+import { createCipheriv } from "node:crypto";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -362,5 +364,102 @@ describe("HLS 分片下载引擎", () => {
     });
 
     expect(outcomes).toEqual(["failed"]);
+  });
+});
+
+const KEY_URL = "https://cdn.example.com/key.bin";
+const IV_HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const AES_KEY = new Uint8Array(
+  Buffer.from("000102030405060708090a0b0c0d0e0f", "hex")
+);
+
+/** 用 Node 加密，模拟服务端下发的 AES-128-CBC（PKCS7）密文 */
+function encryptSegment(plain: string, ivHex: string): Uint8Array {
+  const cipher = createCipheriv(
+    "aes-128-cbc",
+    Buffer.from(AES_KEY),
+    Buffer.from(ivHex, "hex")
+  );
+
+  return new Uint8Array(
+    Buffer.concat([
+      cipher.update(Buffer.from(plain, "utf8")),
+      cipher.final(),
+    ])
+  );
+}
+
+describe("HLS 分片下载引擎（AES-128）", () => {
+  it("按 EXT-X-KEY 解密分片，结果即为明文", async () => {
+    const plain = "0123456789".repeat(10);
+    const cipherText = encryptSegment(plain, IV_HEX);
+
+    let keyFetches = 0;
+
+    const fetchImpl = (async (uri: string) => {
+      if (uri === KEY_URL) {
+        keyFetches += 1;
+        return new Response(AES_KEY);
+      }
+
+      return new Response(cipherText);
+    }) as unknown as typeof fetch;
+
+    const key = {
+      method: "AES-128",
+      uri: KEY_URL,
+      iv: IV_HEX,
+    };
+
+    const results = await downloadSegments(
+      [
+        { uri: "a.ts", key },
+        { uri: "b.ts", key },
+      ],
+      { maxRetries: 0, retryDelayMs: 0, fetchImpl }
+    );
+
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(results[0].bytes).toBe(plain.length);
+    expect(await results[0].blob?.text()).toBe(plain);
+    expect(await results[1].blob?.text()).toBe(plain);
+
+    // 同一密钥地址只请求一次
+    expect(keyFetches).toBe(1);
+  });
+
+  it("不支持的加密方式判定分片失败", async () => {
+    const fetchImpl = (async () =>
+      new Response(new Uint8Array(32))) as unknown as typeof fetch;
+
+    const results = await downloadSegments(
+      [
+        {
+          uri: "a.ts",
+          key: {
+            method: "SAMPLE-AES",
+            uri: KEY_URL,
+            iv: IV_HEX,
+          },
+        },
+      ],
+      { maxRetries: 0, retryDelayMs: 0, fetchImpl }
+    );
+
+    expect(results[0].ok).toBe(false);
+    expect(results[0].error).toContain("暂不支持 SAMPLE-AES 加密");
+  });
+
+  it("AES-128 缺少密钥地址或 IV 时判定失败", async () => {
+    const fetchImpl = (async () =>
+      new Response(new Uint8Array(32))) as unknown as typeof fetch;
+
+    const results = await downloadSegments(
+      [{ uri: "a.ts", key: { method: "AES-128" } }],
+      { maxRetries: 0, retryDelayMs: 0, fetchImpl }
+    );
+
+    expect(results[0].ok).toBe(false);
+    expect(results[0].error).toContain("缺少密钥地址或 IV");
   });
 });
