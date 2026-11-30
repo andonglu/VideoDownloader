@@ -1,0 +1,451 @@
+/**
+ * V0.2.5-D2 跨运行环境任务恢复：Offscreen 集成测试。
+ *
+ * 直接驱动 Offscreen 的真实恢复入口（restoreTasks / resumeTask /
+ * mergeTask / exportTask），IndexedDB 使用真实的 hlsStorage（only
+ * fake-indexeddb 提供底层实现），只 mock chrome.runtime 与全局 fetch。
+ *
+ * 覆盖：
+ * - D2-1 Offscreen 重建后读取已有分片并校正进度；
+ * - D2-4 未完成任务继续下载时跳过已保存分片；
+ * - D2-5 已完成任务直接合并，不重新下载；
+ * - D2-7 恢复逻辑重复执行不会产生重复任务；
+ * - D2-10 导出失败后重试导出不会重复下载分片。
+ */
+import "fake-indexeddb/auto";
+
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+
+import type {
+  HlsDownloadTask,
+  HlsStorageTask,
+  StoredHlsSegment,
+  StoredHlsSegmentType,
+  StoredTrackPlan,
+} from "./types/download";
+
+interface SentMessage {
+  type?: string;
+  task?: HlsDownloadTask;
+}
+
+type MessageListener = (
+  message: unknown,
+  sender: unknown,
+  sendResponse: (response?: unknown) => void
+) => boolean | void;
+
+/** chrome 替身；必须在导入 offscreen 之前就位 */
+const env = vi.hoisted(() => {
+  const listeners: MessageListener[] = [];
+  const sent: SentMessage[] = [];
+
+  const sendMessage = vi.fn(async (message: unknown) => {
+    sent.push(message as SentMessage);
+    // 默认「无接收者」：导出会据此判定保存失败，正好用于覆盖重试路径
+    return undefined;
+  });
+
+  const chromeMock = {
+    runtime: {
+      sendMessage,
+      onMessage: {
+        addListener: (listener: MessageListener) => {
+          listeners.push(listener);
+        },
+      },
+    },
+  };
+
+  (globalThis as unknown as { chrome: unknown }).chrome =
+    chromeMock;
+
+  return { listeners, sent, sendMessage };
+});
+
+// 导入 Offscreen 以注册消息监听器（使用真实 hlsStorage）
+import "./offscreen";
+import {
+  closeHlsStorage,
+  putTask,
+  saveSegments,
+} from "./services/hlsStorage";
+
+const BASE = "https://cdn.test";
+const SEGMENT_BYTES = 64;
+
+/** 以 TS 同步字节 0x47 开头的分片内容，便于合并 / 导出校验通过 */
+function tsBytes(size: number) {
+  const bytes = new Uint8Array(size).fill(0x99);
+  bytes[0] = 0x47;
+  return bytes;
+}
+
+let fetched: string[] = [];
+
+function installFetch(): void {
+  (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(
+    async (input: unknown): Promise<Response> => {
+      fetched.push(String(input));
+      return new Response(new Blob([tsBytes(SEGMENT_BYTES)]), {
+        status: 200,
+      });
+    }
+  );
+}
+
+function plan(uris: string[]): StoredTrackPlan {
+  return { segments: uris.map((uri) => ({ uri })) };
+}
+
+function record(
+  taskId: string,
+  patch: Partial<HlsStorageTask> = {}
+): HlsStorageTask {
+  return {
+    taskId,
+    tabId: 5,
+    sourceUrl: `${BASE}/video.m3u8`,
+    variantUri: null,
+    playlistUrl: `${BASE}/video.m3u8`,
+    status: "downloading",
+    format: "ts",
+    totalSegments: 0,
+    completedSegments: 0,
+    totalBytes: 0,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    ...patch,
+  };
+}
+
+function segment(
+  taskId: string,
+  type: StoredHlsSegmentType,
+  index: number,
+  uri: string,
+  size = SEGMENT_BYTES
+): StoredHlsSegment {
+  return {
+    taskId,
+    type,
+    index,
+    uri,
+    blob: new Blob([tsBytes(size)]),
+    size,
+    downloadedAt: Date.now(),
+  };
+}
+
+function listener(): MessageListener {
+  expect(env.listeners.length).toBeGreaterThan(0);
+  return env.listeners[0];
+}
+
+/** 向 Offscreen 发送消息并等待其 sendResponse（异步处理时也会等待） */
+function send(message: unknown): Promise<unknown> {
+  return new Promise((resolve) => {
+    const handled = listener()(message, {}, (response) =>
+      resolve(response)
+    );
+
+    if (!handled) resolve(undefined);
+  });
+}
+
+/**
+ * 触发一次恢复并等待完成。
+ *
+ * 进入用例时模块顶层的首次恢复可能仍在途，先同步一次确保其结束，
+ * 之后再写入测试数据并再次同步，即可稳定复现「重建后读到已有分片」。
+ */
+function syncTasks(): Promise<unknown> {
+  return send({ type: "OFFSCREEN_SYNC_TASKS" });
+}
+
+function broadcasts(taskId: string): HlsDownloadTask[] {
+  return env.sent
+    .filter(
+      (message) =>
+        message.type === "HLS_DOWNLOAD_UPDATED" &&
+        message.task?.id === taskId
+    )
+    .map((message) => message.task as HlsDownloadTask);
+}
+
+const TERMINAL = ["completed", "failed", "canceled"];
+
+async function waitForTerminal(
+  taskId: string,
+  fromIndex = 0,
+  timeoutMs = 4_000
+): Promise<HlsDownloadTask> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const updates = broadcasts(taskId);
+
+    for (let i = fromIndex; i < updates.length; i++) {
+      if (TERMINAL.includes(updates[i].status)) {
+        return updates[i];
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  throw new Error(
+    `任务 ${taskId} 未在 ${timeoutMs} ms 内进入终态`
+  );
+}
+
+/** 等待若干宏任务，让 Offscreen 内部的异步收尾（如导出）执行完毕 */
+async function flush(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+beforeEach(async () => {
+  env.sent.length = 0;
+  fetched = [];
+  env.sendMessage.mockClear();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  installFetch();
+
+  // 清掉可能仍在途的首次恢复，避免与用例写入的数据竞态
+  await syncTasks();
+  env.sent.length = 0;
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await closeHlsStorage();
+});
+
+describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
+  it("D2-1 Offscreen 重建后读取已有分片并校正进度", async () => {
+    const taskId = "d2-1";
+
+    await putTask(
+      record(taskId, {
+        status: "downloading",
+        totalSegments: 3,
+        completedSegments: 3,
+        totalBytes: 9_999,
+        plan: plan(["s0.ts", "s1.ts", "s2.ts"]),
+      })
+    );
+
+    await saveSegments([
+      segment(taskId, "media", 0, `${BASE}/s0.ts`, 10),
+      segment(taskId, "media", 1, `${BASE}/s1.ts`, 20),
+    ]);
+
+    await syncTasks();
+
+    const last = broadcasts(taskId).at(-1);
+
+    expect(last).toBeDefined();
+    // 「下载中」在重建后转为可续传的「已暂停」
+    expect(last?.status).toBe("paused");
+    // 以实际落库的分片为准，而非摘要
+    expect(last?.total).toBe(3);
+    expect(last?.completed).toBe(2);
+    expect(last?.bytes).toBe(30);
+  });
+
+  it("D2-1 / D2-5 控制消息先于恢复完成到达时仍能作用到恢复出的任务", async () => {
+    const taskId = "d2-race";
+
+    await putTask(
+      record(taskId, {
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: SEGMENT_BYTES,
+        plan: plan([`${BASE}/s0.ts`]),
+      })
+    );
+
+    await saveSegments([
+      segment(taskId, "media", 0, `${BASE}/s0.ts`),
+    ]);
+
+    // 不等待同步结束就发起合并：模拟 Offscreen 文档刚创建、恢复尚未
+    // 完成时控制消息已经到达。若控制入口不等待恢复，会把已落库的
+    // 任务误判为「任务不存在」。
+    void syncTasks();
+
+    const response = (await send({
+      type: "OFFSCREEN_MERGE_TASK",
+      taskId,
+    })) as { ok?: boolean } | undefined;
+
+    expect(response?.ok).toBe(true);
+    expect(fetched).toHaveLength(0);
+  });
+
+  it("D2-4 未完成任务继续下载时跳过已保存分片", async () => {
+    const taskId = "d2-4";
+
+    await putTask(
+      record(taskId, {
+        status: "downloading",
+        totalSegments: 3,
+        plan: plan([
+          `${BASE}/s0.ts`,
+          `${BASE}/s1.ts`,
+          `${BASE}/s2.ts`,
+        ]),
+      })
+    );
+
+    await saveSegments([
+      segment(taskId, "media", 0, `${BASE}/s0.ts`),
+      segment(taskId, "media", 1, `${BASE}/s1.ts`),
+    ]);
+
+    await syncTasks();
+
+    const before = broadcasts(taskId).length;
+
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId });
+
+    const task = await waitForTerminal(taskId, before);
+
+    expect(task.status).toBe("completed");
+
+    // 只重新下载缺失的分片
+    expect(fetched).toEqual([`${BASE}/s2.ts`]);
+  });
+
+  it("D2-5 已完成任务直接合并，不重新下载", async () => {
+    const taskId = "d2-5";
+
+    await putTask(
+      record(taskId, {
+        status: "completed",
+        totalSegments: 2,
+        completedSegments: 2,
+        totalBytes: SEGMENT_BYTES * 2,
+        plan: plan([`${BASE}/s0.ts`, `${BASE}/s1.ts`]),
+      })
+    );
+
+    await saveSegments([
+      segment(taskId, "media", 0, `${BASE}/s0.ts`),
+      segment(taskId, "media", 1, `${BASE}/s1.ts`),
+    ]);
+
+    await syncTasks();
+
+    const response = (await send({
+      type: "OFFSCREEN_MERGE_TASK",
+      taskId,
+    })) as { ok?: boolean } | undefined;
+
+    await flush();
+
+    expect(response?.ok).toBe(true);
+
+    // 合并只读 IndexedDB，不产生任何分片请求
+    expect(fetched).toHaveLength(0);
+
+    const last = broadcasts(taskId).at(-1);
+    expect(last?.merge?.status).toBe("merged");
+    expect(last?.merge?.segmentCount).toBe(2);
+  });
+
+  it("D2-7 恢复逻辑重复执行不会产生重复任务", async () => {
+    await putTask(
+      record("d2-7-a", {
+        status: "paused",
+        totalSegments: 1,
+        plan: plan([`${BASE}/a0.ts`]),
+      })
+    );
+    await putTask(
+      record("d2-7-b", {
+        status: "paused",
+        totalSegments: 1,
+        plan: plan([`${BASE}/b0.ts`]),
+      })
+    );
+
+    await saveSegments([
+      segment("d2-7-a", "media", 0, `${BASE}/a0.ts`),
+      segment("d2-7-b", "media", 0, `${BASE}/b0.ts`),
+    ]);
+
+    const recoveredCount = () =>
+      env.sent.filter(
+        (m) =>
+          m.task?.id === "d2-7-a" || m.task?.id === "d2-7-b"
+      ).length;
+
+    // 首次同步：恢复流程为每个任务上报一次（2 条），随后同步回放再发一次
+    // （2 条），共 4 条。
+    await syncTasks();
+    expect(recoveredCount()).toBe(4);
+
+    // 再次同步：任务已存在，恢复不再重复创建（因此不再有恢复上报），
+    // 只剩同步回放的 2 条，共 6 条——数量稳定，未随重启累加。
+    await syncTasks();
+    expect(recoveredCount()).toBe(6);
+
+    // 到底只有两个不同的任务
+    const ids = new Set(
+      env.sent
+        .map((m) => m.task?.id)
+        .filter((id): id is string => !!id && id.startsWith("d2-7-"))
+    );
+    expect(ids.size).toBe(2);
+  });
+
+  it("D2-10 导出失败后重试导出不会重复下载分片", async () => {
+    const taskId = "d2-10";
+
+    await putTask(
+      record(taskId, {
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: SEGMENT_BYTES,
+        plan: plan([`${BASE}/s0.ts`]),
+      })
+    );
+
+    await saveSegments([
+      segment(taskId, "media", 0, `${BASE}/s0.ts`),
+    ]);
+
+    await syncTasks();
+
+    // 第一次导出：Background 返回失败
+    await send({ type: "OFFSCREEN_EXPORT_TASK", taskId });
+    await flush();
+
+    const first = broadcasts(taskId).at(-1);
+    expect(first?.export?.status).toBe("failed");
+
+    const countBeforeRetry = fetched.length;
+
+    // 重试导出：产物已合并，直接从 IndexedDB 复用，不重新下载分片
+    await send({ type: "OFFSCREEN_EXPORT_TASK", taskId });
+    await flush();
+
+    expect(fetched.length).toBe(countBeforeRetry);
+    expect(fetched).toHaveLength(0);
+
+    const second = broadcasts(taskId).at(-1);
+    expect(second?.export?.status).toBe("failed");
+  });
+});
