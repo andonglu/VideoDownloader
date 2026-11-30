@@ -1,4 +1,4 @@
-# V0.2.5-D3-A 真实 HLS 媒体测试集
+# V0.2.5-D3 真实 HLS 媒体测试集
 
 本目录提供一套**可重复执行**的真实 HLS 测试环境，用于验证下载、分片持久化、合并、
 解密、音视频复用与恢复等能力。只包含测试素材生成、测试服务与验证工具，
@@ -13,6 +13,7 @@ e2e/media/
   generate.mjs        用 FFmpeg 从 lavfi 生成 7 组真实样本（幂等，--force 重建）
   server.mjs          只读媒体测试服务器（Range / MIME / 计数 / 故障注入 / AES 密钥）
   verify.mjs          ffprobe + ffmpeg 验证工具（样本自检 / 源与产物对比）
+  e2e.mjs             端到端主干闭环（真实素材 → 扩展下载 → 合并 → 导出 → 媒体校验）
   manifest.json       样本清单：编码参数、媒体属性、每个文件 SHA256（入库）
   README.md           本文档
   report-template.md  测试报告模板
@@ -124,7 +125,34 @@ node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与
 验证能力也以函数形式导出（`probeMedia` / `decodeCheck` / `compareMedia`），
 可直接被后续端到端脚本复用。
 
-## 7. 已知差异与限制
+## 7. 端到端全形态闭环（D3-B / D3-C）
+
+```
+node e2e/media/e2e.mjs          # 全部 7 组样本，Playwright 自带 Google Chrome for Testing
+node e2e/media/e2e.mjs msedge   # 系统 Microsoft Edge
+node e2e/media/e2e.mjs --only s1-ts,s4-ts-audio   # 只跑指定样本
+```
+
+D3-B 先跑通主干形态（**s1 / s2**），D3-C 扩到全部 **7 组样本**，
+覆盖独立音轨的复用 / 分别导出、AES-128 解密与 `EXT-X-BYTERANGE`。`e2e.mjs` 会：
+
+1. 启动只读媒体服务（8099）与测试页静态服务（8088），加载 `dist/` 未打包扩展；
+2. 让测试页以 `no-cors` 请求真实播放列表，触发扩展检测并出现在 Popup；
+3. 点击下载 → 等待 `data-task-status=completed`（独立音轨另等 `data-audio-status`）；
+4. 点击合并 → 等待 `data-export-status=saved`（独立音轨另等 `data-audio-export-status`）；
+5. 经 `chrome.downloads.search()` 取产物**绝对路径**（按内容区分视频 / 音轨产物）；
+6. 调用 `verify.mjs` 的 `compareMedia()` 校验视频产物，独立音轨产物走专用校验
+   （只比音频编码 / 采样率 / 声道与时长，且断言产物不含视频轨）。
+
+同时用 `GET /__stats` 的逐路径命中计数断言「下载 / 合并 / 导出不会重复下载分片」。
+结果写入 `reports/d3b.json` 与 `reports/d3b.md`（含逐样本素材信息、原始播放列表、
+命中次数、ffprobe 结果、检查项与「遗留项」），截图写入 `e2e/artifacts/`。
+
+> 本阶段只做**验证**：真实媒体若暴露下载 / 合并 / 解密缺陷，**先只记录，不改引擎**，
+> 写入报告与遗留项，修复另开阶段。异常与恢复（故障注入、重试 / 超时 / 续传 / 重启恢复）
+> 见 D3-D。
+
+## 8. 已知差异与限制
 
 1. **加密播放列表需要 `-allowed_extensions ALL`**：FFmpeg 9 的 HLS demuxer 默认按
    扩展名拦截非媒体文件，`key.bin` 会被拒绝，读取加密样本时必须显式放行。
@@ -137,8 +165,16 @@ node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与
    （`pickAutoVariant` 取最高带宽），但该条目会出现在可选列表里。
 4. **人工播放结果**（VLC / Chrome / Edge）不在自动化范围内，需按
    [report-template.md](./report-template.md) 手工记录。
+5. **Playwright 会接管下载路径**：`chrome.downloads.search()` 返回的产物绝对路径落在
+   Playwright 的临时产物目录（文件名是 GUID、无扩展名），而非 `VideoDownloader/index.ts`。
+   扩展侧的实际导出名以卡片 `data-export-filename` 为准；ffprobe 按内容识别格式，
+   媒体校验不受影响。
+6. **s3 复用产物的时间轴待修正（引擎缺陷，已登记）**：fMP4 视频 + 独立音轨复用出的
+   单个 MP4，ffprobe 读出的时长偏大（源视频 6s / 产物约 25.5s）、音轨起播偏移约 2.8s，
+   其余属性与完整解码均正常。按「先只记录，不改引擎」原则登记于
+   `reports/d3b.md` 的「遗留项」，修复另开阶段。
 
-## 8. 验收对照
+## 9. 验收对照
 
 | 验收标准 | 落地方式 |
 | --- | --- |
@@ -149,3 +185,5 @@ node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与
 | 5. 能对下载产物执行自动化媒体检查 | `verify.mjs compare <源> <产物>` |
 | 6. 生成 D3-A 测试说明文档 | 本文档与 `report-template.md` |
 | 7. `npm test` / `typecheck` / `build` 继续通过 | 本目录不参与扩展构建 |
+| D3-B：真实媒体主干闭环 | `e2e.mjs` 覆盖 s1 / s2，下载→合并→导出→媒体校验 10/10 通过 |
+| D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s7，下载→合并→导出→媒体校验 35/36 通过；唯一失败为 s3 复用产物时间轴（见「已知差异」第 6 条与报告「遗留项」） |
