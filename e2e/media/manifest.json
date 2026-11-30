@@ -1,0 +1,523 @@
+{
+  "stage": "V0.2.5-D3-A",
+  "generatedAt": "2026-11-30T08:10:23.150Z",
+  "ffmpeg": "ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "crypto": {
+    "algorithm": "AES-128",
+    "keyHex": "000102030405060708090a0b0c0d0e0f",
+    "ivHex": "00000000000000000000000000000001"
+  },
+  "samples": [
+    {
+      "id": "s1-ts",
+      "title": "H.264 + AAC，MPEG-TS",
+      "dir": "samples/s1-ts",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s1-ts/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 197,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "1.480000",
+              "time_base": "1/90000"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "1.458667",
+              "time_base": "1/90000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s1-ts/index.m3u8",
+          "size": 197,
+          "sha256": "9f32516ad1aff60dd7efaca536ebc5c6c86001ca5ed5b8627410d8fcf3112dc3"
+        },
+        {
+          "path": "samples/s1-ts/seg000.ts",
+          "size": 203792,
+          "sha256": "72d155895a7ce64d9f8ea31b040dd688464397e4aeb48ee2953e029ea372a2c1"
+        },
+        {
+          "path": "samples/s1-ts/seg001.ts",
+          "size": 231428,
+          "sha256": "4461bc8248a7b4fd92c1144debd2a96ef2fa66ab0446dcd840c54a291b952668"
+        },
+        {
+          "path": "samples/s1-ts/seg002.ts",
+          "size": 207552,
+          "sha256": "716a32394d26dde48edc7c1e0b5dc280a19704cfa8632a674e26d1b62cda863e"
+        }
+      ]
+    },
+    {
+      "id": "s2-fmp4",
+      "title": "H.264 + AAC，fMP4",
+      "dir": "samples/s2-fmp4",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s2-fmp4/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 226,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "0.080000",
+              "time_base": "1/12800"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "0.058667",
+              "time_base": "1/48000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s2-fmp4/index.m3u8",
+          "size": 226,
+          "sha256": "470708a73542c59a9193f2e60bfa26e65096daf6b2fdcd3e940c5d9bd20b37b4"
+        },
+        {
+          "path": "samples/s2-fmp4/init.mp4",
+          "size": 1352,
+          "sha256": "6af7456f81db955b513035b4efcab77c2c0c6657aa20ed8e8fb9c83d9209e3fa"
+        },
+        {
+          "path": "samples/s2-fmp4/seg000.m4s",
+          "size": 192482,
+          "sha256": "1464740a245db4f8031dbd8f1abfff8a765ddbe003d289dbe932e2c783651fa2"
+        },
+        {
+          "path": "samples/s2-fmp4/seg001.m4s",
+          "size": 219089,
+          "sha256": "02dac2b41693ac79eeefd1292f8b58ce27acefaaf2c45947314840488152df05"
+        },
+        {
+          "path": "samples/s2-fmp4/seg002.m4s",
+          "size": 196162,
+          "sha256": "aaccacb287f0aaae868af04468fb46ca220ee49a77ed154b37ea53038dfdadbb"
+        }
+      ]
+    },
+    {
+      "id": "s3-fmp4-audio",
+      "title": "fMP4 视频 + 独立 AAC 音轨",
+      "dir": "samples/s3-fmp4-audio",
+      "master": "samples/s3-fmp4-audio/master.m3u8",
+      "targets": [
+        {
+          "label": "video",
+          "playlist": "samples/s3-fmp4-audio/0/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 228,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "0.080000",
+              "time_base": "1/12800"
+            },
+            "audio": null
+          }
+        },
+        {
+          "label": "audio",
+          "playlist": "samples/s3-fmp4-audio/1/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6.037329,
+            "size": 257,
+            "video": null,
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "0.058667",
+              "time_base": "1/48000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 7,
+      "files": [
+        {
+          "path": "samples/s3-fmp4-audio/0/index.m3u8",
+          "size": 228,
+          "sha256": "ff1879d56712f57fa6bf26fc89b25944b3c3ce9a399fcc92c0bdf427e5346e3a"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/0/init-0.mp4",
+          "size": 825,
+          "sha256": "e731a00843ecc02c833284a6bc03f605b4a4b4b23db93995cf33e873e952ecb3"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/0/seg000.m4s",
+          "size": 168683,
+          "sha256": "16ba51997e9219a196adc63aacbe1b695a02ced53d9d17ddac5276522d43f66b"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/0/seg001.m4s",
+          "size": 194467,
+          "sha256": "ba9af77b706a52f3a307207cccf5176312a8b61953a061fdba1127fd3ad48396"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/0/seg002.m4s",
+          "size": 170319,
+          "sha256": "8ddcde47a2fd962d7b5ffb6e4d9c3a59a43383753b9368cf2e09c9042716ca1a"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/index.m3u8",
+          "size": 257,
+          "sha256": "d03b373d2bba6371afe6475c5bcea9ba972c59e795eb7175a8d88f171da35016"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/init-1.mp4",
+          "size": 776,
+          "sha256": "f85ef65a50f128ebe4f354cf6662000ac185f17cee8f3ec01d9fd69d602ae958"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/seg000.m4s",
+          "size": 24651,
+          "sha256": "81273a6527a444841a1358bf29406f51364d974381597e46cbdf50b113eb01cc"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/seg001.m4s",
+          "size": 24657,
+          "sha256": "82e651b78b70538c9a92a91ad6c55c229c16217eb99fc7f7df8b0f88307c47d8"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/seg002.m4s",
+          "size": 24721,
+          "sha256": "1f9e0fe776e646533df4101ec86bf9bd2b99b92f7a0a06f6c5b995a4c5d870d9"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/1/seg003.m4s",
+          "size": 191,
+          "sha256": "3185d33e060e891c93231dbe3d55544a1848f5f8dbffef151ecc89d52a2f0026"
+        },
+        {
+          "path": "samples/s3-fmp4-audio/master.m3u8",
+          "size": 380,
+          "sha256": "81dcb54bd9a91ff822fc585075b721451554aeed96a19434ed7d9a43209e5fcd"
+        }
+      ]
+    },
+    {
+      "id": "s4-ts-audio",
+      "title": "TS 视频 + 独立 AAC 音轨",
+      "dir": "samples/s4-ts-audio",
+      "master": "samples/s4-ts-audio/master.m3u8",
+      "targets": [
+        {
+          "label": "video",
+          "playlist": "samples/s4-ts-audio/0/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 197,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "1.480000",
+              "time_base": "1/90000"
+            },
+            "audio": null
+          }
+        },
+        {
+          "label": "audio",
+          "playlist": "samples/s4-ts-audio/1/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6.037329,
+            "size": 225,
+            "video": null,
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "1.458667",
+              "time_base": "1/90000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 7,
+      "files": [
+        {
+          "path": "samples/s4-ts-audio/0/index.m3u8",
+          "size": 197,
+          "sha256": "9f32516ad1aff60dd7efaca536ebc5c6c86001ca5ed5b8627410d8fcf3112dc3"
+        },
+        {
+          "path": "samples/s4-ts-audio/0/seg000.ts",
+          "size": 178600,
+          "sha256": "65d21248d842e746f3099462fa668315a8f1c01fc1cce62781b00731721c3ad7"
+        },
+        {
+          "path": "samples/s4-ts-audio/0/seg001.ts",
+          "size": 205672,
+          "sha256": "62f8d53923c2c054520ac9fcc5ecebc3d4e8f667e38584af3fe05cb0e0ae1145"
+        },
+        {
+          "path": "samples/s4-ts-audio/0/seg002.ts",
+          "size": 180856,
+          "sha256": "061495defcc4315ca9106544a1b338f90ccc4b41916d3356aa21f4ef59fb8040"
+        },
+        {
+          "path": "samples/s4-ts-audio/1/index.m3u8",
+          "size": 225,
+          "sha256": "170a8f169bde5a9934f9915bc1b477c799661269fc13907cda57e6ef04eb387d"
+        },
+        {
+          "path": "samples/s4-ts-audio/1/seg000.ts",
+          "size": 26508,
+          "sha256": "29cc151a62ab072ab534c9cbd33d8ca9a6a0a3796eaded4a3b34c8f7d736984c"
+        },
+        {
+          "path": "samples/s4-ts-audio/1/seg001.ts",
+          "size": 26508,
+          "sha256": "6377c31ed24020bec9ce78dc4ce8d29d96902eed71532dcf3d22c3bb9ea58240"
+        },
+        {
+          "path": "samples/s4-ts-audio/1/seg002.ts",
+          "size": 26508,
+          "sha256": "fbbfd221acf1668e4d2f0e4abdb6dacc3dc33b1d749f74ba6160bb2a00cc8e1a"
+        },
+        {
+          "path": "samples/s4-ts-audio/1/seg003.ts",
+          "size": 752,
+          "sha256": "5c43fec91d2d5cd1a092a608589dbe5d5d3b4bd02950aaaadc26ab5967860ac4"
+        },
+        {
+          "path": "samples/s4-ts-audio/master.m3u8",
+          "size": 382,
+          "sha256": "02f2bf62b1bc3c13a132b386c7d218ad5eead96ebe48625f8bcf702b466f39a9"
+        }
+      ]
+    },
+    {
+      "id": "s5-ts-aes",
+      "title": "AES-128 加密 MPEG-TS",
+      "dir": "samples/s5-ts-aes",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s5-ts-aes/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 275,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "1.480000",
+              "time_base": "1/90000"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "1.458667",
+              "time_base": "1/90000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s5-ts-aes/index.m3u8",
+          "size": 275,
+          "sha256": "e47d2ef19e565adddd986a5c0e78a8970023274318e9c8e9da8d997688856c52"
+        },
+        {
+          "path": "samples/s5-ts-aes/key.bin",
+          "size": 16,
+          "sha256": "be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991"
+        },
+        {
+          "path": "samples/s5-ts-aes/keyinfo.txt",
+          "size": 138,
+          "sha256": "d09706f6fd1dcdaffc1380a70060504c6dcdb40b81d1e2da98214401d61e7337"
+        },
+        {
+          "path": "samples/s5-ts-aes/seg000.ts",
+          "size": 203808,
+          "sha256": "a4b5470fd18c47c6efaefd1bd93032f9f60221bbe54c145cbabc692a0af9de25"
+        },
+        {
+          "path": "samples/s5-ts-aes/seg001.ts",
+          "size": 231440,
+          "sha256": "ebde1dd3575205039337b9433bc3305a513a7fa4df321ae823aa4ae6d0705176"
+        },
+        {
+          "path": "samples/s5-ts-aes/seg002.ts",
+          "size": 207568,
+          "sha256": "4a10112682ebe0ffccb03da9e7b8986b87fd2d1e537643088e8c4823c579573c"
+        }
+      ]
+    },
+    {
+      "id": "s6-fmp4-aes",
+      "title": "AES-128 加密 fMP4",
+      "dir": "samples/s6-fmp4-aes",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s6-fmp4-aes/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 304,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "0.080000",
+              "time_base": "1/12800"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "0.058667",
+              "time_base": "1/48000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s6-fmp4-aes/index.m3u8",
+          "size": 304,
+          "sha256": "9850451e62bb38cec4a1acb2baac3936b065b623b1c585d0d4d2ad475f63857d"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/init.mp4",
+          "size": 1352,
+          "sha256": "6af7456f81db955b513035b4efcab77c2c0c6657aa20ed8e8fb9c83d9209e3fa"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/key.bin",
+          "size": 16,
+          "sha256": "be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/keyinfo.txt",
+          "size": 140,
+          "sha256": "63fc89821acf7fbf9a6da7f7ee8b9a053e17df08cd770f2a47d556e7eb157e78"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/seg000.m4s",
+          "size": 192496,
+          "sha256": "16bdf21e494d8f4899c0c2cc214eea2ce3f78ba45c2bf654f9ea47034f139d84"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/seg001.m4s",
+          "size": 219104,
+          "sha256": "ae0334e1a510123b43aa3165951ca1aa991cd63647dcbf45041181c060e6b234"
+        },
+        {
+          "path": "samples/s6-fmp4-aes/seg002.m4s",
+          "size": 196176,
+          "sha256": "1ab5bceed56746cae1b24a6dd7a96f887161d6dc53c638f50db2e2a72eaebdb0"
+        }
+      ]
+    },
+    {
+      "id": "s7-fmp4-byterange",
+      "title": "带 EXT-X-BYTERANGE 的 fMP4",
+      "dir": "samples/s7-fmp4-byterange",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s7-fmp4-byterange/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 334,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "0.080000",
+              "time_base": "1/12800"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "0.058667",
+              "time_base": "1/48000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 1,
+      "files": [
+        {
+          "path": "samples/s7-fmp4-byterange/index.m3u8",
+          "size": 334,
+          "sha256": "f8544227dda6543bb04bf447a7069d605c241ce7b5e8f9a9c1816f2d72f2d297"
+        },
+        {
+          "path": "samples/s7-fmp4-byterange/media.m4s",
+          "size": 609013,
+          "sha256": "5e7c53cbdaa488886ab26780ca3f336f21fdf35bc8d18a77c38058eef37be811"
+        }
+      ]
+    }
+  ]
+}

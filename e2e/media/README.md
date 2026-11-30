@@ -1,0 +1,151 @@
+# V0.2.5-D3-A 真实 HLS 媒体测试集
+
+本目录提供一套**可重复执行**的真实 HLS 测试环境，用于验证下载、分片持久化、合并、
+解密、音视频复用与恢复等能力。只包含测试素材生成、测试服务与验证工具，
+**不修改下载引擎核心逻辑**。
+
+FFmpeg / ffprobe 仅作开发与测试验证工具，**不进入扩展运行时依赖**。
+
+## 1. 目录结构
+
+```
+e2e/media/
+  generate.mjs        用 FFmpeg 从 lavfi 生成 7 组真实样本（幂等，--force 重建）
+  server.mjs          只读媒体测试服务器（Range / MIME / 计数 / 故障注入 / AES 密钥）
+  verify.mjs          ffprobe + ffmpeg 验证工具（样本自检 / 源与产物对比）
+  manifest.json       样本清单：编码参数、媒体属性、每个文件 SHA256（入库）
+  README.md           本文档
+  report-template.md  测试报告模板
+  samples/            生成的样本（**不入库**，见 .gitignore）
+  reports/            验证与测试报告（**不入库**）
+```
+
+## 2. 前置依赖
+
+- Node.js 18+（使用 `node:crypto`、`fetch`、顶层 `await`）
+- `ffmpeg` 与 `ffprobe` 在 PATH 中，需包含 `libx264`、`aac` 编码器与 `hls` 封装器
+
+本阶段实测环境：`ffmpeg version 9.0.2-full_build-www.gyan.dev`。
+
+## 3. 测试素材（7 组）
+
+统一编码参数：H.264 High / 640x360 / 25fps / GOP 50，AAC-LC 96k / 48kHz / 2ch，
+时长 6s，目标分片 2s。素材由 FFmpeg lavfi（`testsrc2` + `sine`）合成为**真实可解码**媒体。
+
+| 编号 | 形态 | 容器 | 加密 | 入口播放列表 | 分片后缀 |
+| --- | --- | --- | --- | --- | --- |
+| s1-ts | H.264 + AAC | MPEG-TS | 无 | `s1-ts/index.m3u8` | `.ts` |
+| s2-fmp4 | H.264 + AAC | fMP4 | 无 | `s2-fmp4/index.m3u8` | `.m4s` + `init.mp4` |
+| s3-fmp4-audio | fMP4 视频 + 独立 AAC 音轨 | fMP4 | 无 | `s3-fmp4-audio/master.m3u8` | `.m4s` + `init-0/1.mp4` |
+| s4-ts-audio | TS 视频 + 独立 AAC 音轨 | MPEG-TS | 无 | `s4-ts-audio/master.m3u8` | `.ts` |
+| s5-ts-aes | H.264 + AAC | MPEG-TS | AES-128 | `s5-ts-aes/index.m3u8` | `.ts` |
+| s6-fmp4-aes | H.264 + AAC | fMP4 | AES-128 | `s6-fmp4-aes/index.m3u8` | `.m4s` + `init.mp4` |
+| s7-fmp4-byterange | H.264 + AAC，单文件 | fMP4 | 无 | `s7-fmp4-byterange/index.m3u8` | `media.m4s` + `EXT-X-BYTERANGE` |
+
+要点：
+
+- **独立音轨（s3 / s4）**：用 `-var_stream_map "v:0,agroup:aud a:0,agroup:aud"` 生成，
+  master 以 `EXT-X-MEDIA:TYPE=AUDIO` 声明音轨组，视频分片只含视频、音频单独成播放列表。
+- **加密（s5 / s6）**：key = `000102030405060708090a0b0c0d0e0f`，
+  IV = `00000000000000000000000000000001`（**仅用于本地测试**，明文记录于 `manifest.json` 与
+  样本目录内的 `keyinfo.txt`）。
+  - s5 由 FFmpeg 原生加密（`-hls_key_info_file`），播放列表带显式 IV。
+  - s6 因 **FFmpeg 的 HLS 封装器不支持加密 fMP4**（`Encrypted fmp4 not yet supported`），
+    改为先生成明文 fMP4，再由 `generate.mjs` 按 RFC 8216 对每个媒体分片做整段
+    AES-128-CBC + PKCS7 加密（`init.mp4` / `EXT-X-MAP` 不加密），
+    与下载端 [hlsDecrypt.ts](../../src/services/hlsDecrypt.ts) 的实现完全一致。
+- **BYTERANGE（s7）**：`-hls_flags single_file`，播放列表用 `EXT-X-BYTERANGE`
+  在同一个 `media.m4s` 上分段，`EXT-X-MAP` 也带 BYTERANGE。
+
+## 4. 生成素材
+
+```
+node e2e/media/generate.mjs            # 已存在则跳过
+node e2e/media/generate.mjs --force    # 强制重建
+```
+
+生成后写入 `manifest.json`，逐样本记录：编码参数、每个播放列表的媒体属性
+（`format_name` / `duration` / `size` / 视频 codec、宽高、帧率 / 音频 codec、采样率 /
+`start_time` / `time_base`）以及每个文件的 SHA256。
+
+## 5. 测试服务器
+
+```
+node e2e/media/server.mjs [port]      # 默认 8099
+```
+
+- URL 空间：`/samples/<samples 下的相对路径>`，例如
+  `http://localhost:8099/samples/s5-ts-aes/index.m3u8`。
+- MIME：`.m3u8` → `application/vnd.apple.mpegurl`，`.ts` → `video/mp2t`，
+  `.m4s` / `.mp4` → `video/mp4`，`.bin` / `.key` → `application/octet-stream`。
+- Range：所有响应带 `Accept-Ranges: bytes`；合法 Range 返回 `206` + `Content-Range`；
+  非法 Range 返回 `416` + `Content-Range: bytes */<size>`。
+- 控制端点：
+  - `GET /__stats`：请求总数、逐路径命中次数、故障触发次数（用于断言「恢复 / 合并 /
+    导出不会重复下载分片」）。
+  - `POST /__reset`：计数清零。
+  - `GET /__health`：存活探测。
+- 故障注入：作为模块启动时传入 `faults`，键为 URL（`"*"` 表示全部路径），规则字段
+  `{ fail, status, hang, delayMs }`：`fail` 前 N 次返回 `status`（默认 503），
+  `hang` 前 N 次不响应（模拟超时），`delayMs` 每次响应前延迟。
+
+  ```js
+  import { startMediaServer } from "./e2e/media/server.mjs";
+
+  const { server, stats, close } = await startMediaServer({
+    port: 8099,
+    faults: {
+      "/samples/s1-ts/seg001.ts": { fail: 2, status: 500 }, // 前 2 次失败
+      "/samples/s1-ts/seg002.ts": { hang: 1 },              // 第 1 次挂起
+    },
+  });
+  ```
+
+服务器为**只读**：不写入、不修改 `samples/` 下任何文件。
+它与 [e2e/lib.mjs](../lib.mjs) 中用于合成素材的静态服务器相互独立，互不影响。
+
+## 6. 验证工具
+
+```
+node e2e/media/verify.mjs samples                              # 校验 7 组样本自身
+node e2e/media/verify.mjs probe <file>                         # 打印单个文件属性
+node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与下载产物
+```
+
+- `samples`：对每个样本的每个播放列表执行 ffprobe 属性读取与 ffmpeg 完整解码检查，
+  结果写入 `reports/selfcheck.{json,md}`。
+- `compare`：对「源播放列表」与「下载（合并后）产物」比较，检查项包括
+  源/产物可读取、视频轨存在、音频轨存在、视频编码一致、视频分辨率一致、音频编码一致、
+  时长合理（容差 5% 或 1s）、音视频时间轴正常（起播偏移 ≤ 1s）、产物可完整解码，
+  结果写入 `reports/compare-<label>.{json,md}`。
+- **不复用整文件 SHA256 比较**：HLS 的 TS / fMP4 分片合并后的容器与源文件本就不同，
+  只能比较媒体流属性与解码结果。
+
+验证能力也以函数形式导出（`probeMedia` / `decodeCheck` / `compareMedia`），
+可直接被后续端到端脚本复用。
+
+## 7. 已知差异与限制
+
+1. **加密播放列表需要 `-allowed_extensions ALL`**：FFmpeg 9 的 HLS demuxer 默认按
+   扩展名拦截非媒体文件，`key.bin` 会被拒绝，读取加密样本时必须显式放行。
+   `verify.mjs` 已对 `.m3u8` 输入自动附加该参数。
+   扩展自身通过 `fetch` 下载密钥，**不受此限制影响**。
+2. **s6 的加密由脚本完成**（FFmpeg 不支持加密 fMP4），实现遵循 RFC 8216：
+   整段 AES-128-CBC + PKCS7，显式 IV，`init.mp4` 保持明文。
+3. **s3 / s4 的 master 中音频会多出一条 STREAM-INF**：FFmpeg 除 `EXT-X-MEDIA` 音轨外，
+   还会把音频单独列为一条带宽更低的变体。自动选择仍会取视频变体
+   （`pickAutoVariant` 取最高带宽），但该条目会出现在可选列表里。
+4. **人工播放结果**（VLC / Chrome / Edge）不在自动化范围内，需按
+   [report-template.md](./report-template.md) 手工记录。
+
+## 8. 验收对照
+
+| 验收标准 | 落地方式 |
+| --- | --- |
+| 1. 所有样本可通过本地 HTTP 服务访问 | `server.mjs`（`/samples/<相对路径>`） |
+| 2. 所有样本有原始信息与校验记录 | `manifest.json`（媒体属性 + SHA256） |
+| 3. 测试服务器支持 Range | 206 + `Content-Range` + `Accept-Ranges`，非法 Range 416 |
+| 4. ffprobe 能读取原始样本信息 | `verify.mjs samples` 9/9 通过 |
+| 5. 能对下载产物执行自动化媒体检查 | `verify.mjs compare <源> <产物>` |
+| 6. 生成 D3-A 测试说明文档 | 本文档与 `report-template.md` |
+| 7. `npm test` / `typecheck` / `build` 继续通过 | 本目录不参与扩展构建 |

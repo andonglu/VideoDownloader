@@ -1,0 +1,412 @@
+#!/usr/bin/env node
+/**
+ * V0.2.5-D3-A 真实 HLS 测试素材生成。
+ *
+ * 用 FFmpeg 从 lavfi（testsrc2 + sine）生成**真实可解码**的 H.264 + AAC
+ * HLS 素材，覆盖任务书要求的 7 种形态。素材不进入 git（见 .gitignore），
+ * 生成的 manifest.json 记录每个样本的编码参数、时长与全部文件 SHA256。
+ *
+ * 用法：
+ *   node e2e/media/generate.mjs            # 已存在则跳过
+ *   node e2e/media/generate.mjs --force    # 强制重建
+ *
+ * 注意：FFmpeg / ffprobe 仅作开发与测试工具，不进入扩展运行时依赖。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SAMPLES_DIR = path.join(here, "samples");
+const MANIFEST_PATH = path.join(here, "manifest.json");
+const FORCE = process.argv.includes("--force");
+
+// ---------- 通用编码参数 ----------
+
+const VIDEO_SRC = "testsrc2=size=640x360:rate=25";
+const AUDIO_SRC = "sine=frequency=440:sample_rate=48000";
+
+const VENC = [
+  "-c:v", "libx264",
+  "-preset", "veryfast",
+  "-profile:v", "high",
+  "-pix_fmt", "yuv420p",
+  "-g", "50",
+  "-keyint_min", "50",
+  "-sc_threshold", "0",
+];
+
+const AENC = ["-c:a", "aac", "-b:a", "96k", "-ac", "2"];
+
+const DURATION = ["-t", "6"];
+const HLS_COMMON = [
+  "-f", "hls",
+  "-hls_time", "2",
+  "-hls_list_size", "0",
+  "-hls_playlist_type", "vod",
+];
+
+// AES-128 测试密钥 / IV（仅用于本地测试，确定性以便复现）
+const KEY_HEX = "000102030405060708090a0b0c0d0e0f";
+const IV_HEX = "00000000000000000000000000000001";
+
+function inputs() {
+  return ["-f", "lavfi", "-i", VIDEO_SRC, "-f", "lavfi", "-i", AUDIO_SRC];
+}
+
+// ---------- 样本定义 ----------
+
+/**
+ * 每个样本：
+ * - id/dir：输出目录 samples/<id>
+ * - title：说明
+ * - args：ffmpeg 参数（相对 e2e/media 执行）
+ * - targets：需要 ffprobe 的播放列表（用于记录媒体属性）
+ * - prepare：生成前准备（如写 key.bin / keyinfo.txt）
+ */
+const SAMPLES = [
+  {
+    id: "s1-ts",
+    title: "H.264 + AAC，MPEG-TS",
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "mpegts",
+      "-hls_segment_filename", `${dir}/seg%03d.ts`,
+      `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
+  {
+    id: "s2-fmp4",
+    title: "H.264 + AAC，fMP4",
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", `${dir}/seg%03d.m4s`,
+      `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
+  {
+    id: "s3-fmp4-audio",
+    title: "fMP4 视频 + 独立 AAC 音轨",
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init-%v.mp4",
+      "-master_pl_name", "master.m3u8",
+      // agroup 把音频划为独立 rendition：视频分片只含视频，音频单独成播放列表
+      "-var_stream_map", "v:0,agroup:aud a:0,agroup:aud",
+      "-map", "0:v", "-map", "1:a",
+      "-hls_segment_filename", `${dir}/%v/seg%03d.m4s`,
+      `${dir}/%v/index.m3u8`,
+    ],
+    targets: [
+      { label: "video", playlist: "0/index.m3u8" },
+      { label: "audio", playlist: "1/index.m3u8" },
+    ],
+  },
+  {
+    id: "s4-ts-audio",
+    title: "TS 视频 + 独立 AAC 音轨",
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "mpegts",
+      "-master_pl_name", "master.m3u8",
+      "-var_stream_map", "v:0,agroup:aud a:0,agroup:aud",
+      "-map", "0:v", "-map", "1:a",
+      "-hls_segment_filename", `${dir}/%v/seg%03d.ts`,
+      `${dir}/%v/index.m3u8`,
+    ],
+    targets: [
+      { label: "video", playlist: "0/index.m3u8" },
+      { label: "audio", playlist: "1/index.m3u8" },
+    ],
+  },
+  {
+    id: "s5-ts-aes",
+    title: "AES-128 加密 MPEG-TS",
+    prepare: writeKey,
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "mpegts",
+      "-hls_key_info_file", `${dir}/keyinfo.txt`,
+      "-hls_segment_filename", `${dir}/seg%03d.ts`,
+      `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
+  {
+    id: "s6-fmp4-aes",
+    title: "AES-128 加密 fMP4",
+    prepare: writeKey,
+    // FFmpeg 的 HLS 封装器不支持加密 fMP4（Encrypted fmp4 not yet supported），
+    // 因此先生成明文 fMP4，再按 RFC 8216 对每个媒体分片做 AES-128-CBC/PKCS7
+    // 整段加密（初始化段 init.mp4 不加密），与下载端解密实现完全一致。
+    encrypt: true,
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", `${dir}/seg%03d.m4s`,
+      `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
+  {
+    id: "s7-fmp4-byterange",
+    title: "带 EXT-X-BYTERANGE 的 fMP4",
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      ...HLS_COMMON,
+      "-hls_segment_type", "fmp4",
+      "-hls_flags", "single_file",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", `${dir}/media.m4s`,
+      `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
+];
+
+// ---------- 工具函数 ----------
+
+/** 写 AES-128 密钥与 keyinfo（第 2 行是生成期可读的密钥文件路径） */
+function writeKey(dir) {
+  const abs = path.join(here, dir, "key.bin");
+  fs.writeFileSync(abs, Buffer.from(KEY_HEX, "hex"));
+
+  // keyinfo：URI（写入 m3u8，相对路径，HTTP 与本地都能解析）/ 本地密钥路径 / IV
+  fs.writeFileSync(
+    path.join(here, dir, "keyinfo.txt"),
+    `key.bin\n${abs}\n${IV_HEX}\n`
+  );
+}
+
+/**
+ * 按 RFC 8216 对 fMP4 媒体分片做整段 AES-128-CBC/PKCS7 加密，并写入 EXT-X-KEY。
+ *
+ * FFmpeg 的 HLS 封装器不支持加密 fMP4（Encrypted fmp4 not yet supported），
+ * 所以这里对明文分片自行加密：初始化段 init.mp4 保持明文，只有媒体分片被
+ * 整段加密——与 HLS METHOD=AES-128 的语义、以及下载端解密实现一致。
+ */
+function encryptFmp4Segments(dir) {
+  const absDir = path.join(here, dir);
+  const key = Buffer.from(KEY_HEX, "hex");
+  const iv = Buffer.from(IV_HEX, "hex");
+
+  for (const name of fs.readdirSync(absDir).sort()) {
+    if (!name.endsWith(".m4s")) continue;
+
+    const file = path.join(absDir, name);
+    const cipher = crypto.createCipheriv("aes-128-cbc", key, iv);
+    const encrypted = Buffer.concat([
+      cipher.update(fs.readFileSync(file)),
+      cipher.final(),
+    ]);
+
+    fs.writeFileSync(file, encrypted);
+  }
+
+  // 在第一个媒体分片前插入 EXT-X-KEY（URI 指向同级 key.bin，IV 显式给出）
+  const playlist = path.join(absDir, "index.m3u8");
+  const lines = fs.readFileSync(playlist, "utf8").split("\n");
+  const at = lines.findIndex((line) => line.startsWith("#EXTINF"));
+
+  lines.splice(at, 0, `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${IV_HEX}`);
+  fs.writeFileSync(playlist, lines.join("\n"));
+}
+
+function runFfmpeg(args) {
+  execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
+    cwd: here,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+}
+
+function ffprobeJson(file) {
+  const out = execFileSync(
+    "ffprobe",
+    [
+      "-v", "error",
+      // 加密样本要读 key.bin，FFmpeg 9 默认按扩展名拦截非媒体文件，
+      // 必须显式放行（仅用于本地测试读取，不影响素材本身）
+      "-allowed_extensions", "ALL",
+      "-show_format",
+      "-show_streams",
+      "-of", "json",
+      path.join(here, file),
+    ],
+    { cwd: here, encoding: "utf8" }
+  );
+
+  return JSON.parse(out);
+}
+
+function ffmpegVersion() {
+  const line = execFileSync("ffmpeg", ["-version"], { encoding: "utf8" })
+    .split("\n")[0];
+
+  return line.trim();
+}
+
+function walk(dir) {
+  const out = [];
+
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+
+    if (fs.statSync(full).isDirectory()) {
+      out.push(...walk(full));
+    } else {
+      out.push(full);
+    }
+  }
+
+  return out;
+}
+
+function sha256(file) {
+  return crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(file))
+    .digest("hex");
+}
+
+/** 从 ffprobe 结果里挑选任务书要求的媒体属性 */
+function pickMedia(probe) {
+  const streams = probe.streams ?? [];
+  const video = streams.find((s) => s.codec_type === "video");
+  const audio = streams.find((s) => s.codec_type === "audio");
+
+  return {
+    format_name: probe.format?.format_name,
+    duration: Number(probe.format?.duration ?? 0),
+    size: Number(probe.format?.size ?? 0),
+    video: video
+      ? {
+          codec_name: video.codec_name,
+          profile: video.profile,
+          width: video.width,
+          height: video.height,
+          r_frame_rate: video.r_frame_rate,
+          avg_frame_rate: video.avg_frame_rate,
+          start_time: video.start_time,
+          time_base: video.time_base,
+        }
+      : null,
+    audio: audio
+      ? {
+          codec_name: audio.codec_name,
+          sample_rate: Number(audio.sample_rate),
+          channels: audio.channels,
+          start_time: audio.start_time,
+          time_base: audio.time_base,
+        }
+      : null,
+  };
+}
+
+// ---------- 主流程 ----------
+
+function main() {
+  fs.mkdirSync(SAMPLES_DIR, { recursive: true });
+
+  const manifest = {
+    stage: "V0.2.5-D3-A",
+    generatedAt: new Date().toISOString(),
+    ffmpeg: ffmpegVersion(),
+    crypto: { algorithm: "AES-128", keyHex: KEY_HEX, ivHex: IV_HEX },
+    samples: [],
+  };
+
+  for (const sample of SAMPLES) {
+    const dir = `samples/${sample.id}`;
+    const absDir = path.join(here, dir);
+
+    // 幂等判断：多变体样本的输出在各 %v 子目录下，不能只看根目录的 index.m3u8
+    const required = [
+      ...sample.targets.map((t) => path.join(absDir, t.playlist)),
+      ...(sample.targets.length > 1 ? [path.join(absDir, "master.m3u8")] : []),
+    ];
+    const done = !FORCE && required.every((file) => fs.existsSync(file));
+
+    if (done) {
+      console.log(`[skip] ${sample.id}（已存在，--force 可重建）`);
+    } else {
+      fs.rmSync(absDir, { recursive: true, force: true });
+      fs.mkdirSync(absDir, { recursive: true });
+      sample.prepare?.(dir);
+
+      console.log(`[gen ] ${sample.id} — ${sample.title}`);
+      runFfmpeg(sample.args(dir));
+      if (sample.encrypt) encryptFmp4Segments(dir);
+    }
+
+    const targets = sample.targets.map((t) => ({
+      label: t.label,
+      playlist: `${dir}/${t.playlist}`,
+      media: pickMedia(ffprobeJson(`${dir}/${t.playlist}`)),
+    }));
+
+    // 记录分片数量（媒体 + 初始化分片）
+    const files = walk(absDir)
+      .map((f) => path.relative(here, f).split(path.sep).join("/"))
+      .sort();
+
+    const segments = files.filter((f) =>
+      /\.(ts|m4s)$/.test(f)
+    ).length;
+
+    manifest.samples.push({
+      id: sample.id,
+      title: sample.title,
+      dir,
+      master: targets.length > 1 ? `${dir}/master.m3u8` : null,
+      targets,
+      segmentFiles: segments,
+      files: files.map((f) => ({
+        path: f,
+        size: fs.statSync(path.join(here, f)).size,
+        sha256: sha256(path.join(here, f)),
+      })),
+    });
+  }
+
+  fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + "\n");
+  console.log(
+    `\nmanifest 已写入：${path.relative(process.cwd(), MANIFEST_PATH)}（${manifest.samples.length} 个样本）`
+  );
+}
+
+main();
