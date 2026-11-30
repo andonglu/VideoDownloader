@@ -88,6 +88,9 @@ export interface HlsMergeState {
   /** 输出容器格式：存在初始化段即为 fmp4，否则为 ts */
   format?: "ts" | "fmp4";
 
+  /** 是否已把视频与独立音轨复用为单个 MP4 */
+  remuxed?: boolean;
+
   /** 参与合并的媒体分片数 */
   segmentCount?: number;
 

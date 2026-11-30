@@ -6,16 +6,18 @@
  * - fMP4：以初始化段（EXT-X-MAP）开头，再依次拼接媒体分片，
  *   输出 fragmented MP4。
  *
- * 视频轨与独立音轨（AUDIO rendition）分别合并为两个文件，音视频复用
- * 留到 MP4 remux 阶段。
+ * 视频轨与独立音轨（AUDIO rendition）默认分别合并为两个文件；当两个轨道
+ * 都是 fMP4 时，由 mergeTaskProduct 进一步复用为单个 MP4。
  *
- * 不负责：格式统一（remux 为标准 MP4）、AES-128 解密、文件落盘。
+ * 不负责：格式统一（remux 的具体实现见 mp4Remux.ts）、AES-128 解密、
+ * 文件落盘。
  *
  * 分片来自 hlsStorage 而非内存，因此合并大文件时不需要分片常驻 JS 堆；
  * 合并前会校验分片是否连续完整，缺片时明确报错，避免导出
  * 「看起来完整、实际不可播放」的文件。
  */
 import { getSegments, getTask } from "./hlsStorage";
+import { remuxFmp4 } from "./mp4Remux";
 import type {
   HlsStorageTask,
   StoredHlsSegment,
@@ -43,6 +45,9 @@ export interface HlsMergeResult {
 
   /** 合并后字节数 */
   bytes: number;
+
+  /** 是否把视频与音轨复用为了单个 MP4（仅 fMP4 源可能出现） */
+  remuxed?: boolean;
 }
 
 /** 合并哪个轨道：视频轨或独立音轨 */
@@ -172,5 +177,49 @@ export async function mergeTaskSegments(
     segmentCount: media.length,
     hasInit: !!init,
     bytes: blob.size,
+  };
+}
+
+/**
+ * 合并任务产物：视频与音轨都是 fMP4 时复用为单个 MP4，
+ * 否则只合并视频轨（音轨由调用方按需用 mergeTaskSegments 单独合并）。
+ *
+ * 复用失败（例如流不是可解析的 fMP4）时抛出错误，不做静默降级，
+ * 避免落盘一个「号称已复用、实际结构不完整」的文件。
+ */
+export async function mergeTaskProduct(
+  taskId: string
+): Promise<HlsMergeResult> {
+  const task = await getTask(taskId);
+
+  if (!task) {
+    throw new Error("任务数据不存在，可能已被删除");
+  }
+
+  const video = await mergeTaskSegments(taskId, "video");
+
+  const canRemux =
+    video.format === "fmp4" && task.audio?.format === "fmp4";
+
+  if (!canRemux) return video;
+
+  const audio = await mergeTaskSegments(taskId, "audio");
+
+  const bytes = remuxFmp4(
+    new Uint8Array(await video.blob.arrayBuffer()),
+    new Uint8Array(await audio.blob.arrayBuffer())
+  );
+
+  const blob = new Blob([bytes], { type: FMP4_MIME });
+
+  return {
+    taskId,
+    format: "fmp4",
+    mimeType: FMP4_MIME,
+    blob,
+    segmentCount: video.segmentCount + audio.segmentCount,
+    hasInit: true,
+    bytes: blob.size,
+    remuxed: true,
   };
 }
