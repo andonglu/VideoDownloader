@@ -4,7 +4,7 @@
  *
  * 复用 D3-B/C 的闭环，把 7 组样本经扩展「下载 → 合并 → 导出」后的产物
  * **另存为带真实扩展名的文件**到 `e2e/artifacts/playback/<样本>/`，供人工用
- * VLC / Chrome / Edge 实际播放核验，并产出待填的人工播放记录。
+ * VLC / Chrome / Edge / PotPlayer 实际播放核验，并产出待填的人工播放记录。
  *
  * Playwright 会接管扩展的下载路径（临时目录里的 GUID 无扩展名文件），
  * 本脚本按内容（ffprobe）区分视频 / 音轨产物，再按扩展侧声明的导出名
@@ -293,7 +293,7 @@ try {
             ?.playlist ?? null,
       },
       outputs: { video: null, audio: null },
-      results: { vlc: "", chrome: "", edge: "" },
+      results: { vlc: "", chrome: "", edge: "", potplayer: "" },
       notes: "",
     };
 
@@ -452,8 +452,8 @@ function writePlayback(records, { channel, fatal }) {
     `- 浏览器（产物来源）：${json.browser}`,
     `- 产物目录：\`e2e/artifacts/playback/<样本>/\``,
     "",
-    "> 用 VLC / Chrome / Edge 播放下列文件，把结果填入 `reports/playback.json` 的",
-    "> `results` 字段（`vlc` / `chrome` / `edge`，取值：`通过` / `失败` / `未测`），",
+    "> 用 VLC / Chrome / Edge / PotPlayer 播放下列文件，把结果填入 `reports/playback.json` 的",
+    "> `results` 字段（`vlc` / `chrome` / `edge` / `potplayer`，取值：`通过` / `失败` / `未测`），",
     "> 并可在 `notes` 记录画面 / 声音 / 拖动 / 时长。填好后运行",
     "> `node e2e/media/archive.mjs` 会把结果并入 `reports-summary.md`。",
     "",
@@ -479,6 +479,7 @@ function writePlayback(records, { channel, fatal }) {
       `| VLC | ${r.results.vlc || "未测"} | ${r.notes || ""} |`,
       `| Chrome | ${r.results.chrome || "未测"} |  |`,
       `| Edge | ${r.results.edge || "未测"} |  |`,
+      `| PotPlayer | ${r.results.potplayer || "未测"} |  |`,
       ""
     );
   }

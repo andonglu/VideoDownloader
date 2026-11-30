@@ -32,6 +32,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS = path.join(HERE, "reports");
 const OUT = path.join(HERE, "reports-summary.md");
 
+/** 人工播放记录中的播放器维度（与 playback.mjs 的 results 字段一致） */
+const PLAYERS = ["vlc", "chrome", "edge", "potplayer"];
+
 /** 读取一个报告的 JSON；不存在或损坏返回 null */
 function read(name) {
   const file = path.join(REPORTS, name);
@@ -87,7 +90,7 @@ push(
   `| D3-A | 源 / 产物对比（工具抽查） | ${compares.length ? `见第二节（${compares.length} 份）` : "未生成"} | ${compares.length ? stamp(compares[compares.length - 1]) : "-"} |`,
   `| D3-B/C | 全形态端到端闭环 | ${d3b ? summarizeChecks(d3b.checks) : "未生成"} | ${stamp(d3b)} |`,
   `| D3-D | 异常与恢复 | ${d3d ? summarizeChecks(d3d.checks) : "未生成"} | ${stamp(d3d)} |`,
-  `| D3-E | 人工播放（VLC / Chrome / Edge） | ${playback ? summarizePlayback(playback) : "未生成"} | ${stamp(playback)} |`,
+  `| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | ${playback ? summarizePlayback(playback) : "未生成"} | ${stamp(playback)} |`,
   ""
 );
 
@@ -198,7 +201,7 @@ if (d3d) {
 
 // ---------- D3-E 人工播放 ----------
 
-push("## 五、D3-E 人工播放（VLC / Chrome / Edge）", "");
+push("## 五、D3-E 人工播放（VLC / Chrome / Edge / PotPlayer）", "");
 if (playback) {
   push(
     `- 产物来源浏览器：${playback.browser}`,
@@ -206,19 +209,21 @@ if (playback) {
     "",
     "> 人工播放结果来自 `reports/playback.json` 的 `results` 字段；空值显示为「未测」。",
     "",
-    "| 样本 | 产物 | VLC | Chrome | Edge | 说明 |",
-    "| --- | --- | --- | --- | --- | --- |",
+    "| 样本 | 产物 | VLC | Chrome | Edge | PotPlayer | 说明 |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
     ...(playback.records ?? []).flatMap((r) => {
       const rows = [
-        `| ${r.id} | \`${r.outputs?.video?.name ?? "-"}\` | ${r.results?.vlc || "未测"} | ${
-          r.results?.chrome || "未测"
-        } | ${r.results?.edge || "未测"} | ${r.notes || ""} |`,
+        `| ${r.id} | \`${r.outputs?.video?.name ?? "-"}\` | ${playerCell(r, "vlc")} | ${playerCell(
+          r,
+          "chrome"
+        )} | ${playerCell(r, "edge")} | ${playerCell(r, "potplayer")} | ${r.notes || ""} |`,
       ];
       if (r.outputs?.audio) {
         rows.push(
-          `| ${r.id} | \`${r.outputs.audio.name}\`（音轨） | ${r.results?.vlc || "未测"} | ${
-            r.results?.chrome || "未测"
-          } | ${r.results?.edge || "未测"} | |`
+          `| ${r.id} | \`${r.outputs.audio.name}\`（音轨） | ${playerCell(r, "vlc")} | ${playerCell(
+            r,
+            "chrome"
+          )} | ${playerCell(r, "edge")} | ${playerCell(r, "potplayer")} | |`
         );
       }
       return rows;
@@ -284,17 +289,16 @@ function findCheck(checks, id) {
 
 function summarizePlayback(pb) {
   const records = pb.records ?? [];
-  const judged = records.filter(
-    (r) => r.results && (r.results.vlc || r.results.chrome || r.results.edge)
-  );
-  const done = judged.filter(
-    (r) =>
-      ["通过", "失败"].includes(r.results.vlc) &&
-      ["通过", "失败"].includes(r.results.chrome) &&
-      ["通过", "失败"].includes(r.results.edge)
-  );
   if (records.length === 0) return "未生成";
-  return `${done.length}/${records.length} 已填（共 ${records.length} 组产物）`;
+  const judged = records.filter((r) =>
+    PLAYERS.some((p) => ["通过", "失败"].includes(r.results?.[p]))
+  );
+  return `${judged.length}/${records.length} 已测`;
+}
+
+/** 人工播放结果单元格：空值显示为「未测」 */
+function playerCell(record, player) {
+  return record.results?.[player] || "未测";
 }
 
 function mediaLine(media) {
