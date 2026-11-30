@@ -27,6 +27,7 @@ import {
   saveSegments,
 } from "./services/hlsStorage";
 import {
+  mergeTaskProduct,
   mergeTaskSegments,
   type HlsMergeResult,
 } from "./services/hlsMerger";
@@ -1086,6 +1087,8 @@ function cancelTask(taskId: string): {
 /**
  * 合并任务分片：从 IndexedDB 读取已持久化分片，按播放顺序合成一个文件。
  *
+ * 每次调用都丢弃已有缓存并重新读取分片——卡片提供「重新合并」，
+ * 必须反映当前存储状态（例如分片被删除后合并应失败）。
  * 合并产物（Blob）保留在 Offscreen，供后续导出阶段落盘；
  * 卡片只展示分片数 / 格式 / 大小等摘要。
  */
@@ -1110,16 +1113,19 @@ async function mergeTask(taskId: string): Promise<{
     merge: { status: "merging", updatedAt: Date.now() },
   });
 
+  // 丢弃缓存产物，确保按当前存储内容重新合并
+  merged.delete(taskId);
+  mergedAudio.delete(taskId);
+
   try {
-    const result = await mergeTaskSegments(taskId);
+    const result = await mergedProduct(taskId, "video");
 
     // 产物保留给导出阶段，摘要通过任务广播回卡片
-    merged.set(taskId, result);
-
     update(taskId, {
       merge: {
         status: "merged",
         format: result.format,
+        remuxed: result.remuxed,
         segmentCount: result.segmentCount,
         bytes: result.bytes,
         updatedAt: Date.now(),
@@ -1159,7 +1165,12 @@ function setExportState(
   );
 }
 
-/** 读取合并产物：命中缓存则复用，否则按需重新合并 */
+/**
+ * 读取合并产物：命中缓存则复用，否则按需重新合并。
+ *
+ * 视频轨在有独立音轨且两者都是 fMP4 时会复用为单个 MP4，
+ * 因此导出只需处理这一个产物。
+ */
 async function mergedProduct(
   taskId: string,
   kind: HlsExportKind
@@ -1169,7 +1180,10 @@ async function mergedProduct(
 
   if (cached) return cached;
 
-  const product = await mergeTaskSegments(taskId, kind);
+  const product =
+    kind === "audio"
+      ? await mergeTaskSegments(taskId, "audio")
+      : await mergeTaskProduct(taskId);
 
   cache.set(taskId, product);
 
@@ -1274,7 +1288,8 @@ async function exportTrack(
 }
 
 /**
- * 导出任务的合并产物：视频轨必导，存在独立音轨时一并导出为独立音频文件。
+ * 导出任务的合并产物：视频轨必导；存在独立音轨时，未与视频复用
+ * （即非 fMP4 源）则单独导出为音频文件。
  */
 async function exportTask(taskId: string): Promise<{
   ok: boolean;
@@ -1291,7 +1306,10 @@ async function exportTask(taskId: string): Promise<{
   const videoError = await exportTrack(taskId, task, "video");
   if (videoError) errors.push(videoError);
 
-  if (task.audio) {
+  // 音视频已复用为单个 MP4 时，音轨不再单独导出
+  const remuxed = merged.get(taskId)?.remuxed === true;
+
+  if (task.audio && !remuxed) {
     const audioError = await exportTrack(taskId, task, "audio");
     if (audioError) errors.push(audioError);
   }

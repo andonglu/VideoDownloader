@@ -374,7 +374,7 @@ const AES_KEY = new Uint8Array(
 );
 
 /** 用 Node 加密，模拟服务端下发的 AES-128-CBC（PKCS7）密文 */
-function encryptSegment(plain: string, ivHex: string): Uint8Array {
+function encryptSegment(plain: string, ivHex: string): Uint8Array<ArrayBuffer> {
   const cipher = createCipheriv(
     "aes-128-cbc",
     Buffer.from(AES_KEY),

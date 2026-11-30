@@ -594,6 +594,11 @@ function audioText(task: HlsDownloadTask): string {
     }`;
   }
 
+  // 已与视频复用为单个 MP4：音轨不再单独保存
+  if (task.merge?.remuxed) {
+    return `${head} · 已复用进视频文件`;
+  }
+
   const exp = task.audioExport;
 
   if (exp?.status === "saving") {
@@ -669,10 +674,13 @@ function HlsDownloadStatus({
       } else if (merge?.status !== "merged") {
         text = base;
       } else {
-        const merged =
-          `已合并（${merge.segmentCount ?? task.completed} 个分片，` +
-          `${formatBytes(merge.bytes ?? 0)}）· ` +
-          `${merge.format === "fmp4" ? "MP4" : "TS"}`;
+        const merged = merge.remuxed
+          ? `已复用（视频 + 音轨，${
+              merge.segmentCount ?? task.completed
+            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`
+          : `已合并（${merge.segmentCount ?? task.completed} 个分片，` +
+            `${formatBytes(merge.bytes ?? 0)}）· ` +
+            `${merge.format === "fmp4" ? "MP4" : "TS"}`;
 
         if (exp?.status === "saving") {
           text = `${merged} · 正在保存…`;
@@ -708,6 +716,7 @@ function HlsDownloadStatus({
       className="hls-download"
       data-task-status={task.status}
       data-merge-status={task.merge?.status ?? ""}
+      data-merge-remuxed={task.merge?.remuxed ? "true" : ""}
       data-export-status={task.export?.status ?? ""}
       data-export-filename={task.export?.filename ?? ""}
       data-audio-status={task.audio?.status ?? ""}

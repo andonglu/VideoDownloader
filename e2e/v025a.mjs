@@ -1,11 +1,11 @@
 /**
- * V0.2.5-A 端到端验收：音轨处理（A0–A4）
+ * V0.2.5-A/C 端到端验收：音轨处理与 fMP4 复用（A0–A4）
  *
  * 覆盖：
  * - A0 带音轨 / 不带音轨的主播放列表各解析出一张卡片
  * - A1 变体声明 AUDIO 组时，独立音轨被识别并随视频轨一起下载完成
- * - A2 合并后视频与音轨各自自动导出，卡片分别上报保存结果
- * - A3 落盘为两个文件，容器签名与按序拼接内容均正确
+ * - A2 视频与音轨都是 fMP4 时，合并阶段复用为单个 MP4 并只导出一个文件
+ * - A3 落盘为单个复用后的 MP4，字节与期望的 box 重组结果完全一致
  * - A4 变体未声明独立音轨时不产生音轨状态与多余文件
  *
  * 说明：
@@ -15,8 +15,9 @@
  * - Playwright 会把扩展发起的下载重定向到临时目录并改成 GUID 文件名，
  *   因此「哪个文件」只能按「新增记录 + 字节数」定位，应用声明的文件名
  *   改用卡片上的 data-*-export-filename 属性断言。
- * - 两个轨道使用不同的分片数量（视频 1+2、音轨 1+3），落盘字节数因此
- *   互不相同，可据此区分两次下载。
+ * - fMP4 夹具按真实 ISO BMFF 结构拼装（ftyp/moov/trak/tkhd/mvex/trex 与
+ *   moof/traf/tfhd + mdat），这样复用才有可解析的音视频轨；期望产物在脚本
+ *   内独立手工拼出（音轨 track_ID 从 1 顺延为 2），用于逐字节比对。
  *
  * 运行：node e2e/v025a.mjs
  */
@@ -46,49 +47,160 @@ const DIR = "/hls-fixtures/v025a";
 const MOVIE_URL = `${DIR}/movie.m3u8`;
 const PLAIN_URL = `${DIR}/plain.m3u8`;
 
-const SEG_SIZE = 1024;
-
 fs.mkdirSync(ARTIFACTS, { recursive: true });
 
-// ---------- 合成分片（带真实容器魔数） ----------
+// ---------- ISO BMFF box 合成 ----------
 
-/** fMP4 初始化段：第 5–8 字节为 ftyp */
-function initSegment(tag) {
-  const body = Buffer.alloc(SEG_SIZE);
-  body.writeUInt32BE(SEG_SIZE, 0);
-  body.write("ftyp", 4, "ascii");
-  body.write(tag.padEnd(SEG_SIZE - 8, "."), 8, "utf8");
-  return body;
+function u32(value) {
+  const out = Buffer.alloc(4);
+  out.writeUInt32BE(value >>> 0, 0);
+  return out;
 }
 
-/** fMP4 媒体分片：内容只需可识别，便于逐字节比对顺序 */
-function mediaSegment(tag) {
-  const body = Buffer.alloc(SEG_SIZE);
-  body.write(tag.padEnd(SEG_SIZE, "."), 0, "utf8");
-  return body;
+function str4(text) {
+  return Buffer.from(text, "ascii");
+}
+
+/** 普通 box：4 字节长度 + 4 字节类型 + 负载 */
+function box(type, payload) {
+  return Buffer.concat([u32(8 + payload.length), str4(type), payload]);
+}
+
+/** ftyp：isom + 兼容品牌 mp42 */
+function ftyp() {
+  return box(
+    "ftyp",
+    Buffer.concat([str4("isom"), u32(0), str4("isom"), str4("mp42")])
+  );
+}
+
+/** mvhd v0：next_track_ID 位于负载偏移 96 */
+function mvhd(nextTrackId) {
+  const payload = Buffer.alloc(100);
+  payload.writeUInt32BE(nextTrackId, 96);
+  return box("mvhd", payload);
+}
+
+/** tkhd v0：track_ID 位于负载偏移 12 */
+function tkhd(trackId) {
+  const payload = Buffer.alloc(84);
+  payload.writeUInt32BE(trackId, 12);
+  return box("tkhd", payload);
+}
+
+/** trak：tkhd + 一段标记用的 mdia，便于区分视频轨与音轨 */
+function trak(trackId, marker) {
+  return box(
+    "trak",
+    Buffer.concat([
+      tkhd(trackId),
+      box("mdia", Buffer.from(marker, "ascii")),
+    ])
+  );
+}
+
+/** mehd v0 */
+function mehd(duration) {
+  const payload = Buffer.alloc(8);
+  payload.writeUInt32BE(duration, 4);
+  return box("mehd", payload);
+}
+
+/** trex：track_ID 位于负载偏移 4 */
+function trex(trackId) {
+  const payload = Buffer.alloc(24);
+  payload.writeUInt32BE(trackId, 4);
+  return box("trex", payload);
+}
+
+/** mvex */
+function mvex(parts) {
+  return box("mvex", Buffer.concat(parts));
+}
+
+/** moov：mvhd + trak… + mvex */
+function moov(nextTrackId, traks, mvexParts) {
+  return box(
+    "moov",
+    Buffer.concat([mvhd(nextTrackId), ...traks, mvex(mvexParts)])
+  );
+}
+
+/** mfhd v0 */
+function mfhd(sequence) {
+  const payload = Buffer.alloc(8);
+  payload.writeUInt32BE(sequence, 4);
+  return box("mfhd", payload);
+}
+
+/** tfhd v0：track_ID 位于负载偏移 4 */
+function tfhd(trackId) {
+  const payload = Buffer.alloc(8);
+  payload.writeUInt32BE(trackId, 4);
+  return box("tfhd", payload);
+}
+
+/** moof：mfhd + traf(tfhd) */
+function moof(trackId, sequence) {
+  return box(
+    "moof",
+    Buffer.concat([mfhd(sequence), box("traf", tfhd(trackId))])
+  );
+}
+
+/** mdat */
+function mdat(marker) {
+  return box("mdat", Buffer.from(marker, "ascii"));
+}
+
+/** 媒体分片：一个 moof 紧邻一个 mdat */
+function fragment(trackId, sequence, marker) {
+  return Buffer.concat([moof(trackId, sequence), mdat(marker)]);
 }
 
 /** TS 分片：首字节必须是同步字节 0x47 */
 function tsSegment(tag) {
-  const body = Buffer.alloc(SEG_SIZE);
+  const body = Buffer.alloc(1024);
   body[0] = 0x47;
-  body.write(tag.padEnd(SEG_SIZE - 1, "."), 1, "utf8");
+  body.write(tag.padEnd(body.length - 1, "."), 1, "utf8");
   return body;
 }
 
-const vInit = initSegment("vinit");
-const v1 = mediaSegment("v1");
-const v2 = mediaSegment("v2");
+// 视频：初始化段（ftyp + moov：视频轨 1、mvex 含 mehd 与 trex 1）+ 2 个分片
+const videoInit = Buffer.concat([
+  ftyp(),
+  moov(2, [trak(1, "video")], [mehd(1000), trex(1)]),
+]);
+const v1 = fragment(1, 0, "v1");
+const v2 = fragment(1, 1, "v2");
 
-const aInit = initSegment("ainit");
-const a1 = mediaSegment("a1");
-const a2 = mediaSegment("a2");
-const a3 = mediaSegment("a3");
+// 音轨：初始化段（ftyp + moov：音轨 1、mvex 只含 trex 1）+ 3 个分片
+const audioInit = Buffer.concat([
+  ftyp(),
+  moov(2, [trak(1, "audio")], [trex(1)]),
+]);
+const a1 = fragment(1, 0, "a1");
+const a2 = fragment(1, 1, "a2");
+const a3 = fragment(1, 2, "a3");
+
+// 期望的复用产物（独立手工拼装，不是调用被测实现得到的）：
+// ftyp + moov（视频轨 1、音轨顺延为 2、mvex 含 mehd + trex 1/2）
+// + 视频全部分片 + 音轨全部分片（track_ID 改写为 2）
+const EXPECTED_REMUX = Buffer.concat([
+  ftyp(),
+  moov(
+    3,
+    [trak(1, "video"), trak(2, "audio")],
+    [mehd(1000), trex(1), trex(2)]
+  ),
+  v1,
+  v2,
+  fragment(2, 0, "a1"),
+  fragment(2, 1, "a2"),
+  fragment(2, 2, "a3"),
+]);
 
 const p1 = tsSegment("p1");
-
-const EXPECTED_VIDEO = Buffer.concat([vInit, v1, v2]);
-const EXPECTED_AUDIO = Buffer.concat([aInit, a1, a2, a3]);
 const EXPECTED_PLAIN = p1;
 
 // ---------- 播放列表 ----------
@@ -163,13 +275,8 @@ const playlistRoute = (body) => ({
   body,
 });
 
-const videoRoute = (body) => ({
+const mp4Route = (body) => ({
   headers: { "content-type": "video/mp4" },
-  body,
-});
-
-const audioRoute = (body) => ({
-  headers: { "content-type": "audio/mp4" },
   body,
 });
 
@@ -185,14 +292,14 @@ const routes = {
   [PLAIN_URL]: playlistRoute(plainPlaylist),
   [`${DIR}/plain-video.m3u8`]: playlistRoute(plainVideoPlaylist),
 
-  [`${DIR}/v-init.mp4`]: videoRoute(vInit),
-  [`${DIR}/v1.m4s`]: videoRoute(v1),
-  [`${DIR}/v2.m4s`]: videoRoute(v2),
+  [`${DIR}/v-init.mp4`]: mp4Route(videoInit),
+  [`${DIR}/v1.m4s`]: mp4Route(v1),
+  [`${DIR}/v2.m4s`]: mp4Route(v2),
 
-  [`${DIR}/a-init.mp4`]: audioRoute(aInit),
-  [`${DIR}/a1.m4s`]: audioRoute(a1),
-  [`${DIR}/a2.m4s`]: audioRoute(a2),
-  [`${DIR}/a3.m4s`]: audioRoute(a3),
+  [`${DIR}/a-init.mp4`]: mp4Route(audioInit),
+  [`${DIR}/a1.m4s`]: mp4Route(a1),
+  [`${DIR}/a2.m4s`]: mp4Route(a2),
+  [`${DIR}/a3.m4s`]: mp4Route(a3),
 
   [`${DIR}/p1.ts`]: tsRoute(p1),
 };
@@ -262,6 +369,7 @@ function readCard(frag) {
     present: !!el,
     status: el?.getAttribute("data-task-status") ?? null,
     mergeStatus: el?.getAttribute("data-merge-status") ?? null,
+    mergeRemuxed: el?.getAttribute("data-merge-remuxed") ?? null,
     exportStatus: el?.getAttribute("data-export-status") ?? null,
     exportFilename: el?.getAttribute("data-export-filename") ?? null,
     audioStatus: el?.getAttribute("data-audio-status") ?? null,
@@ -391,7 +499,7 @@ async function waitForState(
 }
 
 // ---------- 准备 ----------
-console.log("--- 音轨处理 ---");
+console.log("--- 音轨处理与 fMP4 复用 ---");
 
 for (const url of [MOVIE_URL, PLAIN_URL]) {
   await testPage.evaluate(
@@ -431,14 +539,14 @@ const movieDownloaded = await waitForState(
   "/v025a/movie.m3u8",
   "data-task-status",
   "completed",
-  "分片下载完成（2/2"
+  "分片下载完成（2/2，425 B）"
 );
 const movieAudioDownloaded = await waitForState(
   popup,
   "/v025a/movie.m3u8",
   "data-audio-status",
   "completed",
-  "独立音轨 zh（3/3，4.0 KB）"
+  "独立音轨 zh（3/3，467 B）"
 );
 
 const movieCard = await popup.evaluate(readCard, "/v025a/movie.m3u8");
@@ -451,13 +559,13 @@ check(
     movieAudioDownloaded &&
     movieCard.hasAudioRow &&
     movieCard.audioStatus === "completed" &&
-    movieCard.text.includes("独立音轨 zh（3/3，4.0 KB）"),
+    movieCard.text.includes("独立音轨 zh（3/3，467 B）"),
   JSON.stringify({ clickMovie, movieDownloaded, movieAudioDownloaded, movieCard })
 );
 
 await shoot(popup, path.join(ARTIFACTS, "v025a-a1-audio-downloaded.png"));
 
-// ---------- A2：合并后视频与音轨各自导出 ----------
+// ---------- A2：fMP4 复用为单个 MP4 且只导出一个文件 ----------
 const movieBefore = await maxDownloadId(popup);
 
 const mergeMovie = await popup.evaluate(clickAction, {
@@ -470,87 +578,59 @@ const videoSaved = await waitForState(
   "/v025a/movie.m3u8",
   "data-export-status",
   "saved",
-  "已保存（3.0 KB，MP4 ftyp box）"
-);
-const audioSaved = await waitForState(
-  popup,
-  "/v025a/movie.m3u8",
-  "data-audio-export-status",
-  "saved",
-  "独立音轨 zh（3/3，4.0 KB） · 已保存（4.0 KB，MP4 ftyp box）"
+  "已复用（视频 + 音轨，5 个分片，744 B）· MP4 · 已保存（744 B，MP4 ftyp box）"
 );
 
 const savedCard = await popup.evaluate(readCard, "/v025a/movie.m3u8");
 
 check(
   "A2",
-  "合并后视频与音轨各自自动导出，卡片分别上报保存结果",
+  "视频与音轨都是 fMP4 时复用为单个 MP4，音轨不再单独导出",
   mergeMovie === "clicked" &&
     videoSaved &&
-    audioSaved &&
     savedCard.mergeStatus === "merged" &&
+    savedCard.mergeRemuxed === "true" &&
     savedCard.exportStatus === "saved" &&
-    savedCard.audioExportStatus === "saved" &&
     savedCard.exportFilename === "VideoDownloader/movie.mp4" &&
-    savedCard.audioExportFilename ===
-      "VideoDownloader/movie.audio.m4a",
-  JSON.stringify({ mergeMovie, videoSaved, audioSaved, savedCard })
+    savedCard.audioExportStatus === "" &&
+    savedCard.audioExportFilename === "" &&
+    (savedCard.audioText ?? "").includes(
+      "独立音轨 zh（3/3，467 B） · 已复用进视频文件"
+    ),
+  JSON.stringify({ mergeMovie, videoSaved, savedCard })
 );
 
-await shoot(popup, path.join(ARTIFACTS, "v025a-a2-both-saved.png"));
+await shoot(popup, path.join(ARTIFACTS, "v025a-a2-remuxed-saved.png"));
 
-// ---------- A3：落盘两个文件且内容正确 ----------
-const videoDownload = await waitForNewDownload(
+// ---------- A3：落盘单个复用后的 MP4 且字节完全一致 ----------
+const remuxDownload = await waitForNewDownload(
   popup,
-  EXPECTED_VIDEO.length,
+  EXPECTED_REMUX.length,
   movieBefore
 );
-const audioDownload = await waitForNewDownload(
-  popup,
-  EXPECTED_AUDIO.length,
-  movieBefore
-);
 
-const videoFile = videoDownload
-  ? fs.readFileSync(videoDownload.filename)
-  : Buffer.alloc(0);
-const audioFile = audioDownload
-  ? fs.readFileSync(audioDownload.filename)
-  : Buffer.alloc(0);
+const allNew = await newDownloads(popup, movieBefore);
 
-const videoFtyp =
-  videoFile.length >= 8
-    ? videoFile.subarray(4, 8).toString("ascii")
-    : "";
-const audioFtyp =
-  audioFile.length >= 8
-    ? audioFile.subarray(4, 8).toString("ascii")
-    : "";
+const remuxFile = remuxDownload
+  ? fs.readFileSync(remuxDownload.filename)
+  : Buffer.alloc(0);
 
 check(
   "A3",
-  "落盘为视频 / 音轨两个文件，容器签名与按序拼接内容一致",
-  !!videoDownload &&
-    !!audioDownload &&
-    videoDownload.id !== audioDownload.id &&
-    videoFtyp === "ftyp" &&
-    audioFtyp === "ftyp" &&
-    videoFile.equals(EXPECTED_VIDEO) &&
-    audioFile.equals(EXPECTED_AUDIO),
+  "落盘为单个复用后的 MP4，字节与期望的 box 重组结果一致",
+  !!remuxDownload &&
+    allNew.length === 1 &&
+    remuxFile.equals(EXPECTED_REMUX),
   JSON.stringify({
-    video: {
-      filename: videoDownload?.filename,
-      size: videoFile.length,
-      expected: EXPECTED_VIDEO.length,
-      ftyp: videoFtyp,
-      identical: videoFile.equals(EXPECTED_VIDEO),
-    },
-    audio: {
-      filename: audioDownload?.filename,
-      size: audioFile.length,
-      expected: EXPECTED_AUDIO.length,
-      ftyp: audioFtyp,
-      identical: audioFile.equals(EXPECTED_AUDIO),
+    downloads: allNew.map((item) => ({
+      id: item.id,
+      size: item.totalBytes,
+    })),
+    file: {
+      filename: remuxDownload?.filename,
+      size: remuxFile.length,
+      expected: EXPECTED_REMUX.length,
+      identical: remuxFile.equals(EXPECTED_REMUX),
     },
   })
 );
@@ -592,6 +672,7 @@ check(
     plainDownloaded &&
     mergePlain === "clicked" &&
     plainSaved &&
+    plainCard.mergeRemuxed === "" &&
     !plainCard.hasAudioRow &&
     plainCard.audioStatus === "" &&
     plainCard.audioExportFilename === "" &&
@@ -621,7 +702,7 @@ for (const item of newAfterMerge) {
   }
 }
 
-for (const item of [videoDownload, audioDownload]) {
+for (const item of [remuxDownload]) {
   if (!item) continue;
 
   await popup.evaluate(eraseDownload, item.id).catch(() => {});
