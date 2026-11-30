@@ -15,11 +15,14 @@ e2e/media/
   verify.mjs          ffprobe + ffmpeg 验证工具（样本自检 / 源与产物对比）
   e2e.mjs             端到端主干闭环（真实素材 → 扩展下载 → 合并 → 导出 → 媒体校验）
   e2e-recovery.mjs    异常与恢复闭环（故障注入 → 重试 / 超时 / 续传 / 重启恢复）
+  playback.mjs        人工播放辅助（产物另存为真实文件名 + 待填播放记录）
+  archive.mjs         验收报告归档（汇总 reports/ 为 reports-summary.md，入库）
   manifest.json       样本清单：编码参数、媒体属性、每个文件 SHA256（入库）
   README.md           本文档
   report-template.md  测试报告模板
   samples/            生成的样本（**不入库**，见 .gitignore）
   reports/            验证与测试报告（**不入库**）
+  reports-summary.md  验收报告归档汇总（`archive.mjs` 生成，**入库**）
 ```
 
 ## 2. 前置依赖
@@ -178,7 +181,43 @@ node e2e/media/e2e-recovery.mjs msedge   # 系统 Microsoft Edge
 
 > 与 D3-B/C 一致：只做**验证**，引擎异常处理缺陷**先只记录，不改引擎**，修复另开阶段。
 
-## 9. 已知差异与限制
+## 9. 报告归档与人工播放（D3-E）
+
+D3-E 为收尾验收：**报告归档** + **人工播放**。
+
+### 9.1 人工播放辅助
+
+```
+node e2e/media/playback.mjs          # 全部 7 组样本
+node e2e/media/playback.mjs msedge   # 系统 Microsoft Edge
+node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
+```
+
+复用 D3-B/C 的闭环，把每个样本「下载 → 合并 → 导出」的产物**另存为带真实扩展名**
+的文件（Playwright 接管下载后落盘的是 GUID 无扩展名临时文件，脚本按内容用 ffprobe
+区分视频 / 音轨，再按扩展侧 `data-export-filename` 命名）：
+
+- 产物：`e2e/artifacts/playback/<样本>/<导出名>`（**不入库**），
+- 记录：`reports/playback.json`（机器可读，含待填 `results`）与 `reports/playback.md`。
+
+用 VLC / Chrome / Edge 播放产物后，把结论填入 `reports/playback.json` 每个记录的
+`results`（`vlc` / `chrome` / `edge`，取值 `通过` / `失败` / `未测`）与 `notes`，
+再运行归档脚本并入汇总。脚本**只做辅助、不做断言**。
+
+### 9.2 报告归档
+
+```
+node e2e/media/archive.mjs
+```
+
+把 `reports/` 下的 `selfcheck` / `compare-*` / `d3b` / `d3d` / `playback` 汇总为一份
+**可入库**的验收报告 [reports-summary.md](./reports-summary.md)（原始报告与产物仍不入库），
+含结论摘要、各阶段明细、人工播放结果与「遗留项汇总」。缺失的报告标注「未生成」，
+可只归档已有部分。
+
+> 人工播放记录由人工填写；其余阶段均为自动化结果。
+
+## 10. 已知差异与限制
 
 1. **加密播放列表需要 `-allowed_extensions ALL`**：FFmpeg 9 的 HLS demuxer 默认按
    扩展名拦截非媒体文件，`key.bin` 会被拒绝，读取加密样本时必须显式放行。
@@ -189,8 +228,9 @@ node e2e/media/e2e-recovery.mjs msedge   # 系统 Microsoft Edge
 3. **s3 / s4 的 master 中音频会多出一条 STREAM-INF**：FFmpeg 除 `EXT-X-MEDIA` 音轨外，
    还会把音频单独列为一条带宽更低的变体。自动选择仍会取视频变体
    （`pickAutoVariant` 取最高带宽），但该条目会出现在可选列表里。
-4. **人工播放结果**（VLC / Chrome / Edge）不在自动化范围内，需按
-   [report-template.md](./report-template.md) 手工记录。
+4. **人工播放结果**（VLC / Chrome / Edge）由人工完成：`playback.mjs` 另存产物并生成
+   待填记录，人工按 [report-template.md](./report-template.md) 的「八、人工播放结果」
+   填写，再经 `archive.mjs` 并入汇总。
 5. **Playwright 会接管下载路径**：`chrome.downloads.search()` 返回的产物绝对路径落在
    Playwright 的临时产物目录（文件名是 GUID、无扩展名），而非 `VideoDownloader/index.ts`。
    扩展侧的实际导出名以卡片 `data-export-filename` 为准；ffprobe 按内容识别格式，
@@ -200,7 +240,7 @@ node e2e/media/e2e-recovery.mjs msedge   # 系统 Microsoft Edge
    其余属性与完整解码均正常。按「先只记录，不改引擎」原则登记于
    `reports/d3b.md` 的「遗留项」，修复另开阶段。
 
-## 10. 验收对照
+## 11. 验收对照
 
 | 验收标准 | 落地方式 |
 | --- | --- |
@@ -214,3 +254,4 @@ node e2e/media/e2e-recovery.mjs msedge   # 系统 Microsoft Edge
 | D3-B：真实媒体主干闭环 | `e2e.mjs` 覆盖 s1 / s2，下载→合并→导出→媒体校验 10/10 通过 |
 | D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s7，下载→合并→导出→媒体校验 35/36 通过；唯一失败为 s3 复用产物时间轴（见「已知差异」第 6 条与报告「遗留项」） |
 | D3-D：异常与恢复闭环 | `e2e-recovery.mjs` 覆盖 R1–R4（瞬时失败重试 / 超时重试 / 失败后手动续传 / 浏览器重启恢复），11/11 通过 |
+| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 7 组样本产物供 VLC / Chrome / Edge 人工播放，14/14 产物另存通过 |
