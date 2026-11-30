@@ -842,10 +842,15 @@ async function execute(runtime: TaskRuntime): Promise<void> {
 
     const audioFailed = audioStats?.failed ?? 0;
 
-    // 先把分片落到 IndexedDB，成功后再标记最终状态
+    // 先把分片落到 IndexedDB，成功后才允许标记完成。
+    // 落库失败时已写入的分片保持原样，任务转入 failed 并给出可重试的提示，
+    // 避免「界面显示完成、分片却不在存储里」。
+    let persistError: string | undefined;
+
     try {
       await persistTask(runtime, video.summary, audioStats);
     } catch (error) {
+      persistError = errorText(error);
       console.warn("分片持久化失败：", error);
     }
 
@@ -859,11 +864,16 @@ async function execute(runtime: TaskRuntime): Promise<void> {
       video.summary.failed + audioFailed;
 
     update(runtime.taskId, {
-      status: failedTotal > 0 ? "failed" : "completed",
+      status:
+        persistError || failedTotal > 0
+          ? "failed"
+          : "completed",
       completed: video.summary.completed,
       failed: video.summary.failed,
       bytes: video.summary.bytes,
-      error: failureText(video.summary.failed, audioFailed),
+      error: persistError
+        ? `分片持久化失败：${persistError}（已保存的分片已保留，可重试）`
+        : failureText(video.summary.failed, audioFailed),
       audio: runtime.audioPlan
         ? audioTrackState(
             runtime,
