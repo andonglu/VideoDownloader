@@ -207,3 +207,200 @@ describe("V0.2.5-D2 恢复纯函数", () => {
     expect(rebuildRuntimeData(rec, [])).toBeNull();
   });
 });
+
+/**
+ * V0.2.5-D2.1 初始化段与分片完整性校验。
+ *
+ * isComplete 原先只统计媒体分片数，会把「缺少 EXT-X-MAP 初始化段」或
+ * 「分片下标不连续 / URI 不匹配」的 fMP4 任务误判为已完成。这里覆盖补强后
+ * 的判定，以及正常 TS / fMP4 任务不受影响。
+ */
+describe("V0.2.5-D2.1 初始化段与分片完整性校验", () => {
+  it("D2.1-2 fMP4 视频媒体分片齐全但缺少 init 时不得标记完成", () => {
+    const taskId = "d21-2";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 2,
+      plan: plan(["f0.mp4", "f1.mp4"], "init.mp4"),
+    });
+
+    // 媒体分片齐全，但没有 type=init 记录
+    const segments = [
+      segment(taskId, "media", 0, "f0.mp4", 10),
+      segment(taskId, "media", 1, "f1.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    // 已完成任务降级为「已暂停」，并提示缺失原因
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("视频轨");
+    expect(snapshot.error).toContain("初始化段");
+  });
+
+  it("D2.1-3 fMP4 独立音轨分片齐全但缺少 audio-init 时不得标记完成", () => {
+    const taskId = "d21-3";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["v0.mp4"], "vinit.mp4"),
+      audio: {
+        format: "fmp4",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: 10,
+        url: "https://cdn.test/audio.m3u8",
+        rendition: { groupId: "aac", name: "zh" },
+        plan: plan(["a0.mp4"], "ainit.mp4"),
+      },
+    });
+
+    // 视频轨完整，音轨媒体分片齐全但缺 audio-init
+    const segments = [
+      segment(taskId, "init", 0, "vinit.mp4", 10),
+      segment(taskId, "media", 0, "v0.mp4", 10),
+      segment(taskId, "audio", 0, "a0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("音轨");
+    expect(snapshot.error).toContain("初始化段");
+  });
+
+  it("D2.1-4 媒体分片索引不连续时不得标记完成", () => {
+    const taskId = "d21-4";
+
+    const rec = record(taskId, {
+      status: "completed",
+      totalSegments: 3,
+      plan: plan(["s0.ts", "s1.ts", "s2.ts"]),
+    });
+
+    // 缺少 index=1，另有一个超出计划的 index=3
+    const segments = [
+      segment(taskId, "media", 0, "s0.ts", 10),
+      segment(taskId, "media", 2, "s2.ts", 10),
+      segment(taskId, "media", 3, "s3.ts", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("不连续");
+  });
+
+  it("D2.1-5 持久化分片与计划 URI 不匹配时不得错误跳过下载", () => {
+    const taskId = "d21-5";
+
+    const rec = record(taskId, {
+      status: "completed",
+      totalSegments: 2,
+      plan: plan([
+        "https://cdn.test/s0.ts",
+        "https://cdn.test/s1.ts",
+      ]),
+    });
+
+    // 下标齐全，但 URI 是旧计划的地址
+    const segments = [
+      segment(taskId, "media", 0, "https://cdn.test/old0.ts", 10),
+      segment(taskId, "media", 1, "https://cdn.test/old1.ts", 10),
+    ];
+
+    // 不能把地址不一致的过期分片当作已下载（否则会错误跳过下载）
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.results[0].ok).toBe(false);
+    expect(data?.results[1].ok).toBe(false);
+
+    // 也不能据此判定任务已完成
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+  });
+
+  it("D2.1-7 正常 TS 任务恢复不受影响", () => {
+    const taskId = "d21-7";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "ts",
+      totalSegments: 2,
+      completedSegments: 2,
+      plan: plan([
+        "https://cdn.test/s0.ts",
+        "https://cdn.test/s1.ts",
+      ]),
+    });
+
+    const segments = [
+      segment(taskId, "media", 0, "https://cdn.test/s0.ts", 10),
+      segment(taskId, "media", 1, "https://cdn.test/s1.ts", 20),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("completed");
+
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.results.every((item) => item.ok)).toBe(true);
+  });
+
+  it("D2.1-8 正常 fMP4 视频与音轨恢复不受影响", () => {
+    const taskId = "d21-8";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 2,
+      plan: plan(
+        ["https://cdn.test/v0.m4s", "https://cdn.test/v1.m4s"],
+        "https://cdn.test/init.mp4"
+      ),
+      audio: {
+        format: "fmp4",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: 10,
+        url: "https://cdn.test/audio.m3u8",
+        rendition: { groupId: "aac", name: "zh" },
+        plan: plan(
+          ["https://cdn.test/a0.m4s"],
+          "https://cdn.test/ainit.mp4"
+        ),
+      },
+    });
+
+    const segments = [
+      segment(taskId, "init", 0, "https://cdn.test/init.mp4", 10),
+      segment(taskId, "media", 0, "https://cdn.test/v0.m4s", 10),
+      segment(taskId, "media", 1, "https://cdn.test/v1.m4s", 10),
+      segment(
+        taskId,
+        "audio-init",
+        0,
+        "https://cdn.test/ainit.mp4",
+        10
+      ),
+      segment(taskId, "audio", 0, "https://cdn.test/a0.m4s", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("completed");
+
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.init?.ok).toBe(true);
+    expect(data?.audioInit?.ok).toBe(true);
+    expect(data?.results.every((item) => item.ok)).toBe(true);
+    expect(data?.audioResults.every((item) => item.ok)).toBe(true);
+  });
+});

@@ -7,6 +7,9 @@
  *
  * 背景：分片必须真正写入 IndexedDB 之后，任务才允许标记为 completed。
  * 落库失败时必须转入 failed 并给出可重试提示，已成功写入的分片保持原样。
+ *
+ * V0.2.5-D2.1 追加：
+ * - D2.1-6 首次任务元数据写入失败时不得启动下载（D1-1 – D1-6 原样保留）。
  */
 import "fake-indexeddb/auto";
 
@@ -485,5 +488,45 @@ describe("V0.2.5-D1 分片持久化状态", () => {
     expect(html).toContain("分片持久化失败");
     expect(html).toContain("已保存的分片已保留");
     expect(html).toContain("QuotaExceededError");
+  });
+
+  it("D2.1-6 首次任务元数据写入失败时下载不会启动，可重试", async () => {
+    const taskId = "d21-6";
+    const fetched: string[] = [];
+
+    installFetch({
+      playlists: {
+        [`${BASE}/video.m3u8`]: tsMedia(["s0.ts", "s1.ts"]),
+      },
+      onSegment: (url) => fetched.push(url),
+    });
+
+    // 首次写入任务记录失败：此时不能启动下载，否则分片无法归属到任务
+    vi.mocked(storage.putTask).mockRejectedValueOnce(
+      new Error("QuotaExceededError")
+    );
+
+    startTask(taskId, `${BASE}/video.m3u8`);
+    const task = await waitForTerminal(taskId);
+
+    // 任务置为失败并给出明确的存储错误
+    expect(task.status).toBe("failed");
+    expect(task.error).toContain("本地存储");
+    expect(task.error).toContain("QuotaExceededError");
+
+    // 未启动下载：没有任何媒体分片请求，存储中也没有孤立分片
+    expect(fetched).toHaveLength(0);
+    expect(await countSegments(taskId)).toBe(0);
+
+    // 存储恢复后重试：重新初始化存储并完成下载
+    resumeTask(taskId);
+    const retried = await waitForTerminal(
+      taskId,
+      taskUpdates(taskId).length
+    );
+
+    expect(retried.status).toBe("completed");
+    expect(fetched).toHaveLength(2);
+    expect(await countSegments(taskId)).toBe(2);
   });
 });

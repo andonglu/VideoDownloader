@@ -7,7 +7,9 @@
  *
  * 覆盖：
  * - D2-2 Service Worker 重启后任务列表恢复；
- * - D2-3 浏览器彻底退出（关闭数据库连接）后重新启动，任务仍然存在。
+ * - D2-3 浏览器彻底退出（关闭数据库连接）后重新启动，任务仍然存在；
+ * - D2.1-1 浏览器重启后 Tab ID 改变，任务仍能在全局任务列表
+ *   （GET_ALL_DOWNLOAD_TASKS）显示。
  */
 import "fake-indexeddb/auto";
 
@@ -156,6 +158,15 @@ async function getDownloadTasks(
   return response?.tasks ?? [];
 }
 
+/** 查询全部下载任务（不区分 Tab） */
+async function getAllDownloadTasks(): Promise<HlsDownloadTask[]> {
+  const response = (await send({
+    type: "GET_ALL_DOWNLOAD_TASKS",
+  })) as { tasks?: HlsDownloadTask[] } | undefined;
+
+  return response?.tasks ?? [];
+}
+
 beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   // 先跑一次查询，确保启动时的恢复已结束，避免与用例数据竞态
@@ -276,5 +287,35 @@ describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
     expect(restored).toBeDefined();
     expect(restored?.status).toBe("paused");
     expect(restored?.completed).toBe(1);
+  });
+
+  it("D2.1-1 原 Tab ID 改变后任务仍能在全局任务列表显示", async () => {
+    const taskId = "bg-d21-1";
+
+    await putTask(
+      record(taskId, {
+        tabId: 42,
+        status: "paused",
+        totalSegments: 1,
+        plan: plan([`${BASE}/s0.ts`]),
+      })
+    );
+
+    await saveSegments([segment(taskId, 0, `${BASE}/s0.ts`, 12)]);
+
+    // 浏览器重启后标签页 ID 会变化：按（新的）tabId 查询取不到该任务
+    const byTab = await getDownloadTasks(99);
+    expect(byTab.find((item) => item.id === taskId)).toBeUndefined();
+
+    // 全局列表不依赖 tabId，仍能取到，并保留原始来源信息
+    const all = await getAllDownloadTasks();
+    const task = all.find((item) => item.id === taskId);
+
+    expect(task).toBeDefined();
+    expect(task?.tabId).toBe(42);
+    expect(task?.sourceUrl).toBe(`${BASE}/video.m3u8`);
+    expect(task?.status).toBe("paused");
+    expect(task?.completed).toBe(1);
+    expect(task?.total).toBe(1);
   });
 });
