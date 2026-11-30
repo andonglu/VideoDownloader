@@ -329,6 +329,81 @@ describe("V0.2.5-D2.1 初始化段与分片完整性校验", () => {
     expect(normalizeStatus(rec, segments)).toBe("paused");
   });
 
+  it("D2.1-2b 视频 init URI 与计划不一致时不得标记完成，且恢复时视为需重新下载", () => {
+    const taskId = "d21-2b";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 2,
+      plan: plan(["f0.mp4", "f1.mp4"], "init.mp4"),
+    });
+
+    // 存在 type=init 记录，但地址是旧计划的（不是 init.mp4）
+    const segments = [
+      segment(taskId, "init", 0, "old-init.mp4", 10),
+      segment(taskId, "media", 0, "f0.mp4", 10),
+      segment(taskId, "media", 1, "f1.mp4", 10),
+    ];
+
+    // 存在初始化段记录不代表完整：地址不一致同样不能判定完成
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("视频轨");
+    expect(snapshot.error).toContain("初始化段");
+
+    // 恢复时错误的初始化段不能被标记为 success，应重新下载
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.init).toBeUndefined();
+    expect(data?.results.every((item) => item.ok)).toBe(true);
+  });
+
+  it("D2.1-3b 音轨 audio-init URI 与计划不一致时不得标记完成，且恢复时视为需重新下载", () => {
+    const taskId = "d21-3b";
+
+    const rec = record(taskId, {
+      status: "completed",
+      format: "fmp4",
+      totalSegments: 1,
+      plan: plan(["v0.mp4"], "vinit.mp4"),
+      audio: {
+        format: "fmp4",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: 10,
+        url: "https://cdn.test/audio.m3u8",
+        rendition: { groupId: "aac", name: "zh" },
+        plan: plan(["a0.mp4"], "ainit.mp4"),
+      },
+    });
+
+    // 视频轨完整；音轨存在 audio-init 记录，但地址是旧计划的
+    const segments = [
+      segment(taskId, "init", 0, "vinit.mp4", 10),
+      segment(taskId, "media", 0, "v0.mp4", 10),
+      segment(taskId, "audio-init", 0, "old-ainit.mp4", 10),
+      segment(taskId, "audio", 0, "a0.mp4", 10),
+    ];
+
+    expect(normalizeStatus(rec, segments)).toBe("paused");
+
+    const snapshot = rebuildTaskSnapshot(rec, segments);
+
+    expect(snapshot.status).toBe("paused");
+    expect(snapshot.error).toContain("音轨");
+    expect(snapshot.error).toContain("初始化段");
+
+    // 恢复时错误的音轨初始化段不能被标记为 success，应重新下载
+    const data = rebuildRuntimeData(rec, segments);
+
+    expect(data?.audioInit).toBeUndefined();
+    expect(data?.audioResults.every((item) => item.ok)).toBe(true);
+  });
+
   it("D2.1-7 正常 TS 任务恢复不受影响", () => {
     const taskId = "d21-7";
 

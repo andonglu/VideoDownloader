@@ -415,6 +415,8 @@ check(
   "D2.1-1",
   "浏览器重启后原 Tab ID 改变，任务仍在「下载任务（全部）」列表显示（含状态、分片数与来源 tabId）",
   !!restored &&
+    // 本次运行确实发生了 Tab ID 变化（与用例名一致，避免"没变也通过"）
+    newTabId !== tabIdBefore &&
     !!globalTask &&
     globalTask.status === "completed" &&
     globalTask.text.includes("2/2") &&
