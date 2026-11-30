@@ -7,7 +7,8 @@ Manifest V3 浏览器视频下载扩展。
 
 ## 当前版本
 
-V0.2.3 —— HLS 分片下载（TS / fMP4）与下载任务管理。
+V0.2.5 —— HLS 分片下载、合并导出、加密解密、fMP4 复用，
+以及基于 IndexedDB 的持久化与跨浏览器重启任务恢复。
 
 ## 功能
 
@@ -55,12 +56,44 @@ V0.2.3 —— HLS 分片下载（TS / fMP4）与下载任务管理。
 - [x] 任务在 Offscreen Document 中执行，
       避免 Service Worker 空闲挂起导致下载中断
 
+### 分片持久化与合并导出（V0.2.4）
+
+- [x] 分片增量持久化到 IndexedDB（DB `video-downloader-hls` v2），
+      落库后释放内存分片
+- [x] TS 拼接合并 / fMP4 组合合并（初始化段先行）
+- [x] 合并产物导出到下载目录 `VideoDownloader/`
+      （TS → `.ts`，fMP4 视频 → `.mp4`）
+- [x] 容器完整性校验：TS 校验同步字节 `0x47`，fMP4 校验 `ftyp` box
+- [x] 导出失败可重试保存
+
+### 加密分片（V0.2.5-B）
+
+- [x] EXT-X-KEY / AES-128 整段分片解密（AES-128-CBC + PKCS7），
+      密钥按 URI 拉取
+- [ ] SAMPLE-AES 未实现（需按容器还原加密样本）
+
+### 独立音轨与复用（V0.2.5-A / C）
+
+- [x] EXT-X-MEDIA:TYPE=AUDIO 独立音轨识别与同步下载
+- [x] 音轨单独导出为 `<name>.audio.m4a`
+- [x] fMP4 音视频复用（remux）为单一 MP4
+
+### 持久化失败与任务恢复（V0.2.5-D1 / D2 / D2.1）
+
+- [x] 分片持久化失败时任务转入 `failed` 并保留断点，可重试
+- [x] IndexedDB 作为任务状态唯一事实来源；重启后
+      `downloading` / `queued` 统一转为 `paused`
+- [x] 已完成任务可直接从 IndexedDB 重新合并导出，无需重复下载分片
+- [x] 恢复完整性校验：逐轨检查初始化段（EXT-X-MAP）存在且 URI 与计划一致、
+      媒体分片索引连续且 URI 匹配；缺任一必需数据不判 `completed`，
+      降级为 `paused` 并提示缺失原因
+- [x] 首次任务摘要写入失败即中止下载，避免产生无法关联任务的分片
+- [x] 全局下载任务列表：不依赖当前 Tab ID，浏览器重启后原 Tab ID 变化
+      仍可继续 / 取消 / 合并 / 导出（任务保留 `sourceUrl` 与原始 Tab ID 作来源信息）
+
 ## 已知限制
 
-- 分片下载完成后**仅在内存中按序保存**，
-  尚未合并与落盘，不生成可播放文件。合并、封装与完整性验证
-  在 V0.2.4 规划中。
-- 加密分片（EXT-X-KEY / AES-128）目前仅展示信息，未做解密。
+- 加密仅支持整段 AES-128；SAMPLE-AES 未实现。
 - 不绕过 DRM 或访问控制。
 
 ## 文件大小说明
@@ -81,17 +114,26 @@ npm run build
 端到端验收脚本位于 `e2e/`，需先 `npm run build`，再运行：
 
 ```powershell
-node e2e/v023c.mjs
+node e2e/v025d21.mjs          # 浏览器重启后全局任务列表（Chrome for Testing）
+node e2e/v025d21.mjs msedge   # 同上，改用系统 Microsoft Edge
+node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
 ```
+
+> 自 Chrome 137 起，品牌版 Google Chrome 已移除 `--load-extension`，
+> 无法再用命令行加载未打包扩展；因此 Chrome 侧验收统一使用 Playwright
+> 自带的「Google Chrome for Testing」。
 
 ## 安装
 
-1. 打开 edge://extensions 或 chrome://extensions
+1. 打开 chrome://extensions 或 edge://extensions
 2. 开启开发者模式
 3. 加载 dist 文件夹
 
 修改代码后重新构建，并重新加载扩展。
+品牌版 Chrome 需手动「加载已解压的扩展」（无法通过命令行加载）。
 
 ## 路线图
 
-- V0.2.4：TS / fMP4 分片合并、文件封装与落盘、完整性验证
+- V0.2.5（D3）：真实 HLS 媒体兼容性验证 —— 使用真实可播放样本
+  （TS H.264+AAC、fMP4、独立音轨、AES-128），以 ffprobe 校验
+  轨道 / 编码 / 时长 / 时间戳，并在 VLC / Chrome / Edge 实际播放。
