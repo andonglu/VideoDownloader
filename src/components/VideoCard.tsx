@@ -564,12 +564,57 @@ function actionsFor(task: HlsDownloadTask): {
 
   if (
     task.merge?.status === "merged" &&
-    task.export?.status === "failed"
+    (task.export?.status === "failed" ||
+      task.audioExport?.status === "failed")
   ) {
     actions.push({ key: "export", label: "重试保存" });
   }
 
   return actions;
+}
+
+/** 独立音轨的状态文案：下载进度 + 落盘结果 */
+function audioText(task: HlsDownloadTask): string {
+  const audio = task.audio;
+
+  if (!audio) return "";
+
+  const head =
+    `独立音轨 ${audio.name}` +
+    `（${audio.completed}/${audio.total}，` +
+    `${formatBytes(audio.bytes)}）`;
+
+  if (audio.status === "downloading") {
+    return `${head} · 下载中…`;
+  }
+
+  if (audio.status === "failed") {
+    return `${head} · 下载失败：${
+      audio.error ?? "未知错误"
+    }`;
+  }
+
+  const exp = task.audioExport;
+
+  if (exp?.status === "saving") {
+    return `${head} · 正在保存…`;
+  }
+
+  if (exp?.status === "saved") {
+    return (
+      `${head} · 已保存（` +
+      `${formatBytes(exp.bytes ?? audio.bytes)}` +
+      `${exp.integrity ? `，${exp.integrity}` : ""}）`
+    );
+  }
+
+  if (exp?.status === "failed") {
+    return `${head} · 保存失败：${
+      exp.error ?? "未知错误"
+    }`;
+  }
+
+  return head;
 }
 
 /**
@@ -665,8 +710,19 @@ function HlsDownloadStatus({
       data-merge-status={task.merge?.status ?? ""}
       data-export-status={task.export?.status ?? ""}
       data-export-filename={task.export?.filename ?? ""}
+      data-audio-status={task.audio?.status ?? ""}
+      data-audio-export-status={task.audioExport?.status ?? ""}
+      data-audio-export-filename={
+        task.audioExport?.filename ?? ""
+      }
     >
       <div className="hls-download-text">{text}</div>
+
+      {task.audio && (
+        <div className="hls-download-audio">
+          {audioText(task)}
+        </div>
+      )}
 
       {task.retries > 0 && (
         <div className="hls-download-retry">

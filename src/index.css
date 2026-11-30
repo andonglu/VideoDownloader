@@ -510,6 +510,12 @@ body {
   font-size: 11px;
 }
 
+.hls-download-audio {
+  margin-top: 3px;
+  color: #57606a;
+  font-size: 11px;
+}
+
 .hls-download-bar {
   margin-top: 6px;
   height: 4px;
