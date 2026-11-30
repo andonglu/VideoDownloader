@@ -147,3 +147,110 @@ describe("HLS 分片合并", () => {
     ).rejects.toThrow(/不存在/);
   });
 });
+
+describe("HLS 独立音轨合并", () => {
+  async function seedWithAudio(
+    audioFormat: "ts" | "fmp4",
+    totalSegments: number,
+    segments: StoredHlsSegment[]
+  ): Promise<string> {
+    const taskId = segments[0].taskId;
+
+    const task: HlsStorageTask = {
+      taskId,
+      format: "ts",
+      totalSegments: 1,
+      completedSegments: 1,
+      totalBytes: 0,
+      createdAt: 0,
+      updatedAt: 0,
+      audio: {
+        format: audioFormat,
+        totalSegments,
+        completedSegments: segments.filter(
+          (item) => item.type === "audio"
+        ).length,
+        totalBytes: segments.reduce(
+          (sum, item) => sum + item.size,
+          0
+        ),
+      },
+    };
+
+    await putTask(task);
+    await saveSegments(segments);
+
+    return taskId;
+  }
+
+  it("音频 TS：按序拼接为独立的音频文件", async () => {
+    const taskId = nextTaskId("audio-ts");
+
+    await seedWithAudio("ts", 2, [
+      segment(taskId, "audio", 0, "a0"),
+      segment(taskId, "audio", 1, "a1"),
+    ]);
+
+    const result = await mergeTaskSegments(taskId, "audio");
+
+    expect(result.format).toBe("ts");
+    expect(result.segmentCount).toBe(2);
+    expect(result.hasInit).toBe(false);
+    expect(await result.blob.text()).toBe("a0a1");
+  });
+
+  it("音频 fMP4：初始化段在最前，MIME 为 audio/mp4", async () => {
+    const taskId = nextTaskId("audio-fmp4");
+
+    await seedWithAudio("fmp4", 1, [
+      segment(taskId, "audio-init", 0, "AINIT"),
+      segment(taskId, "audio", 0, "a0"),
+    ]);
+
+    const result = await mergeTaskSegments(taskId, "audio");
+
+    expect(result.format).toBe("fmp4");
+    expect(result.mimeType).toBe("audio/mp4");
+    expect(result.hasInit).toBe(true);
+    expect(await result.blob.text()).toBe("AINITa0");
+  });
+
+  it("音轨分片与视频分片互不干扰", async () => {
+    const taskId = nextTaskId("audio-mixed");
+
+    await seedWithAudio("ts", 1, [
+      segment(taskId, "media", 0, "V0"),
+      segment(taskId, "audio", 0, "A0"),
+    ]);
+
+    const video = await mergeTaskSegments(taskId, "video");
+    const audio = await mergeTaskSegments(taskId, "audio");
+
+    expect(await video.blob.text()).toBe("V0");
+    expect(await audio.blob.text()).toBe("A0");
+  });
+
+  it("音频缺片时报错", async () => {
+    const taskId = nextTaskId("audio-missing");
+
+    await seedWithAudio("ts", 2, [
+      segment(taskId, "audio", 0, "a0"),
+    ]);
+
+    await expect(
+      mergeTaskSegments(taskId, "audio")
+    ).rejects.toThrow(/分片不完整/);
+  });
+
+  it("任务没有音轨时报错", async () => {
+    const taskId = nextTaskId("no-audio");
+
+    await seed("ts", 1, [
+      segment(taskId, "media", 0, "V0"),
+    ]);
+
+    await expect(
+      mergeTaskSegments(taskId, "audio")
+    ).rejects.toThrow(/没有独立音轨/);
+  });
+});

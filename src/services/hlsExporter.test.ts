@@ -57,6 +57,34 @@ describe("导出文件名", () => {
       )
     ).toBe("VideoDownloader/a_b_c_d.ts");
   });
+
+  it("音轨与视频共用基名，以 .audio 区分（TS）", () => {
+    expect(
+      buildExportFilename(
+        "https://host/path/movie.m3u8",
+        "ts",
+        "task-1",
+        "audio"
+      )
+    ).toBe("VideoDownloader/movie.audio.ts");
+  });
+
+  it("音频 fMP4 使用 .m4a 扩展名", () => {
+    expect(
+      buildExportFilename(
+        "https://host/path/movie.m3u8",
+        "fmp4",
+        "task-1",
+        "audio"
+      )
+    ).toBe("VideoDownloader/movie.audio.m4a");
+  });
+
+  it("音轨无法解析出名称时回退为 audio- 前缀", () => {
+    expect(
+      buildExportFilename("", "fmp4", "abc123", "audio")
+    ).toBe("VideoDownloader/audio-abc123.audio.m4a");
+  });
 });
 
 describe("容器完整性校验", () => {

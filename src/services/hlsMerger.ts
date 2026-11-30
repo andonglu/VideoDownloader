@@ -6,7 +6,10 @@
  * - fMP4：以初始化段（EXT-X-MAP）开头，再依次拼接媒体分片，
  *   输出 fragmented MP4。
  *
- * 不负责：格式统一（remux 为标准 MP4）、音轨处理、AES-128 解密、文件落盘。
+ * 视频轨与独立音轨（AUDIO rendition）分别合并为两个文件，音视频复用
+ * 留到 MP4 remux 阶段。
+ *
+ * 不负责：格式统一（remux 为标准 MP4）、AES-128 解密、文件落盘。
  *
  * 分片来自 hlsStorage 而非内存，因此合并大文件时不需要分片常驻 JS 堆；
  * 合并前会校验分片是否连续完整，缺片时明确报错，避免导出
@@ -16,6 +19,7 @@ import { getSegments, getTask } from "./hlsStorage";
 import type {
   HlsStorageTask,
   StoredHlsSegment,
+  StoredHlsSegmentType,
 } from "../types/download";
 
 export interface HlsMergeResult {
@@ -23,7 +27,7 @@ export interface HlsMergeResult {
   taskId: string;
 
   /** 输出容器格式：存在初始化段即为 fmp4，否则为 ts */
-  format: HlsStorageTask["format"];
+  format: "ts" | "fmp4";
 
   /** 输出 MIME 类型 */
   mimeType: string;
@@ -41,15 +45,29 @@ export interface HlsMergeResult {
   bytes: number;
 }
 
+/** 合并哪个轨道：视频轨或独立音轨 */
+export type HlsMergeKind = "video" | "audio";
+
+interface TrackTypes {
+  init: StoredHlsSegmentType;
+  media: StoredHlsSegmentType;
+}
+
+const TRACK_TYPES: Record<HlsMergeKind, TrackTypes> = {
+  video: { init: "init", media: "media" },
+  audio: { init: "audio-init", media: "audio" },
+};
+
 const FMP4_MIME = "video/mp4";
 const TS_MIME = "video/mp2t";
 
 /** 媒体分片按序号升序 */
 function mediaSegments(
-  segments: StoredHlsSegment[]
+  segments: StoredHlsSegment[],
+  type: StoredHlsSegmentType
 ): StoredHlsSegment[] {
   return segments
-    .filter((segment) => segment.type === "media")
+    .filter((segment) => segment.type === type)
     .sort((a, b) => a.index - b.index);
 }
 
@@ -69,13 +87,33 @@ function missingIndexes(
   return missing;
 }
 
+/** 读取指定轨道的容器格式与分片总数 */
+function trackDescriptor(
+  task: HlsStorageTask,
+  kind: HlsMergeKind
+): { format: "ts" | "fmp4"; total: number } {
+  if (kind === "audio") {
+    if (!task.audio) {
+      throw new Error("该任务没有独立音轨");
+    }
+
+    return {
+      format: task.audio.format,
+      total: task.audio.totalSegments,
+    };
+  }
+
+  return { format: task.format, total: task.totalSegments };
+}
+
 /**
- * 合并某个任务的分片。
+ * 合并某个任务的一个轨道。
  *
  * 缺片、缺少初始化段或任务数据不存在时抛出错误，而不是返回残缺文件。
  */
 export async function mergeTaskSegments(
-  taskId: string
+  taskId: string,
+  kind: HlsMergeKind = "video"
 ): Promise<HlsMergeResult> {
   const task = await getTask(taskId);
 
@@ -83,18 +121,21 @@ export async function mergeTaskSegments(
     throw new Error("任务数据不存在，可能已被删除");
   }
 
+  const { format, total } = trackDescriptor(task, kind);
+  const types = TRACK_TYPES[kind];
+
   const segments = await getSegments(taskId);
 
   const init = segments.find(
-    (segment) => segment.type === "init"
+    (segment) => segment.type === types.init
   );
-  const media = mediaSegments(segments);
+  const media = mediaSegments(segments, types.media);
 
-  if (task.format === "fmp4" && !init) {
+  if (format === "fmp4" && !init) {
     throw new Error("缺少初始化段，无法合并为 fMP4");
   }
 
-  const missing = missingIndexes(media, task.totalSegments);
+  const missing = missingIndexes(media, total);
 
   if (missing.length > 0) {
     const head = missing.slice(0, 10).join("、");
@@ -115,13 +156,17 @@ export async function mergeTaskSegments(
   }
 
   const mimeType =
-    task.format === "fmp4" ? FMP4_MIME : TS_MIME;
+    format === "fmp4"
+      ? kind === "audio"
+        ? "audio/mp4"
+        : FMP4_MIME
+      : TS_MIME;
 
   const blob = new Blob(parts, { type: mimeType });
 
   return {
     taskId,
-    format: task.format,
+    format,
     mimeType,
     blob,
     segmentCount: media.length,

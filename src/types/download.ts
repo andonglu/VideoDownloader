@@ -39,6 +39,47 @@ export interface HlsExportState {
   updatedAt: number;
 }
 
+/**
+ * 独立音轨（EXT-X-MEDIA:TYPE=AUDIO）的下载状态。
+ *
+ * 视频变体通过 AUDIO 组关联到独立音轨时，音频分片单独下载，
+ * 合并为独立的音频文件（真正的音视频复用留到 MP4 remux 阶段）。
+ */
+export interface HlsAudioTrackState {
+  /** 音轨组 ID */
+  groupId: string;
+
+  /** 音轨名称 */
+  name: string;
+
+  /** 语言标签 */
+  language?: string;
+
+  /** 音频媒体播放列表地址 */
+  url: string;
+
+  /** 下载状态 */
+  status: "downloading" | "completed" | "failed";
+
+  /** 分片总数 */
+  total: number;
+
+  /** 已完成分片数 */
+  completed: number;
+
+  /** 已下载字节数 */
+  bytes: number;
+
+  /** 输出容器格式：存在初始化段即为 fmp4，否则为 ts */
+  format?: "ts" | "fmp4";
+
+  /** 失败原因 */
+  error?: string;
+
+  /** 最近更新时间 */
+  updatedAt: number;
+}
+
 /** 分片合并结果摘要（不含 Blob，Blob 保留在 Offscreen 供导出） */
 export interface HlsMergeState {
   /** 合并状态 */
@@ -100,6 +141,12 @@ export interface HlsDownloadTask {
   /** 合并产物的保存状态（合并成功后自动落盘） */
   export?: HlsExportState;
 
+  /** 独立音轨的下载状态（视频变体关联 AUDIO 组时存在） */
+  audio?: HlsAudioTrackState;
+
+  /** 独立音轨的保存状态 */
+  audioExport?: HlsExportState;
+
   /** 创建时间 */
   startedAt: number;
 
@@ -149,8 +196,16 @@ export interface HlsDownloadControlMessage {
   tabId: number;
 }
 
-/** 分片类型：初始化段（EXT-X-MAP）或媒体分片 */
-export type StoredHlsSegmentType = "init" | "media";
+/**
+ * 分片类型：
+ * - `init` / `media`：视频轨的初始化段与媒体分片；
+ * - `audio-init` / `audio`：独立音轨的初始化段与媒体分片。
+ */
+export type StoredHlsSegmentType =
+  | "init"
+  | "media"
+  | "audio-init"
+  | "audio";
 
 /**
  * 已持久化到 IndexedDB 的分片。
@@ -198,9 +253,27 @@ export interface HlsStorageTask {
   /** 已持久化的分片字节总数 */
   totalBytes: number;
 
+  /** 独立音轨的持久化摘要；没有独立音轨时缺省 */
+  audio?: HlsStorageAudioTrack;
+
   /** 创建时间 */
   createdAt: number;
 
   /** 最近更新时间 */
   updatedAt: number;
+}
+
+/** 独立音轨的持久化摘要 */
+export interface HlsStorageAudioTrack {
+  /** 音频容器格式：存在初始化段即为 fmp4，否则为 ts */
+  format: "ts" | "fmp4";
+
+  /** 分片总数 */
+  totalSegments: number;
+
+  /** 已持久化分片数 */
+  completedSegments: number;
+
+  /** 已持久化字节总数 */
+  totalBytes: number;
 }

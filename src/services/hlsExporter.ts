@@ -7,7 +7,7 @@
  *
  * 不负责：分片合并（hlsMerger）、文件落盘（downloads API 只能由
  * Background 调用，故实际下载在 Background 完成）、格式统一（remux，
- * 属 V0.2.5）、音轨处理与 AES-128 解密。
+ * 属 V0.2.5）、AES-128 解密。
  */
 
 /** 下载目录下的子目录，避免测试产物与用户文件混杂 */
@@ -16,16 +16,23 @@ const DOWNLOAD_DIR = "VideoDownloader";
 /** 读取容器签名所需的头部字节数 */
 const SIGNATURE_BYTES = 8;
 
+/** 导出的是视频轨还是独立音轨 */
+export type HlsExportKind = "video" | "audio";
+
 /**
  * 依据来源地址生成落盘文件名，例如
  * `https://host/path/movie.m3u8` + ts → `VideoDownloader/movie.ts`。
+ *
+ * 音轨与视频共用同一基名，并以 `.audio` 区分，例如
+ * `VideoDownloader/movie.audio.m4a`，便于两个文件相邻存放。
  *
  * 无法从地址解析出名称时回退为任务 ID，保证文件名始终可用。
  */
 export function buildExportFilename(
   sourceUrl: string,
   format: "ts" | "fmp4",
-  fallbackId: string
+  fallbackId: string,
+  kind: HlsExportKind = "video"
 ): string {
   let base = "";
 
@@ -42,17 +49,27 @@ export function buildExportFilename(
   }
 
   base = base
-    .replace(/\.(m3u8|m4s|mp4|ts)$/i, "")
+    .replace(/\.(m3u8|m4s|mp4|ts|m4a)$/i, "")
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 80);
 
-  if (!base) base = `video-${fallbackId}`;
+  if (!base) {
+    base = kind === "audio" ? `audio-${fallbackId}` : `video-${fallbackId}`;
+  }
 
-  // TS 容器统一 .ts、fMP4 统一 .mp4；转成标准 MP4 由 V0.2.5 的 remux 负责
-  const ext = format === "fmp4" ? "mp4" : "ts";
+  // TS 容器统一 .ts；fMP4 视频统一 .mp4、音频统一 .m4a。
+  // 转成标准 MP4 由 V0.2.5 的 remux 负责。
+  const ext =
+    format === "fmp4"
+      ? kind === "audio"
+        ? "m4a"
+        : "mp4"
+      : "ts";
 
-  return `${DOWNLOAD_DIR}/${base}.${ext}`;
+  const suffix = kind === "audio" ? ".audio" : "";
+
+  return `${DOWNLOAD_DIR}/${base}${suffix}.${ext}`;
 }
 
 /**
