@@ -12,7 +12,15 @@ import type {
 } from "../types/download";
 
 const DB_NAME = "video-downloader-hls";
-const DB_VERSION = 1;
+
+/**
+ * 数据库版本。
+ *
+ * v1 → v2（V0.2.5-D2）：仅在任务记录中追加可恢复字段（分片计划、状态、
+ * 来源地址等）。对象存储与主键未变，因此升级不会重建或丢失已有数据；
+ * 旧记录缺少新字段时由恢复逻辑退化为「仅可合并 / 导出」。
+ */
+const DB_VERSION = 2;
 const TASK_STORE = "tasks";
 const SEGMENT_STORE = "segments";
 const TASK_ID_INDEX = "taskId";
@@ -45,7 +53,19 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
+    request.onblocked = () => {
+      // 仍有旧版本连接占用时升级会被阻塞，关闭旧连接后即可继续
+      console.warn("[hlsStorage] 数据库升级被占用连接阻塞");
+    };
+
+    request.onsuccess = () => {
+      const db = request.result;
+
+      // 其他上下文请求升级时主动让出连接，避免升级被永久阻塞
+      db.onversionchange = () => db.close();
+
+      resolve(db);
+    };
 
     request.onerror = () => {
       dbPromise = null;
@@ -256,6 +276,22 @@ export async function deleteTaskData(
   };
 
   await transactionDone(transaction);
+}
+
+/**
+ * 读取全部任务记录及其分片，供跨运行环境恢复使用。
+ */
+export async function loadRecoverableTasks(): Promise<
+  { task: HlsStorageTask; segments: StoredHlsSegment[] }[]
+> {
+  const tasks = await listTasks();
+
+  return Promise.all(
+    tasks.map(async (task) => ({
+      task,
+      segments: await getSegments(task.taskId),
+    }))
+  );
 }
 
 /**

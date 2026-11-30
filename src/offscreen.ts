@@ -23,9 +23,15 @@ import {
 } from "./services/hlsDownloader";
 import {
   deleteTaskData,
+  loadRecoverableTasks,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
+import {
+  normalizeStatus,
+  rebuildRuntimeData,
+  rebuildTaskSnapshot,
+} from "./services/hlsRecovery";
 import {
   mergeTaskProduct,
   mergeTaskSegments,
@@ -39,8 +45,10 @@ import {
 import type { HlsRendition } from "./types/hls";
 import type {
   HlsAudioTrackState,
+  HlsDownloadStatus,
   HlsDownloadTask,
   HlsExportState,
+  HlsStorageTask,
   StoredHlsSegment,
   StoredHlsSegmentType,
 } from "./types/download";
@@ -124,6 +132,9 @@ interface TrackOutcome {
  */
 interface TaskRuntime {
   taskId: string;
+
+  /** 用户手动选择的 Variant URI；自动选择时为 null */
+  variantUri: string | null;
 
   /** 实际下载分片的媒体播放列表地址 */
   playlistUrl: string;
@@ -502,6 +513,15 @@ async function flushPending(runtime: TaskRuntime): Promise<void> {
   }
 }
 
+/** 视频轨道的下载摘要（含初始化段字节） */
+function videoSummary(runtime: TaskRuntime): TrackSummary {
+  const initBytes = runtime.init?.ok
+    ? runtime.init.bytes
+    : 0;
+
+  return summarize(runtime.results, initBytes);
+}
+
 /** 音频轨道的下载摘要；没有独立音轨时返回 undefined */
 function audioSummary(
   runtime: TaskRuntime
@@ -554,17 +574,31 @@ function failureText(
   return `${videoFailed} 个视频分片与 ${audioFailed} 个音轨分片下载失败`;
 }
 
-/** 写入任务摘要（分片必须先落库，见 persistTask） */
+/**
+ * 写入任务记录（分片必须先落库，见 persistTask）。
+ *
+ * V0.2.5-D2 起记录完整的分片计划与状态，使记录足以在 Offscreen /
+ * Service Worker / 浏览器重启后重建任务；旧字段（摘要）继续保留以兼容
+ * 合并与存储统计。
+ */
 async function writeSummary(
   runtime: TaskRuntime,
   stats: TrackSummary,
-  audioStats?: TrackSummary
+  audioStats?: TrackSummary,
+  status: HlsDownloadStatus = "downloading"
 ): Promise<void> {
   const task = tasks.get(runtime.taskId);
   const now = Date.now();
 
-  await putTask({
+  const record: HlsStorageTask = {
     taskId: runtime.taskId,
+    tabId: task?.tabId,
+    sourceUrl: task?.sourceUrl,
+    variantUri: runtime.variantUri,
+    playlistUrl: runtime.playlistUrl,
+    status,
+    error: task?.error,
+    plan: runtime.plan,
     format: runtime.plan.init ? "fmp4" : "ts",
     totalSegments: runtime.plan.segments.length,
     completedSegments: stats.completed,
@@ -575,11 +609,43 @@ async function writeSummary(
           totalSegments: runtime.audioPlan.segments.length,
           completedSegments: audioStats?.completed ?? 0,
           totalBytes: audioStats?.bytes ?? 0,
+          url: runtime.audioUrl,
+          rendition: runtime.audioRendition
+            ? {
+                groupId: runtime.audioRendition.groupId,
+                name: runtime.audioRendition.name,
+                language: runtime.audioRendition.language,
+              }
+            : undefined,
+          plan: runtime.audioPlan,
         }
       : undefined,
+    merge: task?.merge,
+    export: task?.export,
+    audioExport: task?.audioExport,
     createdAt: task?.startedAt ?? now,
     updatedAt: now,
-  });
+  };
+
+  await putTask(record);
+}
+
+/**
+ * 把当前任务快照（含合并 / 导出状态）写回 IndexedDB。
+ *
+ * 合并与导出发生在下载完成之后，若只更新内存，重启后会丢失这些状态，
+ * 导致卡片重新出现「合并」按钮、或已保存的任务再次自动导出。
+ */
+async function persistRecord(runtime: TaskRuntime): Promise<void> {
+  const task = tasks.get(runtime.taskId);
+  if (!task) return;
+
+  await writeSummary(
+    runtime,
+    videoSummary(runtime),
+    audioSummary(runtime),
+    task.status
+  );
 }
 
 /** 汇总分片结果（含初始化段字节） */
@@ -803,7 +869,8 @@ async function execute(runtime: TaskRuntime): Promise<void> {
         await writeSummary(
           runtime,
           video.summary,
-          audioSummary(runtime)
+          audioSummary(runtime),
+          "paused"
         );
       }
 
@@ -821,7 +888,8 @@ async function execute(runtime: TaskRuntime): Promise<void> {
         await writeSummary(
           runtime,
           video.summary,
-          audioSummary(runtime)
+          audioSummary(runtime),
+          "paused"
         );
       }
 
@@ -863,11 +931,13 @@ async function execute(runtime: TaskRuntime): Promise<void> {
     const failedTotal =
       video.summary.failed + audioFailed;
 
+    const finalStatus: HlsDownloadStatus =
+      persistError || failedTotal > 0
+        ? "failed"
+        : "completed";
+
     update(runtime.taskId, {
-      status:
-        persistError || failedTotal > 0
-          ? "failed"
-          : "completed",
+      status: finalStatus,
       completed: video.summary.completed,
       failed: video.summary.failed,
       bytes: video.summary.bytes,
@@ -885,6 +955,18 @@ async function execute(runtime: TaskRuntime): Promise<void> {
           )
         : undefined,
     });
+
+    // 把终态写回存储：重启恢复时据此判定任务是否已可合并 / 导出
+    try {
+      await writeSummary(
+        runtime,
+        video.summary,
+        audioStats,
+        finalStatus
+      );
+    } catch (error) {
+      console.warn("任务终态持久化失败：", error);
+    }
   } catch (error) {
     if (!alive()) return;
 
@@ -905,6 +987,18 @@ async function execute(runtime: TaskRuntime): Promise<void> {
           )
         : undefined,
     });
+
+    // 失败终态同样写回存储，避免重启后被误判为可续传的暂停
+    try {
+      await writeSummary(
+        runtime,
+        videoSummary(runtime),
+        audioSummary(runtime),
+        "failed"
+      );
+    } catch (persistError) {
+      console.warn("失败状态持久化失败：", persistError);
+    }
   }
 }
 
@@ -938,6 +1032,7 @@ async function startTask(message: StartTaskMessage) {
 
     runtimes.set(message.taskId, {
       taskId: message.taskId,
+      variantUri: message.variantUri,
       playlistUrl,
       plan,
       audioUrl: audio?.url,
@@ -977,6 +1072,19 @@ async function startTask(message: StartTaskMessage) {
     const runtime = runtimes.get(message.taskId);
 
     if (runtime) {
+      // 首次落盘任务记录（含完整分片计划），使任务在 Offscreen /
+      // Service Worker / 浏览器重启后仍可被重建与续传。
+      try {
+        await writeSummary(
+          runtime,
+          { completed: 0, failed: 0, bytes: 0 },
+          audioSummary(runtime),
+          "downloading"
+        );
+      } catch (error) {
+        console.warn("任务摘要首次落库失败：", error);
+      }
+
       void execute(runtime);
     }
   } catch (error) {
@@ -985,6 +1093,80 @@ async function startTask(message: StartTaskMessage) {
       error: errorText(error),
     });
   }
+}
+
+/** 恢复流程的在途 Promise，避免重复初始化导致并发恢复 */
+let restoring: Promise<void> | null = null;
+
+/**
+ * 从 IndexedDB 恢复任务（D2-B / D2-C）。
+ *
+ * 以持久化记录与分片为事实来源重建内存 Map：
+ * - 幂等：已存在（本会话新建或前次恢复）的任务不会重复创建；
+ * - 「下载中」等非终态统一归一化为「已暂停」，等待用户继续；
+ * - 已完成任务保留合并 / 导出能力，且不触发自动导出；
+ * - 已取消任务不恢复；
+ * - 旧记录缺少分片计划时仅能合并 / 导出，不再重建运行期。
+ *
+ * 已落库的分片在重建结果中标记为成功，续传时会直接跳过、不重复下载。
+ */
+async function restoreTasks(): Promise<void> {
+  if (restoring) return restoring;
+
+  const run = (async () => {
+    const records = await loadRecoverableTasks();
+
+    for (const { task: record, segments } of records) {
+      // 幂等：已存在的任务（本会话新建或已恢复）直接跳过
+      if (
+        tasks.has(record.taskId) ||
+        runtimes.has(record.taskId)
+      ) {
+        continue;
+      }
+
+      // 已取消的任务不再恢复
+      const status = normalizeStatus(record, segments);
+      if (status === "canceled") continue;
+
+      const snapshot = rebuildTaskSnapshot(record, segments);
+
+      tasks.set(record.taskId, snapshot);
+
+      const data = rebuildRuntimeData(record, segments);
+
+      if (data) {
+        runtimes.set(record.taskId, {
+          taskId: record.taskId,
+          variantUri: data.variantUri,
+          playlistUrl: data.playlistUrl,
+          plan: data.plan,
+          init: data.init,
+          results: data.results,
+          audioUrl: data.audioUrl,
+          audioPlan: data.audioPlan,
+          audioRendition: data.audioRendition,
+          audioInit: data.audioInit,
+          audioResults: data.audioResults,
+          pending: [],
+          draining: null,
+          // 重启后不自动续传：可续传的任务停在「已暂停」，等待用户操作
+          state: status === "completed" ? "idle" : "paused",
+          gen: 0,
+          controller: null,
+        });
+      }
+
+      // 上报给 Background（SC 重建后即由其广播给 Popup）
+      broadcast(snapshot);
+    }
+  })().finally(() => {
+    restoring = null;
+  });
+
+  restoring = run;
+
+  return run;
 }
 
 /** 暂停：中断在途请求，保留已下载分片 */
@@ -1142,6 +1324,17 @@ async function mergeTask(taskId: string): Promise<{
       },
     });
 
+    // 合并成功状态落库，供重启后展示并避免重复导出。
+    // 先落库再触发导出，避免两次写入乱序覆盖。
+    const runtime = runtimes.get(taskId);
+    if (runtime) {
+      try {
+        await persistRecord(runtime);
+      } catch (error) {
+        console.warn("合并状态持久化失败：", error);
+      }
+    }
+
     // 合并成功后自动落盘；导出状态由 exportTask 另行上报
     void exportTask(taskId);
 
@@ -1156,6 +1349,16 @@ async function mergeTask(taskId: string): Promise<{
         updatedAt: Date.now(),
       },
     });
+
+    // 合并失败同样落库，但已落库的分片保持原样，可重试
+    const runtime = runtimes.get(taskId);
+    if (runtime) {
+      try {
+        await persistRecord(runtime);
+      } catch (persistError) {
+        console.warn("合并状态持久化失败：", persistError);
+      }
+    }
 
     return { ok: false, error: message };
   }
@@ -1173,6 +1376,17 @@ function setExportState(
       ? { audioExport: state }
       : { export: state }
   );
+
+  // 「保存中」是瞬态，不落库，避免重启后卡片卡在保存中；
+  // 终态（已保存 / 保存失败）落库，供重启后展示与重试保存。
+  if (state.status === "saving") return;
+
+  const runtime = runtimes.get(taskId);
+  if (!runtime) return;
+
+  void persistRecord(runtime).catch((error) => {
+    console.warn("导出状态持久化失败：", error);
+  });
 }
 
 /**
@@ -1331,6 +1545,19 @@ async function exportTask(taskId: string): Promise<{
 
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
+    if (message?.type === "OFFSCREEN_SYNC_TASKS") {
+      // Background 重启后用持久化记录填充过快照，这里重新上报当前
+      // 实时状态，避免两个内存 Map 分叉；同时补恢复一次漏掉的任务。
+      void restoreTasks()
+        .catch(() => {})
+        .then(() => {
+          for (const task of tasks.values()) broadcast(task);
+          sendResponse({ ok: true });
+        });
+
+      return true;
+    }
+
     if (message?.type === "OFFSCREEN_START_TASK") {
       void startTask(message as StartTaskMessage);
 
@@ -1340,33 +1567,57 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    if (message?.type === "OFFSCREEN_PAUSE_TASK") {
-      sendResponse(pauseTask(String(message.taskId)));
-      return false;
-    }
+    // 控制类消息可能在 Offscreen 文档刚创建、恢复尚未结束时到达（浏览器重启
+    // 后首次操作就是如此）。先等待（幂等的）恢复完成，再从内存 Map 取任务，
+    // 否则恢复出的任务会被误判为不存在。
+    if (
+      message?.type === "OFFSCREEN_PAUSE_TASK" ||
+      message?.type === "OFFSCREEN_RESUME_TASK" ||
+      message?.type === "OFFSCREEN_CANCEL_TASK"
+    ) {
+      const taskId = String(message.taskId);
 
-    if (message?.type === "OFFSCREEN_RESUME_TASK") {
-      sendResponse(resumeTask(String(message.taskId)));
-      return false;
-    }
+      void restoreTasks()
+        .catch(() => {})
+        .then(() => {
+          if (message.type === "OFFSCREEN_PAUSE_TASK") {
+            sendResponse(pauseTask(taskId));
+          } else if (message.type === "OFFSCREEN_RESUME_TASK") {
+            sendResponse(resumeTask(taskId));
+          } else {
+            sendResponse(cancelTask(taskId));
+          }
+        });
 
-    if (message?.type === "OFFSCREEN_CANCEL_TASK") {
-      sendResponse(cancelTask(String(message.taskId)));
-      return false;
+      return true;
     }
 
     if (message?.type === "OFFSCREEN_MERGE_TASK") {
       // 合并需要读取全部分片，异步完成后回报结果
-      void mergeTask(String(message.taskId)).then(sendResponse);
+      void restoreTasks()
+        .catch(() => {})
+        .then(() => mergeTask(String(message.taskId)))
+        .then(sendResponse);
+
       return true;
     }
 
     if (message?.type === "OFFSCREEN_EXPORT_TASK") {
       // 重试保存：产物可能已不在内存，exportTask 内部会按需重新合并
-      void exportTask(String(message.taskId)).then(sendResponse);
+      void restoreTasks()
+        .catch(() => {})
+        .then(() => exportTask(String(message.taskId)))
+        .then(sendResponse);
+
       return true;
     }
 
     return false;
   }
 );
+
+// Offscreen 文档（重新）创建时，从 IndexedDB 恢复既有任务。
+// 幂等：重复初始化不会产生重复任务。
+void restoreTasks().catch((error) => {
+  console.warn("任务恢复失败：", error);
+});

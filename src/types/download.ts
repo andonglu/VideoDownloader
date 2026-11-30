@@ -239,10 +239,99 @@ export interface StoredHlsSegment {
   downloadedAt: number;
 }
 
-/** 已持久化到 IndexedDB 的任务摘要 */
+/** 已解析的字节范围（含首含尾），可序列化 */
+export interface StoredFragmentRange {
+  start: number;
+  end: number;
+}
+
+/** 分片使用的加密信息；仅保留下载阶段解密所需字段 */
+export interface StoredFragmentKey {
+  method: string;
+  uri?: string;
+  iv?: string;
+}
+
+/**
+ * 可序列化的分片计划片段。
+ *
+ * 与 hlsFragments 的 HlsFragment 结构一致，但独立声明避免 types 层
+ * 反向依赖 services 层。
+ */
+export interface StoredFragment {
+  uri: string;
+  range?: StoredFragmentRange;
+  key?: StoredFragmentKey;
+}
+
+/** 一个轨道的可恢复分片计划（初始化段 + 媒体分片） */
+export interface StoredTrackPlan {
+  init?: StoredFragment;
+  segments: StoredFragment[];
+}
+
+/** 独立音轨的元信息（用于恢复与卡片展示） */
+export interface StoredAudioRendition {
+  groupId: string;
+  name: string;
+  language?: string;
+}
+
+/** 独立音轨的持久化摘要与恢复信息 */
+export interface HlsStorageAudioTrack {
+  /** 音频容器格式：存在初始化段即为 fmp4，否则为 ts */
+  format: "ts" | "fmp4";
+
+  /** 分片总数 */
+  totalSegments: number;
+
+  /** 已持久化分片数 */
+  completedSegments: number;
+
+  /** 已持久化字节总数 */
+  totalBytes: number;
+
+  /** 音频媒体播放列表地址（恢复用；旧记录缺失） */
+  url?: string;
+
+  /** 音轨元信息（恢复用；旧记录缺失） */
+  rendition?: StoredAudioRendition;
+
+  /** 音轨分片计划（恢复用；旧记录缺失） */
+  plan?: StoredTrackPlan;
+}
+
+/**
+ * 已持久化到 IndexedDB 的任务记录。
+ *
+ * V0.2.5-D2 起记录完整的分片计划与状态，使其足以重建运行期任务
+ * （跨 Offscreen / Service Worker / 浏览器重启恢复）。
+ * 旧版本记录缺少 plan 等字段，恢复时退化为「仅可合并 / 导出」。
+ */
 export interface HlsStorageTask {
   /** 任务 ID */
   taskId: string;
+
+  /** 任务所属 Tab（恢复用；旧记录缺失） */
+  tabId?: number;
+
+  /** 卡片上展示的原始播放列表地址（恢复用；旧记录缺失） */
+  sourceUrl?: string;
+
+  /** 用户手动选择的 Variant URI（恢复用；旧记录缺失） */
+  variantUri?: string | null;
+
+  /** 实际下载分片的媒体播放列表地址（恢复用；旧记录缺失） */
+  playlistUrl?: string;
+
+  /** 任务状态（恢复用；旧记录缺失） */
+  status?: HlsDownloadStatus;
+
+  /** 失败原因（恢复用；旧记录缺失） */
+  error?: string;
+
+  /** 视频轨分片计划（恢复用；旧记录缺失） */
+  plan?: StoredTrackPlan;
 
   /** 媒体容器格式：存在初始化段即为 fmp4，否则为 ts */
   format: "ts" | "fmp4";
@@ -259,24 +348,18 @@ export interface HlsStorageTask {
   /** 独立音轨的持久化摘要；没有独立音轨时缺省 */
   audio?: HlsStorageAudioTrack;
 
+  /** 合并状态（恢复用；旧记录缺失） */
+  merge?: HlsMergeState;
+
+  /** 合并产物保存状态（恢复用；旧记录缺失） */
+  export?: HlsExportState;
+
+  /** 独立音轨保存状态（恢复用；旧记录缺失） */
+  audioExport?: HlsExportState;
+
   /** 创建时间 */
   createdAt: number;
 
   /** 最近更新时间 */
   updatedAt: number;
-}
-
-/** 独立音轨的持久化摘要 */
-export interface HlsStorageAudioTrack {
-  /** 音频容器格式：存在初始化段即为 fmp4，否则为 ts */
-  format: "ts" | "fmp4";
-
-  /** 分片总数 */
-  totalSegments: number;
-
-  /** 已持久化分片数 */
-  completedSegments: number;
-
-  /** 已持久化字节总数 */
-  totalBytes: number;
 }

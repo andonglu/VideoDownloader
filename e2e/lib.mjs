@@ -69,20 +69,34 @@ export function closeServer(server) {
   return new Promise((resolve) => server.close(resolve));
 }
 
-export async function launchExtension({ dist, browsersPath }) {
+/**
+ * 加载未打包扩展的持久化上下文。
+ *
+ * channel 为空时使用 Playwright 自带的 Chromium；传入 "msedge" / "chrome"
+ * 可改用系统安装的 Edge / Chrome（交付要求分别在两种浏览器上验证重启恢复）。
+ */
+export async function launchExtension({
+  dist,
+  browsersPath,
+  userDataDir,
+  channel,
+}) {
   process.env.PLAYWRIGHT_BROWSERS_PATH ||= browsersPath;
 
   const { chromium } = await import("playwright-core");
 
-  const userDataDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), "vd-e2e-")
-  );
+  // 复用同一 userDataDir 可模拟「浏览器彻底退出后重新打开」：
+  // IndexedDB 等扩展存储按扩展 ID 持久化在该目录下。
+  const dir =
+    userDataDir ??
+    fs.mkdtempSync(path.join(os.tmpdir(), "vd-e2e-"));
 
   const context = await chromium.launchPersistentContext(
-    userDataDir,
+    dir,
     {
       headless: false,
       viewport: { width: 420, height: 900 },
+      ...(channel ? { channel } : {}),
       args: [
         `--disable-extensions-except=${dist}`,
         `--load-extension=${dist}`,

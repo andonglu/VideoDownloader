@@ -6,6 +6,11 @@ import {
 } from "./types/video";
 
 import { parseHlsPlaylist } from "./services/hlsParser";
+import { loadRecoverableTasks } from "./services/hlsStorage";
+import {
+  normalizeStatus,
+  rebuildTaskSnapshot,
+} from "./services/hlsRecovery";
 
 import type {
   HlsFetchResult,
@@ -490,6 +495,54 @@ async function ensureOffscreenDocument(): Promise<void> {
 }
 
 /**
+ * 从 IndexedDB 重建任务快照（V0.2.5-D2）。
+ *
+ * Service Worker 每次启动内存 Map 都是空的，这里以持久化记录为准重新填充，
+ * 使 Popup 在 Service Worker 重启 / 浏览器重启后仍能读到任务列表。
+ * 已有更新（例如 Offscreen 的实时广播）不会被更旧的记录覆盖；已取消的
+ * 任务不恢复。多次调用幂等，不会产生重复任务。
+ */
+let hydrating: Promise<void> | null = null;
+
+async function hydrateDownloadTasks(): Promise<void> {
+  if (hydrating) return hydrating;
+
+  const run = (async () => {
+    const records = await loadRecoverableTasks();
+
+    for (const { task: record, segments } of records) {
+      if (normalizeStatus(record, segments) === "canceled") {
+        continue;
+      }
+
+      const existing = downloadTasks.get(record.taskId);
+
+      // 内存中的快照更新（例如正在下载的实时进度）时不覆盖
+      if (existing && existing.updatedAt >= record.updatedAt) {
+        continue;
+      }
+
+      downloadTasks.set(
+        record.taskId,
+        rebuildTaskSnapshot(record, segments)
+      );
+    }
+
+    // Offscreen 若仍存活，让其重新上报实时快照，纠正由持久化记录
+    // 填充出的、可能与进行中状态不符的条目；未存活时忽略。
+    void chrome.runtime
+      .sendMessage({ type: "OFFSCREEN_SYNC_TASKS" })
+      .catch(() => {});
+  })().finally(() => {
+    hydrating = null;
+  });
+
+  hydrating = run;
+
+  return run;
+}
+
+/**
  * 启动一个 HLS 分片下载任务，并转交给 Offscreen Document 执行。
  */
 async function startHlsDownload(
@@ -625,6 +678,10 @@ async function controlHlsDownload(
   taskId: string,
   tabId: number
 ): Promise<{ ok: boolean; error?: string }> {
+  // Service Worker 重启后内存快照为空，这里先以 IndexedDB 为准补齐，
+  // 否则恢复出的任务无法暂停 / 继续 / 取消 / 合并 / 导出。
+  await hydrateDownloadTasks().catch(() => {});
+
   const task = downloadTasks.get(taskId);
 
   if (
@@ -874,13 +931,18 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "GET_DOWNLOAD_TASKS") {
       const tabId = Number(message.tabId);
 
-      sendResponse({
-        tasks: [...downloadTasks.values()].filter(
-          (task) => task.tabId === tabId
-        ),
-      });
+      // Popup 重新打开时先补齐持久化任务，保证能读到重启前的任务列表
+      hydrateDownloadTasks()
+        .catch(() => {})
+        .then(() => {
+          sendResponse({
+            tasks: [...downloadTasks.values()].filter(
+              (task) => task.tabId === tabId
+            ),
+          });
+        });
 
-      return false;
+      return true;
     }
 
     // Offscreen 上报下载进度
@@ -943,22 +1005,32 @@ chrome.runtime.onMessage.addListener(
   }
 );
 
-// 标签页关闭时清理缓存
+// 标签页关闭时清理该标签页的检测缓存
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabVideos.delete(tabId);
   tabHls.delete(tabId);
 
   for (const [id, task] of downloadTasks) {
-    if (task.tabId === tabId) {
-      downloadTasks.delete(id);
+    if (task.tabId !== tabId) continue;
 
-      // 通知引擎停止仍在进行的下载，释放已缓存分片
+    // 关闭标签页 / 退出浏览器都会移除标签页，但这不等于用户主动取消下载：
+    // 这里只丢弃内存快照，让在途下载转入「已暂停」，IndexedDB 中的任务与
+    // 已落库分片保持原样，从而在下次启动时仍可恢复 / 合并 / 导出。
+    downloadTasks.delete(id);
+
+    if (task.status === "downloading" || task.status === "queued") {
       void chrome.runtime
         .sendMessage({
-          type: "OFFSCREEN_CANCEL_TASK",
+          type: "OFFSCREEN_PAUSE_TASK",
           taskId: id,
         })
         .catch(() => {});
     }
   }
+});
+
+// Service Worker 启动时以 IndexedDB 为准恢复任务快照。
+// 幂等：不会与 Offscreen 的实时广播产生分叉或重复任务。
+void hydrateDownloadTasks().catch((error) => {
+  console.warn("任务快照恢复失败：", error);
 });
