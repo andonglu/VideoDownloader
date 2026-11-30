@@ -116,7 +116,8 @@ export interface RecoveryAssessment {
  * 校验单个轨道（视频 / 独立音轨）的持久化完整性，返回缺失原因。
  *
  * 检查项：
- * - 计划含初始化段（EXT-X-MAP）时必须存在对应类型的初始化段记录；
+ * - 计划含初始化段（EXT-X-MAP）时必须存在对应类型的初始化段记录，
+ *   且其 URI 必须与计划一致（与 rebuildInit() 判定保持一致）；
  * - 媒体分片下标必须从 0 连续覆盖到计划总数；
  * - 已落库分片的 URI 必须与计划一致（避免把过期分片当作已下载）。
  *
@@ -131,11 +132,22 @@ function assessTrack(
   total: number,
   label: string
 ): string | undefined {
-  if (
-    plan?.init &&
-    !segments.some((item) => item.type === initType)
-  ) {
-    return `${label}缺少初始化段（EXT-X-MAP）`;
+  if (plan?.init) {
+    const initSegment = segments.find((item) => item.type === initType);
+
+    if (!initSegment) {
+      return `${label}缺少初始化段（EXT-X-MAP）`;
+    }
+
+    // 与 rebuildInit() 保持一致：地址与计划不符说明是过期数据，
+    // 不能被当作已下载，必须重新下载。
+    if (
+      plan.init.uri &&
+      initSegment.uri &&
+      initSegment.uri !== plan.init.uri
+    ) {
+      return `${label}初始化段地址与计划不一致（EXT-X-MAP）`;
+    }
   }
 
   const expected = plan?.segments.length ?? total;
