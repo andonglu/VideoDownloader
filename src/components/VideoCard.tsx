@@ -515,6 +515,64 @@ function formatBytes(bytes: number): string {
 }
 
 /**
+ * 依据任务状态推导可用的操作按钮。
+ *
+ * 合并进行中不提供按钮；合并完成但保存失败时额外提供「重试保存」。
+ */
+function actionsFor(task: HlsDownloadTask): {
+  key: HlsDownloadAction;
+  label: string;
+}[] {
+  if (task.status === "downloading" || task.status === "queued") {
+    return [
+      { key: "pause", label: "暂停" },
+      { key: "cancel", label: "取消" },
+    ];
+  }
+
+  if (task.status === "paused") {
+    return [
+      { key: "resume", label: "继续" },
+      { key: "cancel", label: "取消" },
+    ];
+  }
+
+  if (task.status === "failed") {
+    return [
+      { key: "resume", label: "重试" },
+      { key: "cancel", label: "取消" },
+    ];
+  }
+
+  if (task.status !== "completed") return [];
+
+  const actions: {
+    key: HlsDownloadAction;
+    label: string;
+  }[] = [];
+
+  if (task.merge?.status !== "merging") {
+    actions.push({
+      key: "merge",
+      label:
+        task.merge?.status === "merged" ||
+        task.merge?.status === "failed"
+          ? "重新合并"
+          : "合并",
+    });
+  }
+
+  if (
+    task.merge?.status === "merged" &&
+    task.export?.status === "failed"
+  ) {
+    actions.push({ key: "export", label: "重试保存" });
+  }
+
+  return actions;
+}
+
+/**
  * HLS 分片下载进度：状态文案 + 进度条 + 重试提示 + 操作按钮。
  */
 function HlsDownloadStatus({
@@ -552,23 +610,39 @@ function HlsDownloadStatus({
 
     case "completed": {
       const merge = task.merge;
+      const exp = task.export;
       const base =
         `分片下载完成（${task.completed}/${task.total}，` +
         `${formatBytes(task.bytes)}）`;
 
-      if (merge?.status === "merged") {
-        text =
-          `已合并（${merge.segmentCount ?? task.completed} 个分片，` +
-          `${formatBytes(merge.bytes ?? 0)}）· ` +
-          `${merge.format === "fmp4" ? "MP4" : "TS"}`;
-      } else if (merge?.status === "merging") {
+      if (merge?.status === "merging") {
         text = `${base} · 正在合并…`;
       } else if (merge?.status === "failed") {
         text = `${base} · 合并失败：${
           merge.error ?? "未知错误"
         }`;
-      } else {
+      } else if (merge?.status !== "merged") {
         text = base;
+      } else {
+        const merged =
+          `已合并（${merge.segmentCount ?? task.completed} 个分片，` +
+          `${formatBytes(merge.bytes ?? 0)}）· ` +
+          `${merge.format === "fmp4" ? "MP4" : "TS"}`;
+
+        if (exp?.status === "saving") {
+          text = `${merged} · 正在保存…`;
+        } else if (exp?.status === "saved") {
+          text =
+            `${merged} · 已保存（` +
+            `${formatBytes(exp.bytes ?? merge.bytes ?? 0)}` +
+            `${exp.integrity ? `，${exp.integrity}` : ""}）`;
+        } else if (exp?.status === "failed") {
+          text = `${merged} · 保存失败：${
+            exp.error ?? "未知错误"
+          }`;
+        } else {
+          text = merged;
+        }
       }
       break;
     }
@@ -582,47 +656,15 @@ function HlsDownloadStatus({
       ? Math.round((task.completed / task.total) * 100)
       : 0;
 
-  // 进行中 / 已暂停 / 已完成 / 失败 时提供操作按钮
-  const actions: {
-    key: HlsDownloadAction;
-    label: string;
-  }[] =
-    task.status === "downloading" ||
-    task.status === "queued"
-      ? [
-          { key: "pause", label: "暂停" },
-          { key: "cancel", label: "取消" },
-        ]
-      : task.status === "paused"
-        ? [
-            { key: "resume", label: "继续" },
-            { key: "cancel", label: "取消" },
-          ]
-        : task.status === "completed"
-          ? task.merge?.status === "merging"
-            ? []
-            : [
-                {
-                  key: "merge",
-                  label:
-                    task.merge?.status === "merged" ||
-                    task.merge?.status === "failed"
-                      ? "重新合并"
-                      : "合并",
-                },
-              ]
-          : task.status === "failed"
-            ? [
-                { key: "resume", label: "重试" },
-                { key: "cancel", label: "取消" },
-              ]
-            : [];
+  const actions = actionsFor(task);
 
   return (
     <div
       className="hls-download"
       data-task-status={task.status}
       data-merge-status={task.merge?.status ?? ""}
+      data-export-status={task.export?.status ?? ""}
+      data-export-filename={task.export?.filename ?? ""}
     >
       <div className="hls-download-text">{text}</div>
 

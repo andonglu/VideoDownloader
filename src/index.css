@@ -566,3 +566,13 @@ body {
 .hls-download-merge:hover {
   background: #f0f7ff;
 }
+
+.hls-download-export {
+  color: #0b6bcb;
+  border-color: #a9cbef;
+  font-weight: 500;
+}
+
+.hls-download-export:hover {
+  background: #f0f7ff;
+}
