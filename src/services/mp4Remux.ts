@@ -8,7 +8,9 @@
  * - 取视频初始化段的 ftyp 与 moov 作为基底；
  * - 从音轨初始化段取出 trak（tkhd）与 mvex 中的 trex，把音轨 track_ID
  *   重编号为视频轨之后的新编号后追加进 moov；
- * - 同步改写音轨媒体分片 moof 中 tfhd 的 track_ID；
+ * - 同步改写音轨媒体分片 moof 中 tfhd 的 track_ID 与 sidx 的 reference_ID；
+ * - 按 视频mvhd.timescale / 音轨mvhd.timescale 换算音轨 edts/elst 的
+ *   segment_duration（movie timescale 随之切换）；
  * - 输出顺序为 ftyp + moov + 视频分片 + 音轨分片。
  *
  * 每个 moof 与其后的 mdat 保持相邻，且 base-data-offset 以 moof 起始为基准，
@@ -25,6 +27,10 @@ const LARGE_HEADER_SIZE = 16;
 const TKHD_TRACK_ID_V0 = 12;
 const TKHD_TRACK_ID_V1 = 20;
 
+/** mvhd 负载中 timescale 的偏移 */
+const MVHD_TIMESCALE_V0 = 12;
+const MVHD_TIMESCALE_V1 = 20;
+
 /** mvhd 负载中 next_track_ID 的偏移 */
 const MVHD_NEXT_TRACK_ID_V0 = 96;
 const MVHD_NEXT_TRACK_ID_V1 = 108;
@@ -32,6 +38,9 @@ const MVHD_NEXT_TRACK_ID_V1 = 108;
 /** tfhd / trex 负载中 track_ID 的偏移 */
 const TRACK_ID_IN_TFHD = 4;
 const TRACK_ID_IN_TREX = 4;
+
+/** sidx 负载中 reference_ID 的偏移 */
+const SIDX_REFERENCE_ID = 4;
 
 interface Mp4Box {
   type: string;
@@ -206,6 +215,69 @@ function retrackedTrak(
   return copy;
 }
 
+/**
+ * 按 timescaleRatio 缩放 trak 内 edts/elst 各编辑段的 segment_duration。
+ *
+ * segment_duration 以 movie timescale（mvhd.timescale）为单位，media_time
+ * 以媒体 timescale（mdhd.timescale）为单位。音轨并入视频 moov 后 movie
+ * timescale 变为视频的 mvhd.timescale，故只需重算 segment_duration，
+ * media_time 保持不变。
+ */
+function rescaledTrak(
+  trakCopy: Uint8Array,
+  timescaleRatio: number
+): Uint8Array {
+  if (timescaleRatio === 1) return trakCopy;
+
+  const [trak] = parseBoxes(trakCopy, 0);
+
+  const edts = childBoxes(trakCopy, trak).find(
+    (box) => box.type === "edts"
+  );
+
+  if (!edts) return trakCopy;
+
+  const elst = childBoxes(trakCopy, edts).find(
+    (box) => box.type === "elst"
+  );
+
+  if (!elst) return trakCopy;
+
+  const version = trakCopy[elst.start + elst.headerSize];
+
+  const entryCount = readU32(
+    trakCopy,
+    elst.start + elst.headerSize + 4
+  );
+
+  const entrySize = version === 1 ? 20 : 12;
+
+  let offset = elst.start + elst.headerSize + 8;
+
+  for (let i = 0; i < entryCount; i++) {
+    if (version === 1) {
+      const scaled = Math.round(
+        readU64(trakCopy, offset) * timescaleRatio
+      );
+
+      writeU32(trakCopy, offset, Math.floor(scaled / 2 ** 32));
+      writeU32(trakCopy, offset + 4, scaled % 2 ** 32);
+    } else {
+      const duration = readU32(trakCopy, offset);
+
+      writeU32(
+        trakCopy,
+        offset,
+        Math.round(duration * timescaleRatio)
+      );
+    }
+
+    offset += entrySize;
+  }
+
+  return trakCopy;
+}
+
 /** 复制 mvhd 并把 next_track_ID 改为 nextId */
 function withNextTrackId(
   mvhdCopy: Uint8Array,
@@ -219,6 +291,15 @@ function withNextTrackId(
   writeU32(mvhdCopy, HEADER_SIZE + rel, nextId);
 
   return mvhdCopy;
+}
+
+/** 读取 mvhd 声明的 timescale */
+function mvhdTimescale(bytes: Uint8Array, mvhd: Mp4Box): number {
+  const version = bytes[mvhd.start + mvhd.headerSize];
+
+  const rel = version === 1 ? MVHD_TIMESCALE_V1 : MVHD_TIMESCALE_V0;
+
+  return readU32(bytes, mvhd.start + mvhd.headerSize + rel);
 }
 
 /** 读取 moov 中 mvex 下的 mehd 与全部 trex */
@@ -281,6 +362,22 @@ function renumberedMoof(
   return copy;
 }
 
+/** 复制 sidx 并把 reference_ID 经 idMap 重编号 */
+function renumberedSidx(
+  bytes: Uint8Array,
+  sidx: Mp4Box,
+  idMap: Map<number, number>
+): Uint8Array {
+  const copy = sliceBox(bytes, sidx);
+
+  const offset = sidx.headerSize + SIDX_REFERENCE_ID;
+  const newId = idMap.get(readU32(copy, offset));
+
+  if (newId !== undefined) writeU32(copy, offset, newId);
+
+  return copy;
+}
+
 /**
  * 把视频与音轨两个 fMP4 流复用为单个 MP4。
  *
@@ -319,6 +416,23 @@ export function remuxFmp4(
   let nextId =
     Math.max(...videoTraks.map((trak) => tkhdTrackId(video, trak))) + 1;
 
+  // 合并后 movie timescale 采用视频 moov 的 mvhd.timescale，
+  // 音轨 edts/elst 的 segment_duration 需按 视频ts / 音轨ts 换算
+  const videoMvhd = videoKids.find((box) => box.type === "mvhd");
+  const audioMvhd = audioKids.find((box) => box.type === "mvhd");
+
+  const videoTimescale = videoMvhd
+    ? mvhdTimescale(video, videoMvhd)
+    : 0;
+  const audioTimescale = audioMvhd
+    ? mvhdTimescale(audio, audioMvhd)
+    : 0;
+
+  const timescaleRatio =
+    videoTimescale > 0 && audioTimescale > 0
+      ? videoTimescale / audioTimescale
+      : 1;
+
   const idMap = new Map<number, number>();
   const audioTrakBytes: Uint8Array[] = [];
 
@@ -326,7 +440,9 @@ export function remuxFmp4(
     const newId = nextId++;
 
     idMap.set(tkhdTrackId(audio, trak), newId);
-    audioTrakBytes.push(retrackedTrak(audio, trak, newId));
+    audioTrakBytes.push(
+      rescaledTrak(retrackedTrak(audio, trak, newId), timescaleRatio)
+    );
   }
 
   const videoMvex = videoKids.find((box) => box.type === "mvex");
@@ -386,15 +502,17 @@ export function remuxFmp4(
     parts.push(sliceBox(video, box));
   }
 
-  // 音轨分片改写 track_ID 后追加
+  // 音轨分片改写 track_ID / sidx reference_ID 后追加
   for (const box of audioBoxes) {
     if (box.type === "ftyp" || box.type === "moov") continue;
 
-    parts.push(
-      box.type === "moof"
-        ? renumberedMoof(audio, box, idMap)
-        : sliceBox(audio, box)
-    );
+    if (box.type === "moof") {
+      parts.push(renumberedMoof(audio, box, idMap));
+    } else if (box.type === "sidx") {
+      parts.push(renumberedSidx(audio, box, idMap));
+    } else {
+      parts.push(sliceBox(audio, box));
+    }
   }
 
   return concatBytes(parts);

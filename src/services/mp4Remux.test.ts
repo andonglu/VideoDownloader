@@ -50,9 +50,10 @@ function ftyp(): Uint8Array {
   );
 }
 
-function mvhd(nextTrackId: number): Uint8Array {
+function mvhd(nextTrackId: number, timescale = 0): Uint8Array {
   const payload = new Uint8Array(100);
   payload[0] = 0; // version 0
+  writeU32(payload, 12, timescale);
   writeU32(payload, 96, nextTrackId);
   return box("mvhd", payload);
 }
@@ -71,6 +72,42 @@ function trak(trackId: number, marker: string): Uint8Array {
   );
 }
 
+function elst(segmentDuration: number): Uint8Array {
+  const payload = new Uint8Array(20);
+  payload[0] = 0; // version 0
+  writeU32(payload, 4, 1); // entry_count
+  writeU32(payload, 8, segmentDuration); // segment_duration
+  writeU32(payload, 12, 0xffffffff); // media_time = -1（空编辑）
+  writeU32(payload, 16, 0x00010000); // media_rate = 1.0
+  return box("elst", payload);
+}
+
+function edts(segmentDuration: number): Uint8Array {
+  return box("edts", elst(segmentDuration));
+}
+
+function trakWithEdit(
+  trackId: number,
+  marker: string,
+  segmentDuration: number
+): Uint8Array {
+  return box(
+    "trak",
+    concat([
+      tkhd(trackId),
+      edts(segmentDuration),
+      box("mdia", str(marker)),
+    ])
+  );
+}
+
+function sidx(referenceId: number): Uint8Array {
+  const payload = new Uint8Array(16);
+  payload[0] = 0; // version 0
+  writeU32(payload, 4, referenceId);
+  return box("sidx", payload);
+}
+
 function trex(trackId: number): Uint8Array {
   const payload = new Uint8Array(24);
   payload[0] = 0; // version 0
@@ -85,11 +122,12 @@ function mvex(trackIds: number[]): Uint8Array {
 function moov(
   nextTrackId: number,
   traks: Uint8Array[],
-  mvexTracks: number[]
+  mvexTracks: number[],
+  timescale = 0
 ): Uint8Array {
   return box(
     "moov",
-    concat([mvhd(nextTrackId), ...traks, mvex(mvexTracks)])
+    concat([mvhd(nextTrackId, timescale), ...traks, mvex(mvexTracks)])
   );
 }
 
@@ -224,6 +262,66 @@ describe("fMP4 音视频复用", () => {
     ]);
 
     expect(Buffer.from(out)).toEqual(Buffer.from(expected));
+  });
+
+  it("音轨 sidx 的 reference_ID 随 track_ID 重编号", () => {
+    const audio = concat([
+      AUDIO_INIT,
+      sidx(1),
+      moof(1, 1),
+      mdat("a1"),
+    ]);
+
+    const expected = concat([
+      ftyp(),
+      moov(3, [trak(1, "video"), trak(2, "audio")], [1, 2]),
+      moof(1, 1),
+      mdat("v1"),
+      moof(1, 2),
+      mdat("v2"),
+      sidx(2),
+      moof(2, 1),
+      mdat("a1"),
+    ]);
+
+    expect(Buffer.from(remuxFmp4(VIDEO, audio))).toEqual(
+      Buffer.from(expected)
+    );
+  });
+
+  it("音轨 elst 的 segment_duration 按音视频 timescale 换算", () => {
+    const video = concat([
+      ftyp(),
+      moov(2, [trak(1, "video")], [1], 1000),
+      moof(1, 1),
+      mdat("v1"),
+    ]);
+
+    const audio = concat([
+      ftyp(),
+      moov(2, [trakWithEdit(1, "audio", 2880)], [1], 48000),
+      moof(1, 1),
+      mdat("a1"),
+    ]);
+
+    // 2880（音频 movie timescale 48000）× 1000 / 48000 = 60
+    const expected = concat([
+      ftyp(),
+      moov(
+        3,
+        [trak(1, "video"), trakWithEdit(2, "audio", 60)],
+        [1, 2],
+        1000
+      ),
+      moof(1, 1),
+      mdat("v1"),
+      moof(2, 1),
+      mdat("a1"),
+    ]);
+
+    expect(Buffer.from(remuxFmp4(video, audio))).toEqual(
+      Buffer.from(expected)
+    );
   });
 
   it("缺少 moov 时拒绝复用", () => {
