@@ -88,6 +88,22 @@ function sumBytes(
   );
 }
 
+/**
+ * 判断持久化分片是否携带有效 Blob。
+ *
+ * 空引用（记录损坏）、0 字节 Blob、以及 Blob 实际字节数与记录 size
+ * 不一致，都视为无效数据，不能当作已下载。
+ */
+function hasValidBlob(segment: StoredHlsSegment): boolean {
+  const blob = segment.blob;
+
+  if (!blob || typeof blob.size !== "number" || blob.size <= 0) {
+    return false;
+  }
+
+  return segment.size === blob.size;
+}
+
 /** 视频轨分片总数：优先以计划为准，旧记录回退到摘要 */
 function videoTotal(record: HlsStorageTask): number {
   return record.plan?.segments.length ?? record.totalSegments;
@@ -117,7 +133,8 @@ export interface RecoveryAssessment {
  *
  * 检查项：
  * - 计划含初始化段（EXT-X-MAP）时必须存在对应类型的初始化段记录，
- *   且其 URI 必须与计划一致（与 rebuildInit() 判定保持一致）；
+ *   其 URI 必须与计划一致，且记录必须携带有效 Blob
+ *   （与 rebuildInit() 判定保持一致）；
  * - 媒体分片下标必须从 0 连续覆盖到计划总数；
  * - 已落库分片的 URI 必须与计划一致（避免把过期分片当作已下载）。
  *
@@ -147,6 +164,11 @@ function assessTrack(
       initSegment.uri !== plan.init.uri
     ) {
       return `${label}初始化段地址与计划不一致（EXT-X-MAP）`;
+    }
+
+    // 记录存在但数据损坏（空 Blob / 大小不符）同样不能当作有效初始化段
+    if (!hasValidBlob(initSegment)) {
+      return `${label}初始化段数据无效（EXT-X-MAP）`;
     }
   }
 
@@ -307,6 +329,10 @@ function rebuildInit(
   if (plannedUri && segment.uri && segment.uri !== plannedUri) {
     return undefined;
   }
+
+  // 与 assessTrack() 保持一致：数据损坏（空 Blob / 大小不符）不能标记成功，
+  // 否则续传会跳过下载、合并时缺失正确的初始化段
+  if (!hasValidBlob(segment)) return undefined;
 
   return {
     uri: segment.uri || plannedUri || "",
