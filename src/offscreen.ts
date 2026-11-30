@@ -28,6 +28,10 @@ import {
   mergeTaskSegments,
   type HlsMergeResult,
 } from "./services/hlsMerger";
+import {
+  buildExportFilename,
+  verifyMergedBlob,
+} from "./services/hlsExporter";
 import type {
   HlsDownloadTask,
   StoredHlsSegment,
@@ -782,6 +786,9 @@ async function mergeTask(taskId: string): Promise<{
       },
     });
 
+    // 合并成功后自动落盘；导出状态由 exportTask 另行上报
+    void exportTask(taskId);
+
     return { ok: true };
   } catch (error) {
     const message = errorText(error);
@@ -789,6 +796,116 @@ async function mergeTask(taskId: string): Promise<{
     update(taskId, {
       merge: {
         status: "failed",
+        error: message,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return { ok: false, error: message };
+  }
+}
+
+/**
+ * 把合并产物落盘：校验容器完整性后经 Background 静默保存。
+ *
+ * chrome.downloads 仅扩展页面可用，因此 Offscreen 先把 Blob 转成
+ * blob: URL 交给 Background 下载，下载结束后立即回收该 URL。
+ * 产物不在内存时（例如重试保存）会先重新合并。
+ */
+async function exportTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  const task = tasks.get(taskId);
+
+  if (!task) {
+    return { ok: false, error: "任务不存在" };
+  }
+
+  let product = merged.get(taskId);
+
+  if (!product) {
+    try {
+      product = await mergeTaskSegments(taskId);
+      merged.set(taskId, product);
+    } catch (error) {
+      const message = errorText(error);
+
+      update(taskId, {
+        export: {
+          status: "failed",
+          error: message,
+          updatedAt: Date.now(),
+        },
+      });
+
+      return { ok: false, error: message };
+    }
+  }
+
+  const filename = buildExportFilename(
+    task.sourceUrl,
+    product.format,
+    taskId
+  );
+
+  update(taskId, {
+    export: {
+      status: "saving",
+      filename,
+      updatedAt: Date.now(),
+    },
+  });
+
+  try {
+    // 先校验再落盘，避免把残缺容器写进下载目录
+    const integrity = await verifyMergedBlob(
+      product.blob,
+      product.format
+    );
+
+    const objectUrl = URL.createObjectURL(product.blob);
+
+    let response: {
+      ok?: boolean;
+      error?: string;
+    } | undefined;
+
+    try {
+      response = (await chrome.runtime.sendMessage({
+        type: "EXPORT_MERGED_BLOB",
+        taskId,
+        tabId: task.tabId,
+        url: objectUrl,
+        filename,
+      })) as typeof response;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+
+    if (!response?.ok) {
+      throw new Error(response?.error ?? "保存失败");
+    }
+
+    update(taskId, {
+      export: {
+        status: "saved",
+        // 记录应用声明的相对路径（不含下载目录），而非背景返回的绝对路径
+        filename,
+        bytes: product.bytes,
+        integrity,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return { ok: true };
+  } catch (error) {
+    const message = errorText(error);
+
+    update(taskId, {
+      export: {
+        status: "failed",
+        filename,
         error: message,
         updatedAt: Date.now(),
       },
@@ -827,6 +944,12 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "OFFSCREEN_MERGE_TASK") {
       // 合并需要读取全部分片，异步完成后回报结果
       void mergeTask(String(message.taskId)).then(sendResponse);
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_EXPORT_TASK") {
+      // 重试保存：产物可能已不在内存，exportTask 内部会按需重新合并
+      void exportTask(String(message.taskId)).then(sendResponse);
       return true;
     }
 

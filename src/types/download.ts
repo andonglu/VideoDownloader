@@ -15,6 +15,30 @@ export type HlsDownloadStatus =
 /** 合并状态：由 Offscreen 在执行合并时上报 */
 export type HlsMergeStatus = "merging" | "merged" | "failed";
 
+/** 导出（保存到下载目录）状态：合并成功后自动执行 */
+export type HlsExportStatus = "saving" | "saved" | "failed";
+
+/** 合并产物的完整性校验结果 */
+export interface HlsExportState {
+  /** 导出状态 */
+  status: HlsExportStatus;
+
+  /** 落盘文件名（不含下载目录） */
+  filename?: string;
+
+  /** 落盘字节数 */
+  bytes?: number;
+
+  /** 容器完整性校验结论，例如「TS 同步字节 0x47」 */
+  integrity?: string;
+
+  /** 失败原因 */
+  error?: string;
+
+  /** 最近更新时间 */
+  updatedAt: number;
+}
+
 /** 分片合并结果摘要（不含 Blob，Blob 保留在 Offscreen 供导出） */
 export interface HlsMergeState {
   /** 合并状态 */
@@ -73,6 +97,9 @@ export interface HlsDownloadTask {
   /** 分片合并状态（点击「合并」后由 Offscreen 上报） */
   merge?: HlsMergeState;
 
+  /** 合并产物的保存状态（合并成功后自动落盘） */
+  export?: HlsExportState;
+
   /** 创建时间 */
   startedAt: number;
 
@@ -86,12 +113,29 @@ export interface HlsDownloadUpdatedMessage {
   task: HlsDownloadTask;
 }
 
+/**
+ * Offscreen 请求 Background 把合并产物落盘。
+ *
+ * chrome.downloads 只有扩展页面可用，Offscreen 只负责生成 blob: URL，
+ * 实际下载由 Background 调用。
+ */
+export interface HlsExportDownloadMessage {
+  type: "EXPORT_MERGED_BLOB";
+  taskId: string;
+  tabId: number;
+  /** 由 Offscreen 创建的 blob: URL */
+  url: string;
+  /** 相对下载目录的文件名 */
+  filename: string;
+}
+
 /** 用户对下载任务可执行的控制操作 */
 export type HlsDownloadAction =
   | "pause"
   | "resume"
   | "cancel"
-  | "merge";
+  | "merge"
+  | "export";
 
 /** Popup 请求控制某个下载任务 */
 export interface HlsDownloadControlMessage {
@@ -99,7 +143,8 @@ export interface HlsDownloadControlMessage {
     | "PAUSE_HLS_DOWNLOAD"
     | "RESUME_HLS_DOWNLOAD"
     | "CANCEL_HLS_DOWNLOAD"
-    | "MERGE_HLS_DOWNLOAD";
+    | "MERGE_HLS_DOWNLOAD"
+    | "EXPORT_HLS_DOWNLOAD";
   taskId: string;
   tabId: number;
 }

@@ -565,7 +565,57 @@ const CONTROL_MESSAGES: Record<string, string> = {
   RESUME_HLS_DOWNLOAD: "OFFSCREEN_RESUME_TASK",
   CANCEL_HLS_DOWNLOAD: "OFFSCREEN_CANCEL_TASK",
   MERGE_HLS_DOWNLOAD: "OFFSCREEN_MERGE_TASK",
+  EXPORT_HLS_DOWNLOAD: "OFFSCREEN_EXPORT_TASK",
 };
+
+/**
+ * 等待一次 chrome.downloads 下载结束。
+ *
+ * Offscreen 创建的 blob: URL 必须在下载结束后才能回收，
+ * 因此这里等 onChanged 报告完成（或中断）后再回应。
+ */
+function waitForDownload(
+  downloadId: number,
+  timeoutMs = 30_000
+): Promise<{ ok: boolean; error?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const listener = (delta: chrome.downloads.DownloadDelta) => {
+      if (delta.id !== downloadId) return;
+
+      if (delta.state?.current === "complete") {
+        finish({ ok: true });
+      } else if (delta.state?.current === "interrupted") {
+        finish({
+          ok: false,
+          error: delta.error?.current ?? "下载被中断",
+        });
+      }
+    };
+
+    function finish(result: {
+      ok: boolean;
+      error?: string;
+    }) {
+      if (settled) return;
+      settled = true;
+
+      if (timer) clearTimeout(timer);
+
+      chrome.downloads.onChanged.removeListener(listener);
+      resolve(result);
+    }
+
+    timer = setTimeout(
+      () => finish({ ok: false, error: "保存超时" }),
+      timeoutMs
+    );
+
+    chrome.downloads.onChanged.addListener(listener);
+  });
+}
 
 /**
  * 把暂停 / 继续 / 取消转发给 Offscreen Document 执行。
@@ -768,12 +818,13 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    // 暂停 / 继续 / 取消 / 合并 HLS 下载
+    // 暂停 / 继续 / 取消 / 合并 / 重试保存 HLS 下载
     if (
       message?.type === "PAUSE_HLS_DOWNLOAD" ||
       message?.type === "RESUME_HLS_DOWNLOAD" ||
       message?.type === "CANCEL_HLS_DOWNLOAD" ||
-      message?.type === "MERGE_HLS_DOWNLOAD"
+      message?.type === "MERGE_HLS_DOWNLOAD" ||
+      message?.type === "EXPORT_HLS_DOWNLOAD"
     ) {
       controlHlsDownload(
         String(message.type),
@@ -788,6 +839,34 @@ chrome.runtime.onMessage.addListener(
           });
         });
 
+      return true;
+    }
+
+    // Offscreen 请求把合并产物落盘（downloads API 仅扩展页面可用）
+    if (message?.type === "EXPORT_MERGED_BLOB") {
+      const url = String(message.url ?? "");
+      const filename = String(message.filename ?? "");
+
+      if (!url.startsWith("blob:") || !filename) {
+        sendResponse({ ok: false, error: "无效的导出参数" });
+
+        return false;
+      }
+
+      chrome.downloads
+        .download({
+          url,
+          filename,
+          saveAs: false,
+          conflictAction: "uniquify",
+        })
+        .then((downloadId) => waitForDownload(downloadId))
+        .then(sendResponse)
+        .catch((error: unknown) => {
+          sendResponse({ ok: false, error: String(error) });
+        });
+
+      // 等待下载结束再回应，Offscreen 收到后才回收 blob: URL
       return true;
     }
 
