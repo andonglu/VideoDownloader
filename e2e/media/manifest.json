@@ -1,11 +1,12 @@
 {
   "stage": "V0.2.5-D3-A",
-  "generatedAt": "2026-11-30T08:10:23.150Z",
+  "generatedAt": "2026-11-30T23:51:52.443Z",
   "ffmpeg": "ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
   "crypto": {
     "algorithm": "AES-128",
     "keyHex": "000102030405060708090a0b0c0d0e0f",
-    "ivHex": "00000000000000000000000000000001"
+    "ivHex": "00000000000000000000000000000001",
+    "cencKidHex": "000102030405060708090a0b0c0d0e0f"
   },
   "samples": [
     {
@@ -516,6 +517,93 @@
           "path": "samples/s7-fmp4-byterange/media.m4s",
           "size": 609013,
           "sha256": "5e7c53cbdaa488886ab26780ca3f336f21fdf35bc8d18a77c38058eef37be811"
+        }
+      ]
+    },
+    {
+      "id": "s8-fmp4-cenc",
+      "title": "SAMPLE-AES-CTR 加密 fMP4（CENC）",
+      "dir": "samples/s8-fmp4-cenc",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s8-fmp4-cenc/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6.000001,
+            "size": 451,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "0.080000",
+              "time_base": "1/12800"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "0.000000",
+              "time_base": "1/48000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 7,
+      "files": [
+        {
+          "path": "samples/s8-fmp4-cenc/index.m3u8",
+          "size": 451,
+          "sha256": "b7a1698fcc04044501324a8cb852643c1152068ad0f69eec895754aa58690428"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/init.mp4",
+          "size": 1416,
+          "sha256": "396118f87b9252cd391904f7c497957069634b5c08294b5814e1f5ad4899fe66"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/key.bin",
+          "size": 16,
+          "sha256": "be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg000.m4s",
+          "size": 169516,
+          "sha256": "79dc67ca3366e2276ddb24852b4d47e0c8e9da8d34afe442f02aec3e73c828fd"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg001.m4s",
+          "size": 24924,
+          "sha256": "73cef122ca3f2661b964b95441fc29645385efc425576e03371e1c4b022cfee7"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg002.m4s",
+          "size": 195294,
+          "sha256": "5c4ff87a163e85df39a012b8f7757b1b3b31f793a168a5e454aeb7e6826cac59"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg003.m4s",
+          "size": 25407,
+          "sha256": "cb291f966fd94e2dcbed2f58cf3e5a27cb0631afed12df8076748d495877d143"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg004.m4s",
+          "size": 171146,
+          "sha256": "8455c5b7e4279ca2adfda548669cc5e5063ab8e1a76f0aceb80453f141ace6d9"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg005.m4s",
+          "size": 25389,
+          "sha256": "7f55769ca9e4c7cf032decd5777bc77a3873c2c1d01e5306a6943e2dafade5f9"
+        },
+        {
+          "path": "samples/s8-fmp4-cenc/seg006.m4s",
+          "size": 1056,
+          "sha256": "bae992b5cbe084804c2c02e537a2751e81a1a47333429a61d26e40915831fb67"
         }
       ]
     }

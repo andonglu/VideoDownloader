@@ -5,7 +5,7 @@
  * 把 D3-A 建设的真实素材 / 服务器 / 验证工具接进扩展的真实链路，跑通
  * 「真实服务 → 扩展下载 → 合并 → 导出 → 取产物绝对路径 → 媒体校验」闭环。
  *
- * 覆盖 7 种形态（D3-C 扩全）：
+ * 覆盖 8 种形态（D3-C 扩全 + SAMPLE-AES-CTR）：
  *   s1-ts             H.264 + AAC，MPEG-TS
  *   s2-fmp4           H.264 + AAC，fMP4（EXT-X-MAP + .m4s）
  *   s3-fmp4-audio     fMP4 视频 + 独立 AAC 音轨（复用为单个 MP4）
@@ -13,6 +13,7 @@
  *   s5-ts-aes         AES-128 加密 MPEG-TS
  *   s6-fmp4-aes       AES-128 加密 fMP4
  *   s7-fmp4-byterange 带 EXT-X-BYTERANGE 的 fMP4（单文件多段）
+ *   s8-fmp4-cenc      SAMPLE-AES-CTR（CENC）加密 fMP4
  *
  * 断言维度：
  *   1. 测试页请求真实播放列表后，Popup 出现可下载的 HLS 卡片；
@@ -83,6 +84,7 @@ const SAMPLES = [
   { id: "s5-ts-aes", audioMode: "in-band", videoExt: "ts" },
   { id: "s6-fmp4-aes", audioMode: "in-band", videoExt: "mp4" },
   { id: "s7-fmp4-byterange", audioMode: "in-band", videoExt: "mp4" },
+  { id: "s8-fmp4-cenc", audioMode: "in-band", videoExt: "mp4" },
 ];
 
 // ---------- 参数解析 ----------

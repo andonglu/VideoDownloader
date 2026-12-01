@@ -6,7 +6,7 @@
  *
  * 子命令：
  *   node e2e/media/verify.mjs samples
- *       校验 7 组样本自身：ffprobe 读取属性 + ffmpeg 解码检查，
+ *       校验 8 组样本自身：ffprobe 读取属性 + ffmpeg 解码检查，
  *       结果写入 e2e/media/reports/selfcheck.json 与 selfcheck.md。
  *
  *   node e2e/media/verify.mjs compare <source> <output> [--label s1-ts]

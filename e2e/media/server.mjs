@@ -248,6 +248,7 @@ if (invokedDirectly) {
   console.log(`  s5 TS+AES      ${base}/s5-ts-aes/index.m3u8`);
   console.log(`  s6 fMP4+AES    ${base}/s6-fmp4-aes/index.m3u8`);
   console.log(`  s7 fMP4+Range  ${base}/s7-fmp4-byterange/index.m3u8`);
+  console.log(`  s8 fMP4+CENC   ${base}/s8-fmp4-cenc/index.m3u8`);
   console.log("  Ctrl+C 退出");
 
   process.on("SIGINT", () => {

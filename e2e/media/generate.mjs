@@ -3,7 +3,7 @@
  * V0.2.5-D3-A 真实 HLS 测试素材生成。
  *
  * 用 FFmpeg 从 lavfi（testsrc2 + sine）生成**真实可解码**的 H.264 + AAC
- * HLS 素材，覆盖任务书要求的 7 种形态。素材不进入 git（见 .gitignore），
+ * HLS 素材，覆盖任务书要求的 8 种形态。素材不进入 git（见 .gitignore），
  * 生成的 manifest.json 记录每个样本的编码参数、时长与全部文件 SHA256。
  *
  * 用法：
@@ -40,7 +40,8 @@ const VENC = [
 
 const AENC = ["-c:a", "aac", "-b:a", "96k", "-ac", "2"];
 
-const DURATION = ["-t", "6"];
+const DURATION_SEC = 6;
+const DURATION = ["-t", String(DURATION_SEC)];
 const HLS_COMMON = [
   "-f", "hls",
   "-hls_time", "2",
@@ -48,9 +49,10 @@ const HLS_COMMON = [
   "-hls_playlist_type", "vod",
 ];
 
-// AES-128 测试密钥 / IV（仅用于本地测试，确定性以便复现）
+// AES-128 / SAMPLE-AES-CTR 测试密钥、IV、KID（仅用于本地测试，确定性以便复现）
 const KEY_HEX = "000102030405060708090a0b0c0d0e0f";
 const IV_HEX = "00000000000000000000000000000001";
+const KID_HEX = "000102030405060708090a0b0c0d0e0f";
 
 function inputs() {
   return ["-f", "lavfi", "-i", VIDEO_SRC, "-f", "lavfi", "-i", AUDIO_SRC];
@@ -197,6 +199,35 @@ const SAMPLES = [
     ],
     targets: [{ label: "video+audio", playlist: "index.m3u8" }],
   },
+  {
+    id: "s8-fmp4-cenc",
+    title: "SAMPLE-AES-CTR 加密 fMP4（CENC）",
+    prepare: writeCencKey,
+    // FFmpeg 的 HLS 封装器不支持 CENC 加密 fMP4（会把 -encryption_* 静默忽略），
+    // 但 mp4 封装器支持：先用 `+frag_keyframe+empty_moov+default_base_moof+separate_moof`
+    // 生成「单文件加密 fMP4」（moov 含 encv/enca + sinf/tenc，moof 含 senc/saiz），
+    // 再由 cencSplitFmp4() 拆成 HLS 形态（init.mp4 + 每个 moof+mdat 一片）。
+    //
+    // 必须加 `+separate_moof`：FFmpeg 的 mp4 CENC 封装器把视频与音频样本
+    // 写入**同一个 moof** 时，音频轨的 senc 子样本划分有缺陷，任何解密器
+    // （含 FFmpeg 自身的 -decryption_key）都无法还原音频。每轨独立 moof
+    // 后，视频与音频均可正常解密（已用 -decryption_key 与下载引擎双向验证）。
+    cenc: true,
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      "-f", "mp4",
+      "-movflags", "+frag_keyframe+empty_moov+default_base_moof+separate_moof",
+      "-frag_duration", "2000000",
+      "-encryption_scheme", "cenc-aes-ctr",
+      "-encryption_key", KEY_HEX,
+      "-encryption_kid", KID_HEX,
+      `${dir}/encrypted.mp4`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
 ];
 
 // ---------- 工具函数 ----------
@@ -245,6 +276,98 @@ function encryptFmp4Segments(dir) {
 
   lines.splice(at, 0, `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${IV_HEX}`);
   fs.writeFileSync(playlist, lines.join("\n"));
+}
+
+/** 写 CENC 密钥文件（EXT-X-KEY URI 指向同级 key.bin） */
+function writeCencKey(dir) {
+  fs.writeFileSync(
+    path.join(here, dir, "key.bin"),
+    Buffer.from(KEY_HEX, "hex")
+  );
+}
+
+/**
+ * 把 FFmpeg 用 cenc-aes-ctr 生成的「单文件加密 fMP4」拆成 HLS 形态。
+ *
+ * - `init.mp4`：ftyp + moov（样本入口为 encv/enca，含 sinf/tenc）；
+ * - `segNNN.m4s`：每对 moof + mdat 作为一个媒体分片；
+ * - `index.m3u8`：EXT-X-MAP + `EXT-X-KEY:METHOD=SAMPLE-AES-CTR` + 分片列表。
+ *
+ * 加密本身由 FFmpeg 按 CENC（ISO 23001-7 `cenc` 方案，AES-128-CTR）完成，
+ * 这里只做容器拆分、不改样本数据；styp / sidx / mfra 等对 HLS 播放非必需，
+ * 一并丢弃。
+ */
+function cencSplitFmp4(dir) {
+  const absDir = path.join(here, dir);
+  const source = path.join(absDir, "encrypted.mp4");
+  const buf = fs.readFileSync(source);
+
+  const boxes = [];
+  let off = 0;
+
+  while (off + 8 <= buf.length) {
+    let size = buf.readUInt32BE(off);
+    let header = 8;
+
+    if (size === 1) {
+      size = Number(buf.readBigUInt64BE(off + 8));
+      header = 16;
+    } else if (size === 0) {
+      size = buf.length - off;
+    }
+
+    if (size < header || off + size > buf.length) break;
+
+    boxes.push({
+      type: buf.toString("latin1", off + 4, off + 8),
+      data: buf.subarray(off, off + size),
+    });
+    off += size;
+  }
+
+  const initParts = [];
+  const segments = [];
+  let current = null;
+
+  for (const box of boxes) {
+    if (box.type === "ftyp" || box.type === "moov") {
+      initParts.push(box.data);
+    } else if (box.type === "moof") {
+      current = [box.data];
+      segments.push(current);
+    } else if (box.type === "mdat" && current) {
+      current.push(box.data);
+    }
+  }
+
+  fs.writeFileSync(path.join(absDir, "init.mp4"), Buffer.concat(initParts));
+
+  const perSegment = (DURATION_SEC / segments.length).toFixed(6);
+
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    '#EXT-X-MAP:URI="init.mp4"',
+    `#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="key.bin",KEYID=0x${KID_HEX},KEYFORMAT="identity"`,
+  ];
+
+  segments.forEach((parts, index) => {
+    const name = `seg${String(index).padStart(3, "0")}.m4s`;
+    fs.writeFileSync(path.join(absDir, name), Buffer.concat(parts));
+    lines.push(`#EXTINF:${perSegment},`, name);
+  });
+
+  lines.push("#EXT-X-ENDLIST");
+
+  fs.writeFileSync(
+    path.join(absDir, "index.m3u8"),
+    lines.join("\n") + "\n"
+  );
+
+  fs.rmSync(source);
 }
 
 function runFfmpeg(args) {
@@ -346,7 +469,12 @@ function main() {
     stage: "V0.2.5-D3-A",
     generatedAt: new Date().toISOString(),
     ffmpeg: ffmpegVersion(),
-    crypto: { algorithm: "AES-128", keyHex: KEY_HEX, ivHex: IV_HEX },
+    crypto: {
+      algorithm: "AES-128",
+      keyHex: KEY_HEX,
+      ivHex: IV_HEX,
+      cencKidHex: KID_HEX,
+    },
     samples: [],
   };
 
@@ -371,6 +499,7 @@ function main() {
       console.log(`[gen ] ${sample.id} — ${sample.title}`);
       runFfmpeg(sample.args(dir));
       if (sample.encrypt) encryptFmp4Segments(dir);
+      if (sample.cenc) cencSplitFmp4(dir);
     }
 
     const targets = sample.targets.map((t) => ({
