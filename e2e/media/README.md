@@ -6,6 +6,11 @@
 
 FFmpeg / ffprobe 仅作开发与测试验证工具，**不进入扩展运行时依赖**。
 
+> 本目录脚本已在根 `package.json` 封装为 `npm run e2e:media*` 命令
+> （`e2e:media:generate` / `e2e:media:verify` / `e2e:media` / `e2e:media:recovery` /
+> `e2e:media:playback` / `e2e:media:archive`），详见根
+> [README](../../README.md) 的「开发」一节。
+
 ## 1. 目录结构
 
 ```

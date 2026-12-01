@@ -1,5 +1,7 @@
 # Video Downloader
 
+[![CI](https://github.com/andonglu/VideoDownloader/actions/workflows/ci.yml/badge.svg)](https://github.com/andonglu/VideoDownloader/actions/workflows/ci.yml)
+
 基于 TypeScript + React + Vite + CRXJS 的
 Manifest V3 浏览器视频下载扩展。
 
@@ -93,6 +95,18 @@ V0.2.5 —— HLS 分片下载、合并导出、加密解密、fMP4 复用，
 - [x] 全局下载任务列表：不依赖当前 Tab ID，浏览器重启后原 Tab ID 变化
       仍可继续 / 取消 / 合并 / 导出（任务保留 `sourceUrl` 与原始 Tab ID 作来源信息）
 
+### HLS 兼容性加固（V0.2.6）
+
+- [x] CENC 解密边界显式化（V0.2.6-A）：`trun.data_offset` 按有符号 int32 处理，
+      拒绝 `base_data_offset` / constant IV / 非首个 sample description，
+      样本越界 `mdat` 时明确报错（不再静默产出损坏文件）
+- [x] 媒体验证判定收紧（V0.2.6-B）：比对帧率 / 采样率 / 声道数，
+      时长容差收紧为 `max(0.3s, 3%)`
+- [x] 跨播放器验收（V0.2.6-C）：产物另存为真实文件名，人工播放记录覆盖 9 组样本
+- [x] 跨封装器兼容性（V0.2.6-D）：新增 GPAC/MP4Box（非 FFmpeg 打包器）封装的
+      CENC fMP4 样本 s9，确认下载端解密对「单 moof 双 traf」布局兼容
+- [x] 测试自动化 / CI（V0.2.6-E）：`npm run verify` 聚合校验 + GitHub Actions 轻量 CI
+
 ## 已知限制
 
 - 加密支持整段 AES-128（AES-128-CBC + PKCS7）与 SAMPLE-AES-CTR
@@ -109,12 +123,29 @@ V0.2.5 —— HLS 分片下载、合并导出、加密解密、fMP4 复用，
 
 ```powershell
 npm install
-npm run typecheck
-npm run test
-npm run build
+npm run typecheck     # tsc --noEmit
+npm test              # vitest 单元测试
+npm run build         # vite build
+npm run verify        # 类型检查 + 单元测试 + 构建（与 CI 同款）
 ```
 
-端到端验收脚本位于 `e2e/`，需先 `npm run build`，再运行：
+CI（GitHub Actions）在 push 到 `main` 及 PR 时运行 `npm run typecheck` / `npm test` / `npm run build`，
+配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)；轻量校验不含真实媒体 E2E。
+
+真实媒体端到端验收位于 `e2e/media/`（需先 `npm run build`）。封装脚本：
+
+```powershell
+npm run e2e:media:generate   # 生成 9 组真实样本（s9 另需 GPAC/MP4Box）
+npm run e2e:media:verify     # 样本自检（ffprobe + 完整解码）
+npm run e2e:media             # 全形态端到端闭环（下载 → 合并 → 导出 → 媒体校验）
+npm run e2e:media:recovery   # 异常与恢复闭环（重试 / 超时 / 续传 / 重启恢复）
+npm run e2e:media:playback   # 另存人工播放产物并生成待填记录
+npm run e2e:media:archive    # 归档汇总为 reports-summary.md
+```
+
+前置依赖、样本形态与验收细节见 [e2e/media/README.md](e2e/media/README.md)。
+
+历史回归脚本仍位于 `e2e/`，需先 `npm run build`，再运行：
 
 ```powershell
 node e2e/v025d21.mjs          # 浏览器重启后全局任务列表（Chrome for Testing）
@@ -140,3 +171,6 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
 - V0.2.5（D3）：真实 HLS 媒体兼容性验证 —— 使用真实可播放样本
   （TS H.264+AAC、fMP4、独立音轨、AES-128、SAMPLE-AES-CTR/CENC），以 ffprobe 校验
   轨道 / 编码 / 时长 / 时间戳，并在 VLC / Chrome / Edge 实际播放。
+- V0.2.6：HLS 兼容性加固 —— CENC 解密边界显式化（V0.2.6-A）、媒体验证判定收紧
+  （V0.2.6-B）、跨播放器验收（V0.2.6-C）、跨封装器兼容性（GPAC/MP4Box，V0.2.6-D）、
+  测试自动化 / CI / 文档收尾（V0.2.6-E）。

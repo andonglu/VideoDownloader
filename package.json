@@ -9,7 +9,14 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify": "npm run typecheck && npm test && npm run build",
+    "e2e:media:generate": "node e2e/media/generate.mjs",
+    "e2e:media:verify": "node e2e/media/verify.mjs samples",
+    "e2e:media": "node e2e/media/e2e.mjs",
+    "e2e:media:recovery": "node e2e/media/e2e-recovery.mjs",
+    "e2e:media:playback": "node e2e/media/playback.mjs",
+    "e2e:media:archive": "node e2e/media/archive.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

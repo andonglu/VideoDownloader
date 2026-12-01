@@ -1,0 +1,33 @@
+name: CI
+
+# 轻量校验：类型检查 + 单元测试 + 构建。
+# 不跑真实媒体端到端（e2e/media）——那需要 ffmpeg / Playwright 浏览器，
+# 且 s9 还需 GPAC/MP4Box，统一在本地按 e2e/media/README.md 执行。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: typecheck / test / build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 构建
+        run: npm run build
