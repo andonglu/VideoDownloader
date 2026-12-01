@@ -1,0 +1,112 @@
+# 更新日志
+
+本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)，版本号同步维护于
+[package.json](package.json) 与 [manifest.json](manifest.json)。
+后续版本按日期倒序记录。
+
+## [0.2.6] - 2026-12-01
+
+HLS 兼容性加固：把已支持的能力边界显式化，并补齐自动化验收与 CI。
+
+### 新增
+
+- 跨封装器测试样本 s9：GPAC/MP4Box（非 FFmpeg 打包器）封装的 CENC fMP4，
+  验证下载端解密对「单 `moof` 双 `traf`」布局的兼容性（V0.2.6-D）。
+- 浏览器播放自检工具 `e2e/media/playback-browser.mjs`：用系统 Chrome / Edge
+  实测产物可正常解码播放（以 `playing` 事件判定），结果可写回播放记录。
+- `npm run verify` 聚合校验（类型检查 + 单元测试 + 构建），并接入 GitHub Actions
+  轻量 CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)，push 到 `main` 与 PR 触发）（V0.2.6-E）。
+
+### 变更
+
+- **CENC 解密边界显式化（V0.2.6-A）**：`trun.data_offset` 按有符号 int32 解析；
+  明确拒绝 `base_data_offset` 定位、constant IV（`per_sample_iv_size = 0`）与非首个
+  sample description；样本越出 `mdat` 时明确报错。以上场景由「静默产出损坏文件」
+  改为「明确失败」。
+- **媒体验证判定收紧（V0.2.6-B）**：比对帧率 / 采样率 / 声道数，时长容差收紧为
+  `max(0.3s, 3%)`。
+- **跨播放器验收（V0.2.6-C）**：产物另存为真实文件名，VLC / Chrome / Edge / PotPlayer
+  四端实测，9 组样本结论一致。
+
+### 文档
+
+- README 增补 V0.2.6 兼容性加固小节、CI 徽章与开发命令。
+- `e2e/media/README.md` 补充浏览器播放自检（Chrome / Edge）说明与验收对照。
+
+## [0.2.5] - 2026-11-30
+
+HLS 加密解密、独立音轨复用，以及基于 IndexedDB 的持久化与任务恢复。
+
+### 新增
+
+- EXT-X-KEY / AES-128 整段分片解密（AES-128-CBC + PKCS7），密钥按 URI 拉取（V0.2.5-B）。
+- SAMPLE-AES-CTR（CENC / AES-128-CTR）逐样本解密：解析 init 段 `sinf/tenc` 与分片
+  `senc`/`trun`，还原加密样本（V0.2.5-B / D3-F）。
+- EXT-X-MEDIA:TYPE=AUDIO 独立音轨识别与同步下载，音轨单独导出为 `<name>.audio.m4a`（V0.2.5-A / C）。
+- fMP4 音视频复用（remux）为单一 MP4（V0.2.5-C）。
+- 分片持久化失败时任务转入 `failed` 并保留断点，可重试（V0.2.5-D1）。
+- IndexedDB 作为任务状态唯一事实来源，跨浏览器重启恢复任务（`downloading` / `queued` → `paused`）（V0.2.5-D2）。
+- 全局下载任务列表：不依赖当前 Tab ID，浏览器重启后原 Tab 变化仍可继续 / 取消 / 合并 / 导出（V0.2.5-D2.1）。
+- 恢复完整性校验：逐轨检查初始化段（EXT-X-MAP）存在且与计划一致、媒体分片索引连续（V0.2.5-D2.1 / D2.2）。
+- 真实 HLS 媒体测试集 `e2e/media/`：9 组真实样本（TS / fMP4 / 独立音轨 / AES-128 / SAMPLE-AES-CTR）
+  与下载 → 合并 → 导出 → 媒体校验、异常恢复、人工播放的端到端验收（V0.2.5-D3）。
+
+### 修复
+
+- fMP4 复用音轨时修正 `sidx` / `elst` 时基缺陷。
+
+## [0.2.4] - 2026-11-29
+
+分片持久化与合并导出。
+
+### 新增
+
+- 分片增量持久化到 IndexedDB（DB `video-downloader-hls` v2），落库后释放内存分片（V0.2.4-A）。
+- TS 拼接合并 / fMP4 组合合并（初始化段先行）（V0.2.4-B）。
+- 合并产物导出到下载目录 `VideoDownloader/`（TS → `.ts`，fMP4 视频 → `.mp4`）（V0.2.4-C）。
+- 容器完整性校验：TS 校验同步字节 `0x47`，fMP4 校验 `ftyp` box。
+- 导出失败可重试保存。
+
+## [0.2.3] - 2026-11-29
+
+HLS 分片下载。
+
+### 新增
+
+- TS 分片下载（V0.2.3-A）。
+- fMP4 分片下载（初始化段 + 媒体分片）（V0.2.3-B）。
+- BYTERANGE：发送 Range 请求，服务器忽略时本地裁剪兜底。
+- 并发下载（默认 4）与失败重试（默认 3 次，线性退避）（V0.2.3-C）。
+- 暂停 / 继续 / 取消与失败恢复（只补下未完成分片）。
+- 下载在 Offscreen Document 中执行，避免 Service Worker 空闲挂起导致中断。
+
+## [0.2.2] - 2026-11-29
+
+清晰度选择与分片列表。
+
+### 新增
+
+- Master Playlist 清晰度列表与自动选择（最高码率，跳过 I-Frame-only 变体）（V0.2.2-A）。
+- 按选中的 Variant 获取子播放列表（V0.2.2-B）。
+- 展示分片序号 / 时长 / URI，以及加密信息（EXT-X-KEY）、初始化段（EXT-X-MAP）与字节范围（EXT-X-BYTERANGE）（V0.2.2-C）。
+
+## [0.2.1] - 2026-11-28
+
+HLS 播放列表解析。
+
+### 新增
+
+- M3U8 获取、解析与按 Tab 缓存（V0.2.1-A / B）。
+- Master / Media Playlist 区分，解析 EXTINF / EXT-X-TARGETDURATION / MEDIA-SEQUENCE / ENDLIST。
+- Popup 展示 HLS 解析结果（V0.2.1-C）。
+
+## [0.1.1] - 2026-11-27
+
+初始版本：MP4 / WebM 直链检测与下载。
+
+### 新增
+
+- 检测 `video` 标签与 Performance API 资源，识别 MP4 / WebM / HLS / DASH 类型并去重。
+- 多检测来源合并、分辨率 / 时长识别、按 Tab 隔离资源、SPA 页面切换处理。
+- Content Script 实时上报、Popup 实时更新。
+- `chrome.downloads` 直链下载（MP4 / WebM）。
