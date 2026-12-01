@@ -207,6 +207,9 @@ node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
 - 产物：`e2e/artifacts/playback/<样本>/<导出名>`（**不入库**），
 - 记录：`reports/playback.json`（机器可读，含待填 `results`）与 `reports/playback.md`。
 
+重跑会**保留 `reports/playback.json` 中已填写的人工结果**（按样本 id 合并），
+便于新增样本（如 s8 SAMPLE-AES-CTR）或修正产物时不清空既有结论。
+
 用 VLC / Chrome / Edge 播放产物后，把结论填入 `reports/playback.json` 每个记录的
 `results`（`vlc` / `chrome` / `edge`，取值 `通过` / `失败` / `未测`）与 `notes`，
 再运行归档脚本并入汇总。脚本**只做辅助、不做断言**。
@@ -262,4 +265,4 @@ node e2e/media/archive.mjs
 | D3-B：真实媒体主干闭环 | `e2e.mjs` 覆盖 s1 / s2，下载→合并→导出→媒体校验 10/10 通过 |
 | D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s8（含独立音轨、AES-128、`EXT-X-BYTERANGE`、SAMPLE-AES-CTR/CENC），下载→合并→导出→媒体校验 41/41 通过 |
 | D3-D：异常与恢复闭环 | `e2e-recovery.mjs` 覆盖 R1–R4（瞬时失败重试 / 超时重试 / 失败后手动续传 / 浏览器重启恢复），11/11 通过 |
-| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 7 组样本产物供 VLC / Chrome / Edge 人工播放，14/14 产物另存通过 |
+| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 8 组样本产物（含 s8 SAMPLE-AES-CTR）供 VLC / Chrome / Edge 人工播放，16/16 产物另存通过 |

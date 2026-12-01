@@ -2,9 +2,12 @@
 /**
  * V0.2.5-D3-E 人工播放辅助。
  *
- * 复用 D3-B/C 的闭环，把 7 组样本经扩展「下载 → 合并 → 导出」后的产物
+ * 复用 D3-B/C 的闭环，把 8 组样本经扩展「下载 → 合并 → 导出」后的产物
  * **另存为带真实扩展名的文件**到 `e2e/artifacts/playback/<样本>/`，供人工用
  * VLC / Chrome / Edge / PotPlayer 实际播放核验，并产出待填的人工播放记录。
+ *
+ * 重跑时会**保留 `reports/playback.json` 中已填写的人工播放结果**（按样本 id 合并），
+ * 避免因新增样本或修正产物而清空人工结论。
  *
  * Playwright 会接管扩展的下载路径（临时目录里的 GUID 无扩展名文件），
  * 本脚本按内容（ffprobe）区分视频 / 音轨产物，再按扩展侧声明的导出名
@@ -18,7 +21,7 @@
  *   npm run build                 # 产出 dist/
  *
  * 运行：
- *   node e2e/media/playback.mjs                       # 全部 7 组样本
+ *   node e2e/media/playback.mjs                       # 全部 8 组样本
  *   node e2e/media/playback.mjs msedge                # 系统 Microsoft Edge
  *   node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
  *
@@ -67,6 +70,7 @@ const SAMPLES = [
   { id: "s5-ts-aes", audioMode: "in-band", videoExt: "ts" },
   { id: "s6-fmp4-aes", audioMode: "in-band", videoExt: "mp4" },
   { id: "s7-fmp4-byterange", audioMode: "in-band", videoExt: "mp4" },
+  { id: "s8-fmp4-cenc", audioMode: "in-band", videoExt: "mp4" },
 ];
 
 // ---------- 参数解析 ----------
@@ -232,11 +236,44 @@ function safeName(name, fallback) {
   return base.replace(/[\\/:*?"<>|]/g, "_");
 }
 
+/**
+ * 读取既有 `reports/playback.json` 中已填写的人工播放结果，按样本 id 索引。
+ * 用于重跑时保留人工结论（新增样本或修正产物不应清空已填结果）。
+ */
+function loadPreviousResults() {
+  const file = path.join(REPORTS, "playback.json");
+  const map = new Map();
+  if (!fs.existsSync(file)) return map;
+
+  try {
+    const prev = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const r of prev.records ?? []) {
+      if (!r?.id) continue;
+      map.set(r.id, {
+        results: {
+          vlc: r.results?.vlc ?? "",
+          chrome: r.results?.chrome ?? "",
+          edge: r.results?.edge ?? "",
+          potplayer: r.results?.potplayer ?? "",
+        },
+        notes: r.notes ?? "",
+      });
+    }
+  } catch (error) {
+    console.warn(`读取既有 ${path.basename(file)} 失败，人工结果将被重建：${String(error)}`);
+  }
+
+  return map;
+}
+
 // ---------- 主流程 ----------
 
 const { check, finish, results } = createChecker();
 fs.mkdirSync(PLAYBACK, { recursive: true });
 fs.mkdirSync(REPORTS, { recursive: true });
+
+// 既有的人工播放结果（按样本 id），重跑时保留
+const previousResults = loadPreviousResults();
 
 console.log("--- 启动服务 ---");
 
@@ -281,6 +318,8 @@ try {
     const outDir = path.join(PLAYBACK, sample.id);
     fs.mkdirSync(outDir, { recursive: true });
 
+    const prev = previousResults.get(sample.id);
+
     const record = {
       id: sample.id,
       title: entry.title,
@@ -293,8 +332,13 @@ try {
             ?.playlist ?? null,
       },
       outputs: { video: null, audio: null },
-      results: { vlc: "", chrome: "", edge: "", potplayer: "" },
-      notes: "",
+      results: {
+        vlc: prev?.results.vlc ?? "",
+        chrome: prev?.results.chrome ?? "",
+        edge: prev?.results.edge ?? "",
+        potplayer: prev?.results.potplayer ?? "",
+      },
+      notes: prev?.notes ?? "",
     };
 
     // 每个样本独立：清零服务器计数、清空下载历史
