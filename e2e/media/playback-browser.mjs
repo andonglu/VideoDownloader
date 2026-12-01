@@ -7,9 +7,9 @@
  * 判定是否**真正解码播放**（而不仅是 200 响应）。
  *
  * 判定：
- *   - 可播（`playing` 事件触发）        → `通过`
- *   - 不可播且为 MPEG-TS（`.ts`）产物    → `不适用`（Chromium 内核无 MPEG-TS 解复用器）
- *   - 其它不可播                        → `失败`
+ *   - `playing` 且 `currentTime` 在观测窗口内实际推进 → `通过`
+ *   - 不可播且为 MPEG-TS（`.ts`）产物                → `不适用`（Chromium 内核无 MPEG-TS 解复用器）
+ *   - 其余（含 `playing` 但 `currentTime` 未推进）    → `失败`
  *
  * 运行：
  *   node e2e/media/playback-browser.mjs                  # Chrome + Edge
@@ -168,6 +168,11 @@ function verdictOf(item, playable) {
   return "失败";
 }
 
+// 观测窗口：`playing` 后等待此时长，再看 currentTime 是否推进（毫秒）
+const ADVANCE_WINDOW_MS = 1000;
+// 判定「推进」的最小位移（秒），避免把几乎不动误判为推进
+const ADVANCE_MIN_SEC = 0.1;
+
 async function testItem(page, item, index) {
   const isAudio = item.role === "audio";
   const tag = isAudio ? "audio" : "video";
@@ -178,31 +183,58 @@ async function testItem(page, item, index) {
   await page.goto(url, { waitUntil: "load" });
 
   return page.evaluate(
-    () =>
+    ([windowMs, minSec]) =>
       new Promise((resolve) => {
         const start = Date.now();
+        const snapshot = (extra) => {
+          const m = document.getElementById("m");
+          return {
+            readyState: m?.readyState ?? -1,
+            duration:
+              m && Number.isFinite(m.duration) ? +m.duration.toFixed(3) : null,
+            width: m?.videoWidth ?? 0,
+            height: m?.videoHeight ?? 0,
+            currentTime: m ? +m.currentTime.toFixed(3) : null,
+            errorCode: m?.error?.code ?? null,
+            errorMessage: m?.error?.message ?? "",
+            playError: window.__playErr ?? null,
+            elapsedMs: Date.now() - start,
+            ...extra,
+          };
+        };
+
         const tick = () => {
           const m = document.getElementById("m");
           const ev = window.__events || [];
-          if (ev.includes("playing") || ev.includes("error") || Date.now() - start > 10000) {
-            resolve({
-              events: ev,
-              readyState: m?.readyState ?? -1,
-              duration: m && Number.isFinite(m.duration) ? +m.duration.toFixed(3) : null,
-              width: m?.videoWidth ?? 0,
-              height: m?.videoHeight ?? 0,
-              currentTime: m ? +m.currentTime.toFixed(3) : null,
-              errorCode: m?.error?.code ?? null,
-              errorMessage: m?.error?.message ?? "",
-              playError: window.__playErr ?? null,
-              elapsedMs: Date.now() - start,
-            });
-          } else {
-            setTimeout(tick, 250);
+
+          if (ev.includes("error") || Date.now() - start > 10000) {
+            resolve(snapshot({ events: ev, advanced: false, advanceDelta: 0 }));
+            return;
           }
+
+          // 进入播放态：记 t1，等待观测窗口后再取 t2，据位移判断是否真正推进
+          if (ev.includes("playing")) {
+            const t1 = m ? m.currentTime : 0;
+            setTimeout(() => {
+              const t2 = m ? m.currentTime : 0;
+              const delta = +(t2 - t1).toFixed(3);
+              resolve(
+                snapshot({
+                  events: window.__events || [],
+                  advanced: delta > minSec,
+                  advanceDelta: delta,
+                })
+              );
+            }, windowMs);
+            return;
+          }
+
+          setTimeout(tick, 250);
         };
+
         tick();
-      })
+      }),
+    [ADVANCE_WINDOW_MS, ADVANCE_MIN_SEC]
   );
 }
 
@@ -227,14 +259,17 @@ for (const name of browsers) {
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const r = await testItem(page, item, i);
-    const playable = r.events.includes("playing");
+    const played = r.events.includes("playing");
+    const playable = played && r.advanced === true;
     const verdict = verdictOf(item, playable);
-    entry.items.push({ ...item, playable, verdict, ...r });
+    entry.items.push({ ...item, played, playable, verdict, ...r });
     console.log(
       `  [${verdict}] ${item.id} ${item.name} ${
         playable
-          ? `dur=${r.duration}s ${r.width}x${r.height}`
-          : r.errorMessage || r.playError || "无事件"
+          ? `dur=${r.duration}s ${r.width}x${r.height} Δ=${r.advanceDelta}s`
+          : played
+            ? "playing 但 currentTime 未推进"
+            : r.errorMessage || r.playError || "无事件"
       }`
     );
   }
@@ -257,7 +292,7 @@ await new Promise((r) => server.close(r));
 
 const generatedAt = new Date().toISOString();
 const report = {
-  stage: "V0.2.6-E",
+  stage: "V0.2.6.1-C",
   kind: "playback-browser",
   generatedAt,
   browsers,
@@ -284,7 +319,7 @@ const md = [
   "# D3-E 浏览器播放自检（Chrome / Edge）",
   "",
   `- 生成时间：${generatedAt}`,
-  "- 方式：经本地 HTTP 逐个加载产物并调用 `play()`，以是否触发 `playing` 判定",
+  "- 方式：经本地 HTTP 逐个加载产物并调用 `play()`，以 `playing` 且 `currentTime` 在观测窗口内实际推进判定",
   "",
   "> 取值：`通过` / `失败` / `不适用`（Chromium 内核不支持 MPEG-TS）。",
   "> 用 `--write` 可把结果合并进 `reports/playback.json` 的 `chrome` / `edge` 字段。",
@@ -306,13 +341,15 @@ const md = [
     return [
       `### ${b}`,
       "",
-      "| 样本 | 产物 | 角色 | 结果 | 时长 | 分辨率 | 事件 | 错误 |",
-      "| --- | --- | --- | --- | --- | --- | --- | --- |",
+      "| 样本 | 产物 | 角色 | 结果 | 时长 | 分辨率 | 推进 | Δ (s) | 事件 | 错误 |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
       ...e.items.map(
         (it) =>
           `| ${it.id} | \`${it.name}\` | ${it.role} | ${it.verdict} | ${
             it.duration ?? "-"
           } | ${it.width ? `${it.width}x${it.height}` : "-"} | ${
+            it.advanced ? "是" : "否"
+          } | ${it.advanceDelta ?? "-"} | ${
             it.events.join(",") || "-"
           } | ${it.errorMessage || it.playError || ""} |`
       ),

@@ -245,14 +245,16 @@ node e2e/media/playback-browser.mjs --write            # 结果写回 reports/pl
 ```
 
 自动完成「用 Chrome / Edge 播放产物」这一步：读取 `reports/playback.json` 中另存的产物，
-经本地 HTTP 逐个加载并调用 `play()`，以是否触发 `playing` 事件判定**真正解码播放**
-（而不仅是返回 200）。判定：
+经本地 HTTP 逐个加载并调用 `play()`，判定**是否真正解码播放**（而不仅是返回 200）。
+判定口径为 **`playing` 事件触发且 `currentTime` 在观测窗口（1s）内实际推进**：
 
-- 可播 → `通过`；
+- `playing` 且 `currentTime` 推进（位移 > 0.1s）→ `通过`；
 - 不可播且为 MPEG-TS（`.ts`）→ `不适用`（Chromium 内核无 MPEG-TS 解复用器，需 VLC/PotPlayer）；
-- 其它不可播 → `失败`。
+- 其余（含 `playing` 但 `currentTime` 未推进的「卡住」情形）→ `失败`。
 
-结果写入 `reports/playback-browser.{json,md}`（含逐产物时长 / 分辨率 / 事件 / 错误）；
+仅触发 `playing` 而时间轴未前进（解码后无法播放）会判为 `失败`，避免「能触发事件」被误当成「能播放」。
+
+结果写入 `reports/playback-browser.{json,md}`（含逐产物时长 / 分辨率 / 推进位移 / 事件 / 错误）；
 `--write` 会把结果合并进 `reports/playback.json` 的 `chrome` / `edge` 字段。
 未安装的浏览器会自动跳过。**仍属辅助**：VLC / PotPlayer 等桌面播放器仍由人工完成。
 
