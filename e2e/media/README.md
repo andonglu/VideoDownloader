@@ -8,7 +8,7 @@ FFmpeg / ffprobe 仅作开发与测试验证工具，**不进入扩展运行时�
 
 > 本目录脚本已在根 `package.json` 封装为 `npm run e2e:media*` 命令
 > （`e2e:media:generate` / `e2e:media:verify` / `e2e:media` / `e2e:media:recovery` /
-> `e2e:media:playback` / `e2e:media:archive`），详见根
+> `e2e:media:playback` / `e2e:media:playback:browser` / `e2e:media:archive`），详见根
 > [README](../../README.md) 的「开发」一节。
 
 ## 1. 目录结构
@@ -21,6 +21,7 @@ e2e/media/
   e2e.mjs             端到端主干闭环（真实素材 → 扩展下载 → 合并 → 导出 → 媒体校验）
   e2e-recovery.mjs    异常与恢复闭环（故障注入 → 重试 / 超时 / 续传 / 重启恢复）
   playback.mjs        人工播放辅助（产物另存为真实文件名 + 待填播放记录）
+  playback-browser.mjs 浏览器播放自检（Chrome / Edge 实测产物可播，可写回 playback.json）
   archive.mjs         验收报告归档（汇总 reports/ 为 reports-summary.md，入库）
   manifest.json       样本清单：编码参数、媒体属性、每个文件 SHA256（入库）
   README.md           本文档
@@ -226,10 +227,30 @@ node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
 便于新增样本（如 s8 / s9 SAMPLE-AES-CTR）或修正产物时不清空既有结论。
 
 用 VLC / Chrome / Edge 播放产物后，把结论填入 `reports/playback.json` 每个记录的
-`results`（`vlc` / `chrome` / `edge`，取值 `通过` / `失败` / `未测`）与 `notes`，
+`results`（`vlc` / `chrome` / `edge`，取值 `通过` / `失败` / `不适用` / `未测`）与 `notes`，
 再运行归档脚本并入汇总。脚本**只做辅助、不做断言**。
 
-### 9.2 报告归档
+### 9.2 浏览器播放自检（Chrome / Edge）
+
+```
+node e2e/media/playback-browser.mjs                    # Chrome + Edge
+node e2e/media/playback-browser.mjs --browser chrome   # 只测 Chrome
+node e2e/media/playback-browser.mjs --write            # 结果写回 reports/playback.json
+```
+
+自动完成「用 Chrome / Edge 播放产物」这一步：读取 `reports/playback.json` 中另存的产物，
+经本地 HTTP 逐个加载并调用 `play()`，以是否触发 `playing` 事件判定**真正解码播放**
+（而不仅是返回 200）。判定：
+
+- 可播 → `通过`；
+- 不可播且为 MPEG-TS（`.ts`）→ `不适用`（Chromium 内核无 MPEG-TS 解复用器，需 VLC/PotPlayer）；
+- 其它不可播 → `失败`。
+
+结果写入 `reports/playback-browser.{json,md}`（含逐产物时长 / 分辨率 / 事件 / 错误）；
+`--write` 会把结果合并进 `reports/playback.json` 的 `chrome` / `edge` 字段。
+未安装的浏览器会自动跳过。**仍属辅助**：VLC / PotPlayer 等桌面播放器仍由人工完成。
+
+### 9.3 报告归档
 
 ```
 node e2e/media/archive.mjs
@@ -240,7 +261,8 @@ node e2e/media/archive.mjs
 含结论摘要、各阶段明细、人工播放结果与「遗留项汇总」。缺失的报告标注「未生成」，
 可只归档已有部分。
 
-> 人工播放记录由人工填写；其余阶段均为自动化结果。
+> 人工播放记录中的 `vlc` / `potplayer` 由人工填写，`chrome` / `edge` 可由
+> `playback-browser.mjs` 自动实测；其余阶段均为自动化结果。
 
 ## 10. 已知差异与限制
 
@@ -253,9 +275,10 @@ node e2e/media/archive.mjs
 3. **s3 / s4 的 master 中音频会多出一条 STREAM-INF**：FFmpeg 除 `EXT-X-MEDIA` 音轨外，
    还会把音频单独列为一条带宽更低的变体。自动选择仍会取视频变体
    （`pickAutoVariant` 取最高带宽），但该条目会出现在可选列表里。
-4. **人工播放结果**（VLC / Chrome / Edge）由人工完成：`playback.mjs` 另存产物并生成
-   待填记录，人工按 [report-template.md](./report-template.md) 的「八、人工播放结果」
-   填写，再经 `archive.mjs` 并入汇总。
+4. **人工播放结果**：`playback.mjs` 另存产物并生成待填记录；`chrome` / `edge` 两列可由
+   `playback-browser.mjs --write` 自动实测填写，`vlc` / `potplayer` 仍需人工（按
+   [report-template.md](./report-template.md) 的「八、人工播放结果」），再经
+   `archive.mjs` 并入汇总。
 5. **Playwright 会接管下载路径**：`chrome.downloads.search()` 返回的产物绝对路径落在
    Playwright 的临时产物目录（文件名是 GUID、无扩展名），而非 `VideoDownloader/index.ts`。
    扩展侧的实际导出名以卡片 `data-export-filename` 为准；ffprobe 按内容识别格式，
@@ -286,4 +309,4 @@ node e2e/media/archive.mjs
 | D3-B：真实媒体主干闭环 | `e2e.mjs` 覆盖 s1 / s2，下载→合并→导出→媒体校验 10/10 通过 |
 | D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s9（含独立音轨、AES-128、`EXT-X-BYTERANGE`、SAMPLE-AES-CTR/CENC、跨封装器 GPAC/MP4Box），下载→合并→导出→媒体校验 46/46 通过 |
 | D3-D：异常与恢复闭环 | `e2e-recovery.mjs` 覆盖 R1–R4（瞬时失败重试 / 超时重试 / 失败后手动续传 / 浏览器重启恢复），11/11 通过 |
-| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 9 组样本产物（含 s8 / s9 SAMPLE-AES-CTR）供 VLC / Chrome / Edge 人工播放，18/18 产物另存通过 |
+| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 9 组样本产物（含 s8 / s9 SAMPLE-AES-CTR）供 VLC / Chrome / Edge 人工播放，18/18 产物另存通过；`playback-browser.mjs` 实测 Chrome / Edge 对 6 组 fMP4 产物（含 s8 / s9 CENC）可正常解码播放，4 组 MPEG-TS 标注「不适用」 |

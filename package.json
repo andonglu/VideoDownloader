@@ -16,6 +16,7 @@
     "e2e:media": "node e2e/media/e2e.mjs",
     "e2e:media:recovery": "node e2e/media/e2e-recovery.mjs",
     "e2e:media:playback": "node e2e/media/playback.mjs",
+    "e2e:media:playback:browser": "node e2e/media/playback-browser.mjs",
     "e2e:media:archive": "node e2e/media/archive.mjs"
   },
   "dependencies": {

@@ -1,6 +1,6 @@
 # V0.2.5-D3 真实 HLS 媒体兼容性验收报告（归档）
 
-- 归档时间：2026-12-01T01:40:15.614Z
+- 归档时间：2026-12-01T02:02:46.837Z
 - 扩展版本：V0.2.5
 - 数据来源：`e2e/media/reports/`（原始报告与产物不入库，本汇总入库）
 - 生成方式：`node e2e/media/archive.mjs`
@@ -13,7 +13,7 @@
 | D3-A | 源 / 产物对比（工具抽查） | 见第二节（2 份） | 2026-11-30T08:08:50.978Z |
 | D3-B/C | 全形态端到端闭环 | 46/46 通过 | 2026-12-01T01:39:44.646Z |
 | D3-D | 异常与恢复 | 11/11 通过 | 2026-11-30T09:13:13.252Z |
-| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | 7/9 已测 | 2026-12-01T01:40:11.654Z |
+| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | 9/9 已测 | 2026-12-01T01:40:11.654Z |
 
 ## 一、D3-A 样本自检
 
@@ -113,16 +113,16 @@
 
 | 样本 | 产物 | VLC | Chrome | Edge | PotPlayer | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| s1-ts | `index.ts` | 未测 | 未测 | 未测 | 通过 |  |
-| s2-fmp4 | `index.mp4` | 未测 | 未测 | 未测 | 通过 |  |
-| s3-fmp4-audio | `master.mp4` | 未测 | 未测 | 未测 | 通过 |  |
-| s4-ts-audio | `master.ts` | 未测 | 未测 | 未测 | 通过 |  |
-| s4-ts-audio | `master.audio.ts`（音轨） | 未测 | 未测 | 未测 | 通过 | |
-| s5-ts-aes | `index.ts` | 未测 | 未测 | 未测 | 通过 |  |
-| s6-fmp4-aes | `index.mp4` | 未测 | 未测 | 未测 | 通过 |  |
-| s7-fmp4-byterange | `index.mp4` | 未测 | 未测 | 未测 | 通过 |  |
-| s8-fmp4-cenc | `index.mp4` | 未测 | 未测 | 未测 | 未测 |  |
-| s9-fmp4-cenc-gpac | `index.mp4` | 未测 | 未测 | 未测 | 未测 |  |
+| s1-ts | `index.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s2-fmp4 | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
+| s3-fmp4-audio | `master.mp4` | 未测 | 通过 | 通过 | 通过 |  |
+| s4-ts-audio | `master.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s4-ts-audio | `master.audio.ts`（音轨） | 未测 | 不适用 | 不适用 | 通过 | |
+| s5-ts-aes | `index.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s6-fmp4-aes | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
+| s7-fmp4-byterange | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
+| s8-fmp4-cenc | `index.mp4` | 未测 | 通过 | 通过 | 未测 |  |
+| s9-fmp4-cenc-gpac | `index.mp4` | 未测 | 通过 | 通过 | 未测 |  |
 
 ## 六、遗留项汇总
 
