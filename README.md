@@ -9,9 +9,9 @@ Manifest V3 浏览器视频下载扩展。
 
 ## 当前版本
 
-V0.2.6 —— 在 V0.2.5 的 HLS 分片下载、合并导出、加密解密、fMP4 复用与
-跨浏览器重启任务恢复之上做兼容性加固：CENC 解密边界显式化、
-媒体验证判定收紧、跨播放器 / 跨封装器验收，并补齐测试自动化与 CI。
+V0.2.6.1 —— 在 V0.2.6 的 HLS 兼容性加固之上做判定口径与工程化完善：
+CENC 子样本边界加固、媒体验证三态统计口径修正、浏览器播放自检加入
+currentTime 实际推进判定、CI / 素材生成器 / 归档完善。
 更新历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 功能
@@ -186,25 +186,56 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
 - V0.2.6.1：CENC 定位与子样本边界加固、三态统计口径修正、
   浏览器播放自检加入 currentTime 实际推进判定、CI / 素材生成器 / 归档完善。
 
-### V0.3（规划中）
+### V0.3（规划中，已经过评审）
 
-- **V0.3.1 DASH 下载**（优先）：DASH 本质是 fMP4 + XML 清单，
-  CENC 解密与 remux 合并管线可直接复用。
-  - A：MPD 解析器（Period / AdaptationSet / Representation，
-    SegmentList / SegmentTemplate / SegmentTimeline / SegmentBase）
-  - B：清晰度选择与分片列表生成（复用 V0.2.2 选择器模式）
-  - C：分片下载（复用 V0.2.3 并发 / 重试 / BYTERANGE；
-    Initialization Segment 对应 EXT-X-MAP 处理）
-  - D：合并导出（fMP4 走 V0.2.5 remux；加密流复用 CENC 逐样本解密）
-  - E：真实样本端到端（GPAC/MP4Box 测试集 + ffprobe 校验 + 多播放器验收）
-- **V0.3.2 HLS 直播录制**：直播 playlist 无 ENDLIST、滚动窗口，
-  下载管线需新增增量枚举能力。
-  - A：直播识别（`endList=false` 标记「直播中」，明确拒绝点播式导出）
-  - B：滑动窗口枚举（按 MEDIA-SEQUENCE 增量拉取、去重、定时刷新）
-  - C：边下边录（分片持续落 IndexedDB，手动停止后导出；断流 / 重试策略）
-  - D：本地直播夹具端到端（循环生成分片的模拟直播源，验证产物可播）
-- **V0.3.3 上架 v1.0**：权限最小化审查与隐私声明、商店图标 / 截图 / 文案、
-  Chrome Web Store 与 Edge 加载项商店双上架、版本号提至 1.0.0。
+- **V0.3.1 DASH VOD 下载（第一优先级）**
 
-待决策：Apple SAMPLE-AES（cbcs 模式）实现与否 —— 网页端加密流以 cenc 为主，
-cbcs 多见于 Apple 生态，建议排到 DASH 之后评估。
+  DASH 是基于 MPD 清单的流媒体传输体系，常见媒体容器为 fMP4，
+  但分片寻址与 HLS 差异明显，不能简单视为「fMP4 + XML」。
+  CENC 解密、IndexedDB 持久化与 remux 合并管线可部分复用；
+  但密钥获取与加密兼容性不等于 HLS 的既有支持，分两步走：
+  先明文跑通全链路，再验证非 DRM 且可合法取得密钥的 CENC 素材。
+
+  - 首期范围：静态 MPD（VOD）、单 Period、fMP4，
+    SegmentTemplate + SegmentTimeline + SegmentList、视频 / 音频分轨下载、
+    清晰度与音轨选择、明文合并导出
+  - 暂不支持：动态 MPD（直播）、多 Period、SegmentBase / sidx、
+    WebM 容器、DRM（Widevine / PlayReady）、未验证的 CENC 变体
+  - 阶段拆分：A MPD 解析器 → B 清晰度选择与分片列表 →
+    C 分片下载（复用并发 / 重试）→ D 合并导出（复用 remux）→
+    E 真实样本端到端（GPAC/MP4Box 测试集 + ffprobe + 多播放器验收）
+- **V0.3.2 HLS 直播录制**
+
+  直播 playlist 无 ENDLIST、滚动窗口，需新增增量枚举能力。三个设计要点：
+  区分播放列表类型（VOD / EVENT / LIVE / 未明确，不只看 ENDLIST）；
+  分片身份不只看 URL（结合播放列表地址、Media Sequence、
+  Discontinuity Sequence、轨道信息去重）；
+  继承 V0.2.5 持久化并记录录制状态（最近 Media Sequence、已下分片、
+  密钥与初始化段状态、起止时间），保证浏览器崩溃后可续录。
+  明确不做 LL-HLS。
+
+  - 阶段拆分：A 动态播放列表识别与状态机 → B 分片增量枚举与去重 →
+    C 连续下载与分片持久化 → D 暂停 / 停止 / 断流重试 / 崩溃恢复
+    （核心能力，非附加）→ E 模拟直播端到端 → F 真实直播样本
+- **V0.3.3 下载管理器完善**
+
+  DASH 与直播加入后任务种类明显增多：多任务队列与优先级、
+  下载速度 / 剩余时间 / 分片进度展示、历史记录与重新导出、
+  磁盘空间监控、异常恢复。轻量实现即可，避免过度设计。
+- **V0.3.4 发布准备（v1.0）**
+
+  权限最小化审查（重点核查宽泛的 host_permissions）、
+  隐私声明（无数据收集）、Chrome / Edge 双端安装包实测、
+  商店材料（图标 / 截图 / 文案 / 隐私政策）、商店提交与回滚方案。
+  发布条件：商店审核通过 + 核心功能验收 + 稳定性测试完成。
+
+### 暂缓清单
+
+| 方向 | 决策 | 原因 |
+|---|---|---|
+| Apple SAMPLE-AES（cbcs） | 暂缓，独立评估 | 网页端加密流以 cenc 为主 |
+| DRM 解密 | 不做 | 不绕过 DRM 或访问控制 |
+| LL-HLS | 暂缓 | 先做好传统直播录制 |
+| DASH 动态直播 | 暂缓 | 先把静态 MPD 做稳定 |
+| WebM DASH | 暂缓 | 先聚焦 fMP4 |
+| 视频格式转码 | 暂缓 | 浏览器端资源与架构复杂度高 |
