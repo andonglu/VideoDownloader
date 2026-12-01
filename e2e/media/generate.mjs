@@ -3,8 +3,11 @@
  * V0.2.5-D3-A 真实 HLS 测试素材生成。
  *
  * 用 FFmpeg 从 lavfi（testsrc2 + sine）生成**真实可解码**的 H.264 + AAC
- * HLS 素材，覆盖任务书要求的 8 种形态。素材不进入 git（见 .gitignore），
+ * HLS 素材，覆盖任务书要求的 9 种形态。素材不进入 git（见 .gitignore），
  * 生成的 manifest.json 记录每个样本的编码参数、时长与全部文件 SHA256。
+ *
+ * s9 另需 GPAC/MP4Box（非 FFmpeg 封装器）完成加密与分片；可通过 PATH 或
+ * 环境变量 MP4BOX 指定其可执行文件。
  *
  * 用法：
  *   node e2e/media/generate.mjs            # 已存在则跳过
@@ -53,6 +56,16 @@ const HLS_COMMON = [
 const KEY_HEX = "000102030405060708090a0b0c0d0e0f";
 const IV_HEX = "00000000000000000000000000000001";
 const KID_HEX = "000102030405060708090a0b0c0d0e0f";
+
+// GPAC/MP4Box CryptFile：按 ISO 23001-7 的 `cenc` 方案（AES-128-CTR）加密，
+// 每样本 8 字节 IV（与 s8 的 FFmpeg 产物一致，便于复用同一密钥解密）。
+const GPAC_DRM_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<GPACDRM type="CENC AES-CTR">
+  <CrypTrack IsEncrypted="1" IV_size="8" first_IV="0x0000000000000001">
+    <key KID="0x${KID_HEX}" value="0x${KEY_HEX}"/>
+  </CrypTrack>
+</GPACDRM>
+`;
 
 function inputs() {
   return ["-f", "lavfi", "-i", VIDEO_SRC, "-f", "lavfi", "-i", AUDIO_SRC];
@@ -228,6 +241,29 @@ const SAMPLES = [
     ],
     targets: [{ label: "video+audio", playlist: "index.m3u8" }],
   },
+  {
+    id: "s9-fmp4-cenc-gpac",
+    title: "SAMPLE-AES-CTR 加密 fMP4（CENC，GPAC/MP4Box 封装）",
+    prepare: writeCencKey,
+    // 跨封装器（非 FFmpeg 打包器）兼容性样本：FFmpeg 只负责「编码 + 普通 MP4
+    // 封装」，随后的加密（-crypt）与分片（-dash）全部由 GPAC/MP4Box 完成，
+    // 因此容器布局（tfhd/trun/senc/saiz/saio/sidx/styp）均由 MP4Box 产出。
+    //
+    // 与 s8（FFmpeg `+separate_moof`）的关键差异：MP4Box 把视频与音频写入
+    // **同一个 moof**（两个 traf，各自 data_offset），s9 因此额外覆盖
+    // 「单 moof 多 traf + 各自 data_offset」的样本定位分支，以及
+    // saiz/saio 辅助信息驱动的 senc 解析。
+    gpac: true,
+    args: (dir) => [
+      ...inputs(),
+      ...DURATION,
+      ...VENC,
+      ...AENC,
+      "-f", "mp4",
+      `${dir}/plain.mp4`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  },
 ];
 
 // ---------- 工具函数 ----------
@@ -370,6 +406,121 @@ function cencSplitFmp4(dir) {
   fs.rmSync(source);
 }
 
+/**
+ * 定位 GPAC/MP4Box 可执行文件：优先环境变量 MP4BOX，其次 PATH，
+ * 最后是 GPAC 在各平台的默认安装位置。
+ */
+function resolveMp4box() {
+  const candidates = [
+    process.env.MP4BOX,
+    "MP4Box",
+    "mp4box",
+    "C:/Program Files/GPAC/MP4Box.exe",
+    "C:/Program Files/GPAC/mp4box.exe",
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      execFileSync(candidate, ["-version"], { stdio: "ignore" });
+      return candidate;
+    } catch {
+      // 换下一个候选
+    }
+  }
+
+  throw new Error(
+    "未找到 GPAC/MP4Box：请安装 GPAC 并将 MP4Box 加入 PATH，" +
+      "或用环境变量 MP4BOX 指向其可执行文件"
+  );
+}
+
+function runMp4box(args) {
+  const mp4box = resolveMp4box();
+
+  execFileSync(mp4box, args, {
+    cwd: here,
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+}
+
+/**
+ * 用 GPAC/MP4Box 生成跨封装器的 SAMPLE-AES-CTR（CENC）加密 HLS fMP4。
+ *
+ * MP4Box 不允许 `-crypt` 与 `-dash` 在同一次执行，故分两步：
+ *   1. `-crypt drm.xml`：按 ISO 23001-7 `cenc` 方案逐样本加密，产出单文件
+ *      `encrypted.mp4`（moov 含 encv/enca + sinf/tenc，moof 含 senc/saiz/saio）；
+ *   2. `-dash`：分片为初始化段 `seg_init.mp4` 与媒体分片 `seg_N.m4s`
+ *      （每片一个 moof，含视频/音频两个 traf）。
+ *
+ * 再把 DASH 产物整理成 HLS 形态：重命名初始化段与分片，写 `index.m3u8`
+ * （`EXT-X-MAP` 指向初始化段、`EXT-X-KEY` 声明 SAMPLE-AES-CTR 与 key.bin）。
+ */
+function gpacCencFmp4(dir) {
+  const absDir = path.join(here, dir);
+  const dashDir = path.join(absDir, "dash");
+
+  const drm = path.join(absDir, "drm.xml");
+  fs.writeFileSync(drm, GPAC_DRM_XML);
+
+  const encrypted = path.join(absDir, "encrypted.mp4");
+  const plain = path.join(absDir, "plain.mp4");
+
+  runMp4box(["-crypt", drm, "-out", encrypted, plain]);
+
+  fs.mkdirSync(dashDir, { recursive: true });
+  runMp4box([
+    "-dash", "2000",
+    "-frag", "2000",
+    "-segment-name", "seg_$Number$",
+    "-out", path.join(dashDir, "list.mpd"),
+    encrypted,
+  ]);
+
+  fs.renameSync(
+    path.join(dashDir, "seg_init.mp4"),
+    path.join(absDir, "init.mp4")
+  );
+
+  const segments = fs
+    .readdirSync(dashDir)
+    .filter((name) => /^seg_\d+\.m4s$/.test(name))
+    .sort(
+      (a, b) =>
+        Number(a.match(/\d+/)[0]) - Number(b.match(/\d+/)[0])
+    );
+
+  const perSegment = (DURATION_SEC / segments.length).toFixed(6);
+
+  const lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-TARGETDURATION:2",
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    '#EXT-X-MAP:URI="init.mp4"',
+    `#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="key.bin",KEYID=0x${KID_HEX},KEYFORMAT="identity"`,
+  ];
+
+  segments.forEach((name, index) => {
+    const out = `seg${String(index).padStart(3, "0")}.m4s`;
+    fs.renameSync(path.join(dashDir, name), path.join(absDir, out));
+    lines.push(`#EXTINF:${perSegment},`, out);
+  });
+
+  lines.push("#EXT-X-ENDLIST");
+
+  fs.writeFileSync(
+    path.join(absDir, "index.m3u8"),
+    lines.join("\n") + "\n"
+  );
+
+  // 清理中间产物，只保留 HLS 形态的 init + 分片 + 播放列表 + key
+  fs.rmSync(dashDir, { recursive: true, force: true });
+  fs.rmSync(encrypted, { force: true });
+  fs.rmSync(plain, { force: true });
+  fs.rmSync(drm, { force: true });
+}
+
 function runFfmpeg(args) {
   execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
     cwd: here,
@@ -500,6 +651,7 @@ function main() {
       runFfmpeg(sample.args(dir));
       if (sample.encrypt) encryptFmp4Segments(dir);
       if (sample.cenc) cencSplitFmp4(dir);
+      if (sample.gpac) gpacCencFmp4(dir);
     }
 
     const targets = sample.targets.map((t) => ({

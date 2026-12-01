@@ -2,7 +2,7 @@
 /**
  * V0.2.5-D3-E 人工播放辅助。
  *
- * 复用 D3-B/C 的闭环，把 8 组样本经扩展「下载 → 合并 → 导出」后的产物
+ * 复用 D3-B/C 的闭环，把 9 组样本经扩展「下载 → 合并 → 导出」后的产物
  * **另存为带真实扩展名的文件**到 `e2e/artifacts/playback/<样本>/`，供人工用
  * VLC / Chrome / Edge / PotPlayer 实际播放核验，并产出待填的人工播放记录。
  *
@@ -21,7 +21,7 @@
  *   npm run build                 # 产出 dist/
  *
  * 运行：
- *   node e2e/media/playback.mjs                       # 全部 8 组样本
+ *   node e2e/media/playback.mjs                       # 全部 9 组样本
  *   node e2e/media/playback.mjs msedge                # 系统 Microsoft Edge
  *   node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
  *
@@ -71,6 +71,7 @@ const SAMPLES = [
   { id: "s6-fmp4-aes", audioMode: "in-band", videoExt: "mp4" },
   { id: "s7-fmp4-byterange", audioMode: "in-band", videoExt: "mp4" },
   { id: "s8-fmp4-cenc", audioMode: "in-band", videoExt: "mp4" },
+  { id: "s9-fmp4-cenc-gpac", audioMode: "in-band", videoExt: "mp4" },
 ];
 
 // ---------- 参数解析 ----------

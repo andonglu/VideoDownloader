@@ -10,7 +10,7 @@ FFmpeg / ffprobe 仅作开发与测试验证工具，**不进入扩展运行时�
 
 ```
 e2e/media/
-  generate.mjs        用 FFmpeg 从 lavfi 生成 8 组真实样本（幂等，--force 重建）
+  generate.mjs        用 FFmpeg 从 lavfi 生成 9 组真实样本（幂等，--force 重建；s9 另需 GPAC）
   server.mjs          只读媒体测试服务器（Range / MIME / 计数 / 故障注入 / AES 密钥）
   verify.mjs          ffprobe + ffmpeg 验证工具（样本自检 / 源与产物对比）
   e2e.mjs             端到端主干闭环（真实素材 → 扩展下载 → 合并 → 导出 → 媒体校验）
@@ -29,10 +29,12 @@ e2e/media/
 
 - Node.js 18+（使用 `node:crypto`、`fetch`、顶层 `await`）
 - `ffmpeg` 与 `ffprobe` 在 PATH 中，需包含 `libx264`、`aac` 编码器与 `hls` 封装器
+- （仅 s9 需要）**GPAC/MP4Box**：非 FFmpeg 封装器，用于生成跨封装器 CENC fMP4 样本；
+  可通过 PATH 或环境变量 `MP4BOX` 指定其可执行文件。本阶段实测 `GPAC 26.07`。
 
 本阶段实测环境：`ffmpeg version 9.0.2-full_build-www.gyan.dev`。
 
-## 3. 测试素材（8 组）
+## 3. 测试素材（9 组）
 
 统一编码参数：H.264 High / 640x360 / 25fps / GOP 50，AAC-LC 96k / 48kHz / 2ch，
 时长 6s，目标分片 2s。素材由 FFmpeg lavfi（`testsrc2` + `sine`）合成为**真实可解码**媒体。
@@ -47,12 +49,13 @@ e2e/media/
 | s6-fmp4-aes | H.264 + AAC | fMP4 | AES-128 | `s6-fmp4-aes/index.m3u8` | `.m4s` + `init.mp4` |
 | s7-fmp4-byterange | H.264 + AAC，单文件 | fMP4 | 无 | `s7-fmp4-byterange/index.m3u8` | `media.m4s` + `EXT-X-BYTERANGE` |
 | s8-fmp4-cenc | H.264 + AAC | fMP4 | SAMPLE-AES-CTR（CENC） | `s8-fmp4-cenc/index.m3u8` | `.m4s` + `init.mp4` |
+| s9-fmp4-cenc-gpac | H.264 + AAC | fMP4 | SAMPLE-AES-CTR（CENC，GPAC 封装） | `s9-fmp4-cenc-gpac/index.m3u8` | `.m4s` + `init.mp4` |
 
 要点：
 
 - **独立音轨（s3 / s4）**：用 `-var_stream_map "v:0,agroup:aud a:0,agroup:aud"` 生成，
   master 以 `EXT-X-MEDIA:TYPE=AUDIO` 声明音轨组，视频分片只含视频、音频单独成播放列表。
-- **加密（s5 / s6 / s8）**：key = `000102030405060708090a0b0c0d0e0f`，
+- **加密（s5 / s6 / s8 / s9）**：key = `000102030405060708090a0b0c0d0e0f`，
   IV = `00000000000000000000000000000001`，KID = `000102030405060708090a0b0c0d0e0f`
   （**仅用于本地测试**，明文记录于 `manifest.json` 与样本目录内的 `keyinfo.txt` / `key.bin`）。
   - s5 由 FFmpeg 原生加密（`-hls_key_info_file`），播放列表带显式 IV。
@@ -65,6 +68,12 @@ e2e/media/
     再由 `cencSplitFmp4()` 拆为 `init.mp4` + 每对 `moof+mdat` 一片，播放列表声明
     `EXT-X-KEY:METHOD=SAMPLE-AES-CTR`。与下载端
     [cencDecrypt.ts](../../src/services/cencDecrypt.ts) 的逐样本 AES-128-CTR 解密对应。
+  - s9 与 s8 同为 SAMPLE-AES-CTR（CENC），但**加密与分片全部由 GPAC/MP4Box 完成**
+    （FFmpeg 只负责编码 + 普通 MP4 封装），产物布局因此由**非 FFmpeg 打包器**决定：
+    先 `-crypt` 以 CENC 加密单文件 MP4，再 `-dash` 分片为 `init.mp4` + `segNNN.m4s`
+    （含 `sidx` / `styp` / `saiz` / `saio`）。与 s8（FFmpeg `+separate_moof`）不同，
+    MP4Box 把视频与音频写入**同一个 `moof`**（两个 `traf`、各自 `data_offset`），
+    用于验证[下载端](../../src/services/cencDecrypt.ts)对跨封装器产物的兼容性。
 - **BYTERANGE（s7）**：`-hls_flags single_file`，播放列表用 `EXT-X-BYTERANGE`
   在同一个 `media.m4s` 上分段，`EXT-X-MAP` 也带 BYTERANGE。
 
@@ -118,7 +127,7 @@ node e2e/media/server.mjs [port]      # 默认 8099
 ## 6. 验证工具
 
 ```
-node e2e/media/verify.mjs samples                              # 校验 8 组样本自身
+node e2e/media/verify.mjs samples                              # 校验 9 组样本自身
 node e2e/media/verify.mjs probe <file>                         # 打印单个文件属性
 node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与下载产物
 ```
@@ -139,13 +148,14 @@ node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与
 ## 7. 端到端全形态闭环（D3-B / D3-C）
 
 ```
-node e2e/media/e2e.mjs          # 全部 8 组样本，Playwright 自带 Google Chrome for Testing
+node e2e/media/e2e.mjs          # 全部 9 组样本，Playwright 自带 Google Chrome for Testing
 node e2e/media/e2e.mjs msedge   # 系统 Microsoft Edge
 node e2e/media/e2e.mjs --only s1-ts,s4-ts-audio   # 只跑指定样本
 ```
 
 D3-B 先跑通主干形态（**s1 / s2**），D3-C 扩到全部样本，覆盖独立音轨的复用 / 分别导出、
-AES-128 解密、`EXT-X-BYTERANGE` 与 SAMPLE-AES-CTR（CENC）逐样本解密。`e2e.mjs` 会：
+AES-128 解密、`EXT-X-BYTERANGE`、SAMPLE-AES-CTR（CENC）逐样本解密，以及
+**非 FFmpeg 打包器（GPAC/MP4Box）产物的跨封装器兼容性**（s9）。`e2e.mjs` 会：
 
 1. 启动只读媒体服务（8099）与测试页静态服务（8088），加载 `dist/` 未打包扩展；
 2. 让测试页以 `no-cors` 请求真实播放列表，触发扩展检测并出现在 Popup；
@@ -195,7 +205,7 @@ D3-E 为收尾验收：**报告归档** + **人工播放**。
 ### 9.1 人工播放辅助
 
 ```
-node e2e/media/playback.mjs          # 全部 8 组样本
+node e2e/media/playback.mjs          # 全部 9 组样本
 node e2e/media/playback.mjs msedge   # 系统 Microsoft Edge
 node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
 ```
@@ -208,7 +218,7 @@ node e2e/media/playback.mjs --only s1-ts,s3-fmp4-audio
 - 记录：`reports/playback.json`（机器可读，含待填 `results`）与 `reports/playback.md`。
 
 重跑会**保留 `reports/playback.json` 中已填写的人工结果**（按样本 id 合并），
-便于新增样本（如 s8 SAMPLE-AES-CTR）或修正产物时不清空既有结论。
+便于新增样本（如 s8 / s9 SAMPLE-AES-CTR）或修正产物时不清空既有结论。
 
 用 VLC / Chrome / Edge 播放产物后，把结论填入 `reports/playback.json` 每个记录的
 `results`（`vlc` / `chrome` / `edge`，取值 `通过` / `失败` / `未测`）与 `notes`，
@@ -250,6 +260,12 @@ node e2e/media/archive.mjs
    任何解密器（含 FFmpeg 自身的 `-decryption_key`）都无法还原音频。故 s8 生成时加
    `+separate_moof`，令每轨独立 moof；此后下载端解密与 `ffmpeg -decryption_key`
    均 video / audio 零错误。该限制只影响**素材生成**，不影响下载引擎。
+7. **跨封装器（非 FFmpeg 打包器）产物**（s9，GPAC/MP4Box）：MP4Box `-dash` 会把视频与
+   音频写入**同一个 `moof`（两个 `traf`）**，并输出 `sidx` / `styp` / `saiz` / `saio`
+   等 FFmpeg 产物中不常见的 box。每个 `trun` **带 `data_offset`**、`tfhd` 置
+   `default-base-is-moof`，下载端 [cencDecrypt.ts](../../src/services/cencDecrypt.ts)
+   的「以 moof 起始为基准 + `trun.data_offset`」样本定位逻辑可直接处理，无需改动引擎。
+   s9 用于持续回归该跨封装器兼容性。
 
 ## 11. 验收对照
 
@@ -258,11 +274,11 @@ node e2e/media/archive.mjs
 | 1. 所有样本可通过本地 HTTP 服务访问 | `server.mjs`（`/samples/<相对路径>`） |
 | 2. 所有样本有原始信息与校验记录 | `manifest.json`（媒体属性 + SHA256） |
 | 3. 测试服务器支持 Range | 206 + `Content-Range` + `Accept-Ranges`，非法 Range 416 |
-| 4. ffprobe 能读取原始样本信息 | `verify.mjs samples` 10/10 通过 |
+| 4. ffprobe 能读取原始样本信息 | `verify.mjs samples` 11/11 通过 |
 | 5. 能对下载产物执行自动化媒体检查 | `verify.mjs compare <源> <产物>` |
 | 6. 生成 D3-A 测试说明文档 | 本文档与 `report-template.md` |
 | 7. `npm test` / `typecheck` / `build` 继续通过 | 本目录不参与扩展构建 |
 | D3-B：真实媒体主干闭环 | `e2e.mjs` 覆盖 s1 / s2，下载→合并→导出→媒体校验 10/10 通过 |
-| D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s8（含独立音轨、AES-128、`EXT-X-BYTERANGE`、SAMPLE-AES-CTR/CENC），下载→合并→导出→媒体校验 41/41 通过 |
+| D3-C：全形态扩样闭环 | `e2e.mjs` 覆盖 s1–s9（含独立音轨、AES-128、`EXT-X-BYTERANGE`、SAMPLE-AES-CTR/CENC、跨封装器 GPAC/MP4Box），下载→合并→导出→媒体校验 46/46 通过 |
 | D3-D：异常与恢复闭环 | `e2e-recovery.mjs` 覆盖 R1–R4（瞬时失败重试 / 超时重试 / 失败后手动续传 / 浏览器重启恢复），11/11 通过 |
-| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 8 组样本产物（含 s8 SAMPLE-AES-CTR）供 VLC / Chrome / Edge 人工播放，16/16 产物另存通过 |
+| D3-E：报告归档与人工播放 | `archive.mjs` 汇总为 [reports-summary.md](./reports-summary.md)；`playback.mjs` 另存 9 组样本产物（含 s8 / s9 SAMPLE-AES-CTR）供 VLC / Chrome / Edge 人工播放，18/18 产物另存通过 |

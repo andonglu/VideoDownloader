@@ -1,6 +1,6 @@
 # V0.2.5-D3 真实 HLS 媒体兼容性验收报告（归档）
 
-- 归档时间：2026-12-01T01:19:45.848Z
+- 归档时间：2026-12-01T01:40:15.614Z
 - 扩展版本：V0.2.5
 - 数据来源：`e2e/media/reports/`（原始报告与产物不入库，本汇总入库）
 - 生成方式：`node e2e/media/archive.mjs`
@@ -9,16 +9,16 @@
 
 | 阶段 | 内容 | 结果 | 生成时间 |
 | --- | --- | --- | --- |
-| D3-A | 样本自检（ffprobe + 解码） | 10/10 通过 | 2026-12-01T01:04:44.776Z |
+| D3-A | 样本自检（ffprobe + 解码） | 11/11 通过 | 2026-12-01T01:39:04.375Z |
 | D3-A | 源 / 产物对比（工具抽查） | 见第二节（2 份） | 2026-11-30T08:08:50.978Z |
-| D3-B/C | 全形态端到端闭环 | 41/41 通过 | 2026-12-01T01:05:26.144Z |
+| D3-B/C | 全形态端到端闭环 | 46/46 通过 | 2026-12-01T01:39:44.646Z |
 | D3-D | 异常与恢复 | 11/11 通过 | 2026-11-30T09:13:13.252Z |
-| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | 7/8 已测 | 2026-12-01T01:19:00.823Z |
+| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | 7/9 已测 | 2026-12-01T01:40:11.654Z |
 
 ## 一、D3-A 样本自检
 
 - FFmpeg：ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers
-- 结果：10/10 通过
+- 结果：11/11 通过
 
 | 样本 | 轨道 | 播放列表 | 媒体属性 | 解码 |
 | --- | --- | --- | --- | --- |
@@ -32,6 +32,7 @@
 | s6-fmp4-aes | video+audio | `samples/s6-fmp4-aes/index.m3u8` | h264 640x360 25/1 / aac 48000Hz 2ch | 通过 |
 | s7-fmp4-byterange | video+audio | `samples/s7-fmp4-byterange/index.m3u8` | h264 640x360 25/1 / aac 48000Hz 2ch | 通过 |
 | s8-fmp4-cenc | video+audio | `samples/s8-fmp4-cenc/index.m3u8` | h264 640x360 25/1 / aac 48000Hz 2ch | 通过 |
+| s9-fmp4-cenc-gpac | video+audio | `samples/s9-fmp4-cenc-gpac/index.m3u8` | h264 640x360 25/1 / aac 48000Hz 2ch | 通过 |
 
 ## 二、D3-A 源 / 产物对比
 
@@ -77,7 +78,7 @@
 ## 三、D3-B/C 全形态端到端闭环
 
 - 浏览器：chromium(playwright)
-- 检查结果：41/41 通过
+- 检查结果：46/46 通过
 
 | 样本 | 形态 / 处理 | 下载 | 合并导出 | 产物媒体校验 | 音轨产物校验 |
 | --- | --- | --- | --- | --- | --- |
@@ -89,6 +90,7 @@
 | s6-fmp4-aes | in-band | 通过 | 通过 | 通过 | — |
 | s7-fmp4-byterange | in-band | 通过 | 通过 | 通过 | — |
 | s8-fmp4-cenc | in-band | 通过 | 通过 | 通过 | — |
+| s9-fmp4-cenc-gpac | in-band | 通过 | 通过 | 通过 | — |
 
 ## 四、D3-D 异常与恢复
 
@@ -120,6 +122,7 @@
 | s6-fmp4-aes | `index.mp4` | 未测 | 未测 | 未测 | 通过 |  |
 | s7-fmp4-byterange | `index.mp4` | 未测 | 未测 | 未测 | 通过 |  |
 | s8-fmp4-cenc | `index.mp4` | 未测 | 未测 | 未测 | 未测 |  |
+| s9-fmp4-cenc-gpac | `index.mp4` | 未测 | 未测 | 未测 | 未测 |  |
 
 ## 六、遗留项汇总
 
