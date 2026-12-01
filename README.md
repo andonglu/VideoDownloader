@@ -132,18 +132,23 @@ npm run verify        # 类型检查 + 单元测试 + 构建（与 CI 同款）
 ```
 
 CI（GitHub Actions）在 push 到 `main` 及 PR 时运行 `npm run typecheck` / `npm test` / `npm run build`，
+并对 `e2e/*.mjs`、`e2e/media/*.mjs` 执行 `node --check` 语法校验；
 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)；轻量校验不含真实媒体 E2E。
 
 真实媒体端到端验收位于 `e2e/media/`（需先 `npm run build`）。封装脚本：
 
 ```powershell
-npm run e2e:media:generate   # 生成 9 组真实样本（s9 另需 GPAC/MP4Box）
+npm run e2e:media:generate   # 生成 9 组真实样本（无 GPAC/MP4Box 时跳过 s9）
 npm run e2e:media:verify     # 样本自检（ffprobe + 完整解码）
 npm run e2e:media             # 全形态端到端闭环（下载 → 合并 → 导出 → 媒体校验）
 npm run e2e:media:recovery   # 异常与恢复闭环（重试 / 超时 / 续传 / 重启恢复）
 npm run e2e:media:playback   # 另存人工播放产物并生成待填记录
+npm run e2e:media:playback:browser  # 浏览器（Chrome / Edge）自动播放自检
 npm run e2e:media:archive    # 归档汇总为 reports-summary.md
 ```
+
+`node e2e/media/generate.mjs --check` 可校验磁盘样本与 `manifest.json` 是否一致
+（存在性 + SHA256），不一致时退出码非 0。
 
 前置依赖、样本形态与验收细节见 [e2e/media/README.md](e2e/media/README.md)。
 

@@ -35,8 +35,9 @@ e2e/media/
 
 - Node.js 18+（使用 `node:crypto`、`fetch`、顶层 `await`）
 - `ffmpeg` 与 `ffprobe` 在 PATH 中，需包含 `libx264`、`aac` 编码器与 `hls` 封装器
-- （仅 s9 需要）**GPAC/MP4Box**：非 FFmpeg 封装器，用于生成跨封装器 CENC fMP4 样本；
-  可通过 PATH 或环境变量 `MP4BOX` 指定其可执行文件。本阶段实测 `GPAC 26.07`。
+- （仅 s9 需要，**可选**）**GPAC/MP4Box**：非 FFmpeg 封装器，用于生成跨封装器 CENC fMP4 样本。
+  可通过 PATH 或环境变量 `MP4BOX` 指定其可执行文件；**未找到时仅跳过 s9，其余样本照常生成**。
+  显式设置 `MP4BOX` 时只使用该路径（不再回退到 PATH / 默认位置）。本阶段实测 `GPAC 26.07`。
 
 本阶段实测环境：`ffmpeg version 9.0.2-full_build-www.gyan.dev`。
 
@@ -86,13 +87,21 @@ e2e/media/
 ## 4. 生成素材
 
 ```
-node e2e/media/generate.mjs            # 已存在则跳过
+node e2e/media/generate.mjs            # 已存在则跳过（无 GPAC 时跳过 s9）
 node e2e/media/generate.mjs --force    # 强制重建
+node e2e/media/generate.mjs --check    # 只校验磁盘样本与 manifest.json 是否一致
 ```
+
+未找到 GPAC/MP4Box 时**只跳过 s9**（记入 `manifest.json` 的 `skipped`），其余样本正常生成，
+脚本退出码仍为 0，便于在无 GPAC 的 CI / 新开发机使用。
 
 生成后写入 `manifest.json`，逐样本记录：编码参数、每个播放列表的媒体属性
 （`format_name` / `duration` / `size` / 视频 codec、宽高、帧率 / 音频 codec、采样率 /
 `start_time` / `time_base`）以及每个文件的 SHA256。
+
+`--check` 只读校验**当前磁盘样本**与清单是否一致：逐文件比对存在性与 SHA256，
+并列出 `samples/` 下清单外多余的文件；**存在缺失或 SHA256 不一致时退出码为 1**
+（多余文件仅提示、不判失败）。
 
 ## 5. 测试服务器
 
@@ -264,13 +273,16 @@ node e2e/media/playback-browser.mjs --write            # 结果写回 reports/pl
 node e2e/media/archive.mjs
 ```
 
-把 `reports/` 下的 `selfcheck` / `compare-*` / `d3b` / `d3d` / `playback` 汇总为一份
-**可入库**的验收报告 [reports-summary.md](./reports-summary.md)（原始报告与产物仍不入库），
-含结论摘要、各阶段明细、人工播放结果与「遗留项汇总」。缺失的报告标注「未生成」，
-可只归档已有部分。
+把 `reports/` 下的 `selfcheck` / `compare-*` / `d3b` / `d3d` / `playback` /
+`playback-browser` 汇总为一份**可入库**的验收报告
+[reports-summary.md](./reports-summary.md)（原始报告与产物仍不入库），
+含结论摘要、各阶段明细、人工播放结果、**浏览器播放自检结果**与「遗留项汇总」。
+缺失的报告标注「未生成」，可只归档已有部分。
 
 > 人工播放记录中的 `vlc` / `potplayer` 由人工填写，`chrome` / `edge` 可由
-> `playback-browser.mjs` 自动实测；其余阶段均为自动化结果。
+> `playback-browser.mjs` 自动实测；其余阶段均为自动化结果。归档第五节附
+> 「浏览器播放自检（Chrome / Edge）」子小节，按「样本 × 浏览器」列出实测结论
+> （判定口径同 §9.2）。
 
 ## 10. 已知差异与限制
 

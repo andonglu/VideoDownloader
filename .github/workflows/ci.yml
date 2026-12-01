@@ -1,8 +1,9 @@
 name: CI
 
-# 轻量校验：类型检查 + 单元测试 + 构建。
+# 轻量校验：类型检查 + 单元测试 + 构建 + e2e 脚本语法校验。
 # 不跑真实媒体端到端（e2e/media）——那需要 ffmpeg / Playwright 浏览器，
-# 且 s9 还需 GPAC/MP4Box，统一在本地按 e2e/media/README.md 执行。
+# 且 s9 还需 GPAC/MP4Box，统一在本地按 e2e/media/README.md 执行；
+# CI 仅对 e2e 脚本做 `node --check` 语法校验，提前暴露语法错误。
 on:
   push:
     branches: [main]
@@ -31,3 +32,10 @@ jobs:
 
       - name: 构建
         run: npm run build
+
+      - name: e2e 脚本语法校验
+        run: |
+          for f in e2e/*.mjs e2e/media/*.mjs; do
+            echo "node --check $f"
+            node --check "$f"
+          done

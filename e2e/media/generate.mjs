@@ -7,11 +7,14 @@
  * 生成的 manifest.json 记录每个样本的编码参数、时长与全部文件 SHA256。
  *
  * s9 另需 GPAC/MP4Box（非 FFmpeg 封装器）完成加密与分片；可通过 PATH 或
- * 环境变量 MP4BOX 指定其可执行文件。
+ * 环境变量 MP4BOX 指定其可执行文件。**未找到 GPAC 时跳过 s9 而非中断**，其余样本
+ * 照常生成（便于在无 GPAC 的 CI / 新开发机上使用）。显式设置 MP4BOX 时只使用该
+ * 路径（不再回退），使「显式指定」可预期、可测试。
  *
  * 用法：
- *   node e2e/media/generate.mjs            # 已存在则跳过
+ *   node e2e/media/generate.mjs            # 已存在则跳过（无 GPAC 时跳过 s9）
  *   node e2e/media/generate.mjs --force    # 强制重建
+ *   node e2e/media/generate.mjs --check    # 只校验样本与 manifest.json 是否一致
  *
  * 注意：FFmpeg / ffprobe 仅作开发与测试工具，不进入扩展运行时依赖。
  */
@@ -25,6 +28,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SAMPLES_DIR = path.join(here, "samples");
 const MANIFEST_PATH = path.join(here, "manifest.json");
 const FORCE = process.argv.includes("--force");
+const CHECK = process.argv.includes("--check");
 
 // ---------- 通用编码参数 ----------
 
@@ -407,17 +411,22 @@ function cencSplitFmp4(dir) {
 }
 
 /**
- * 定位 GPAC/MP4Box 可执行文件：优先环境变量 MP4BOX，其次 PATH，
- * 最后是 GPAC 在各平台的默认安装位置。
+ * 定位 GPAC/MP4Box 可执行文件。
+ *
+ * 显式设置环境变量 MP4BOX 时**只**使用该路径（不再回退），使「显式指定」可预期、
+ * 可测试；未设置时依次尝试 PATH 与 GPAC 各平台的默认安装位置。全部失败返回
+ * `null`（不再抛错），由调用方决定是跳过 s9 还是终止。
  */
 function resolveMp4box() {
-  const candidates = [
-    process.env.MP4BOX,
-    "MP4Box",
-    "mp4box",
-    "C:/Program Files/GPAC/MP4Box.exe",
-    "C:/Program Files/GPAC/mp4box.exe",
-  ].filter(Boolean);
+  const explicit = process.env.MP4BOX;
+  const candidates = explicit
+    ? [explicit]
+    : [
+        "MP4Box",
+        "mp4box",
+        "C:/Program Files/GPAC/MP4Box.exe",
+        "C:/Program Files/GPAC/mp4box.exe",
+      ];
 
   for (const candidate of candidates) {
     try {
@@ -428,15 +437,10 @@ function resolveMp4box() {
     }
   }
 
-  throw new Error(
-    "未找到 GPAC/MP4Box：请安装 GPAC 并将 MP4Box 加入 PATH，" +
-      "或用环境变量 MP4BOX 指向其可执行文件"
-  );
+  return null;
 }
 
-function runMp4box(args) {
-  const mp4box = resolveMp4box();
-
+function runMp4box(mp4box, args) {
   execFileSync(mp4box, args, {
     cwd: here,
     stdio: ["ignore", "inherit", "inherit"],
@@ -455,7 +459,7 @@ function runMp4box(args) {
  * 再把 DASH 产物整理成 HLS 形态：重命名初始化段与分片，写 `index.m3u8`
  * （`EXT-X-MAP` 指向初始化段、`EXT-X-KEY` 声明 SAMPLE-AES-CTR 与 key.bin）。
  */
-function gpacCencFmp4(dir) {
+function gpacCencFmp4(dir, mp4box) {
   const absDir = path.join(here, dir);
   const dashDir = path.join(absDir, "dash");
 
@@ -465,10 +469,10 @@ function gpacCencFmp4(dir) {
   const encrypted = path.join(absDir, "encrypted.mp4");
   const plain = path.join(absDir, "plain.mp4");
 
-  runMp4box(["-crypt", drm, "-out", encrypted, plain]);
+  runMp4box(mp4box, ["-crypt", drm, "-out", encrypted, plain]);
 
   fs.mkdirSync(dashDir, { recursive: true });
-  runMp4box([
+  runMp4box(mp4box, [
     "-dash", "2000",
     "-frag", "2000",
     "-segment-name", "seg_$Number$",
@@ -614,6 +618,11 @@ function pickMedia(probe) {
 // ---------- 主流程 ----------
 
 function main() {
+  if (CHECK) {
+    checkManifest();
+    return;
+  }
+
   fs.mkdirSync(SAMPLES_DIR, { recursive: true });
 
   const manifest = {
@@ -627,6 +636,7 @@ function main() {
       cencKidHex: KID_HEX,
     },
     samples: [],
+    skipped: [],
   };
 
   for (const sample of SAMPLES) {
@@ -643,6 +653,25 @@ function main() {
     if (done) {
       console.log(`[skip] ${sample.id}（已存在，--force 可重建）`);
     } else {
+      // 需重新生成的 GPAC 样本：先解析 MP4Box；缺失则跳过本样本，不中断脚本
+      let mp4box = null;
+
+      if (sample.gpac) {
+        mp4box = resolveMp4box();
+
+        if (!mp4box) {
+          console.log(
+            `[skip] ${sample.id}（未找到 GPAC/MP4Box，跳过跨封装器样本；` +
+              `安装 GPAC 或用环境变量 MP4BOX 指定后可重建）`
+          );
+          manifest.skipped.push({
+            id: sample.id,
+            reason: "未找到 GPAC/MP4Box",
+          });
+          continue;
+        }
+      }
+
       fs.rmSync(absDir, { recursive: true, force: true });
       fs.mkdirSync(absDir, { recursive: true });
       sample.prepare?.(dir);
@@ -651,7 +680,7 @@ function main() {
       runFfmpeg(sample.args(dir));
       if (sample.encrypt) encryptFmp4Segments(dir);
       if (sample.cenc) cencSplitFmp4(dir);
-      if (sample.gpac) gpacCencFmp4(dir);
+      if (sample.gpac) gpacCencFmp4(dir, mp4box);
     }
 
     const targets = sample.targets.map((t) => ({
@@ -686,8 +715,77 @@ function main() {
 
   fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2) + "\n");
   console.log(
-    `\nmanifest 已写入：${path.relative(process.cwd(), MANIFEST_PATH)}（${manifest.samples.length} 个样本）`
+    `\nmanifest 已写入：${path.relative(process.cwd(), MANIFEST_PATH)}（${manifest.samples.length} 个样本` +
+      (manifest.skipped.length ? `，跳过 ${manifest.skipped.length} 个）` : "）")
   );
+}
+
+/**
+ * 校验当前磁盘样本与 `manifest.json` 是否一致（只读，不重写清单）。
+ *
+ * 逐文件比对**存在性**与 **SHA256**，并列出 `samples/` 下清单外多出的文件。
+ * 存在缺失或 SHA256 不一致 → 退出码 1；仅「多余文件」只提示、不判失败。
+ */
+function checkManifest() {
+  if (!fs.existsSync(MANIFEST_PATH)) {
+    console.error(
+      `未找到 ${path.relative(process.cwd(), MANIFEST_PATH)}，请先运行 node e2e/media/generate.mjs`
+    );
+    process.exit(1);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
+  const expected = new Set();
+  const missing = [];
+  const corrupt = [];
+  let checked = 0;
+
+  for (const sample of manifest.samples ?? []) {
+    for (const file of sample.files ?? []) {
+      expected.add(file.path);
+      checked += 1;
+
+      const abs = path.join(here, file.path);
+
+      if (!fs.existsSync(abs)) {
+        missing.push(file.path);
+      } else if (sha256(abs) !== file.sha256) {
+        corrupt.push(file.path);
+      }
+    }
+  }
+
+  const extra = fs.existsSync(SAMPLES_DIR)
+    ? walk(SAMPLES_DIR)
+        .map((f) => path.relative(here, f).split(path.sep).join("/"))
+        .filter((f) => !expected.has(f))
+        .sort()
+    : [];
+
+  console.log(`清单文件：${path.relative(process.cwd(), MANIFEST_PATH)}（${checked} 个文件）`);
+  console.log(
+    `一致：${checked - missing.length - corrupt.length}  缺失：${missing.length}  损坏：${corrupt.length}  多余：${extra.length}`
+  );
+
+  if (missing.length) {
+    console.log("\n缺失：");
+    for (const f of missing) console.log(`  - ${f}`);
+  }
+  if (corrupt.length) {
+    console.log("\n损坏（SHA256 不一致）：");
+    for (const f of corrupt) console.log(`  - ${f}`);
+  }
+  if (extra.length) {
+    console.log("\n多余（清单外，仅提示）：");
+    for (const f of extra) console.log(`  - ${f}`);
+  }
+
+  if (missing.length || corrupt.length) {
+    console.log("\n结论：样本与清单不一致");
+    process.exit(1);
+  }
+
+  console.log("\n结论：样本与清单一致");
 }
 
 main();

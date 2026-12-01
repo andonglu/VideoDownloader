@@ -10,6 +10,7 @@
  *   d3b.json               D3-B/C 全形态端到端闭环
  *   d3d.json               D3-D 异常与恢复
  *   playback.json          D3-E 人工播放记录（人工填写 results 字段）
+ *   playback-browser.json  V0.2.6.1-C 浏览器播放自检（Chrome / Edge 自动实测）
  *
  * 缺失的报告会标注「未生成」，不报错；可只归档已有部分。
  *
@@ -21,6 +22,7 @@
  *   node e2e/media/e2e.mjs                 # d3b
  *   node e2e/media/e2e-recovery.mjs        # d3d
  *   node e2e/media/playback.mjs            # playback
+ *   node e2e/media/playback-browser.mjs    # playback-browser
  *
  * 说明：不改引擎；本脚本只读取报告并生成汇总 markdown。
  */
@@ -85,6 +87,7 @@ const compares = list("compare-").map((f) => read(f)).filter(Boolean);
 const d3b = read("d3b.json");
 const d3d = read("d3d.json");
 const playback = read("playback.json");
+const playbackBrowser = read("playback-browser.json");
 
 const generatedAt = new Date().toISOString();
 
@@ -105,6 +108,7 @@ push(
   `| D3-B/C | 全形态端到端闭环 | ${d3b ? summarizeChecks(d3b.checks) : "未生成"} | ${stamp(d3b)} |`,
   `| D3-D | 异常与恢复 | ${d3d ? summarizeChecks(d3d.checks) : "未生成"} | ${stamp(d3d)} |`,
   `| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | ${playback ? summarizePlayback(playback) : "未生成"} | ${stamp(playback)} |`,
+  `| V0.2.6.1-C | 浏览器播放自检（Chrome / Edge，自动实测） | ${playbackBrowser ? summarizeBrowserPlayback(playbackBrowser) : "未生成"} | ${stamp(playbackBrowser)} |`,
   ""
 );
 
@@ -248,6 +252,31 @@ if (playback) {
   push("- 未生成（运行 `node e2e/media/playback.mjs` 产出产物与待填记录）", "");
 }
 
+// ---------- 浏览器播放自检（V0.2.6.1-C） ----------
+
+push("### 浏览器播放自检（Chrome / Edge，自动实测）", "");
+push(
+  "> 判定口径：`playing` 事件触发**且** `currentTime` 在观测窗口（1s）内实际推进（> 0.1s）→ `通过`；",
+  "> MPEG-TS（`.ts`）在 Chromium 内核（Chrome / Edge）无解复用器 → `不适用`；其余（含仅触发 `playing` 但时间轴未前进）→ `失败`。",
+  "> 结果来自 `reports/playback-browser.json`。",
+  ""
+);
+if (playbackBrowser) {
+  const browsers = playbackBrowser.browsers ?? ["chrome", "edge"];
+  push(
+    `| 样本 | 产物 | ${browsers.map(browserName).join(" | ")} |`,
+    `| --- | --- | ${browsers.map(() => "---").join(" | ")} |`,
+    ...(playbackBrowser.records ?? []).map(
+      (r) =>
+        `| ${r.id} | \`${r.outputs?.video ?? "-"}\` | ` +
+        `${browsers.map((b) => r.browsers?.[b] || "未测").join(" | ")} |`
+    ),
+    ""
+  );
+} else {
+  push("- 未生成（运行 `node e2e/media/playback-browser.mjs`）", "");
+}
+
 // ---------- 遗留项 ----------
 
 push("## 六、遗留项汇总", "");
@@ -286,7 +315,9 @@ console.log(
     " d3d=" +
     (d3d ? "有" : "无") +
     " playback=" +
-    (playback ? "有" : "无")
+    (playback ? "有" : "无") +
+    " playback-browser=" +
+    (playbackBrowser ? "有" : "无")
 );
 
 // ---------- 工具函数 ----------
@@ -308,6 +339,25 @@ function summarizePlayback(pb) {
     PLAYERS.some((p) => ["通过", "失败"].includes(r.results?.[p]))
   );
   return `${judged.length}/${records.length} 已测`;
+}
+
+/** 浏览器自检摘要：按浏览器分别统计「通过 / 不适用」 */
+function summarizeBrowserPlayback(pb) {
+  const records = pb?.records ?? [];
+  if (records.length === 0) return "未生成";
+  return (pb.browsers ?? ["chrome", "edge"])
+    .map((b) => {
+      const verdicts = records.map((r) => r.browsers?.[b]);
+      const passed = verdicts.filter((v) => v === "通过").length;
+      const na = verdicts.filter((v) => v === "不适用").length;
+      return `${browserName(b)} ${passed} 通过${na ? ` / ${na} 不适用` : ""}`;
+    })
+    .join(" · ");
+}
+
+/** 浏览器键 → 显示名（与 playback-browser.mjs 的 channel 维度对应） */
+function browserName(b) {
+  return { chrome: "Chrome", edge: "Edge" }[b] ?? b;
 }
 
 /** 人工播放结果单元格：空值显示为「未测」 */
