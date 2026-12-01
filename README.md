@@ -175,9 +175,36 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
 
 ## 路线图
 
+### 已完成
+
 - V0.2.5（D3）：真实 HLS 媒体兼容性验证 —— 使用真实可播放样本
   （TS H.264+AAC、fMP4、独立音轨、AES-128、SAMPLE-AES-CTR/CENC），以 ffprobe 校验
   轨道 / 编码 / 时长 / 时间戳，并在 VLC / Chrome / Edge 实际播放。
 - V0.2.6：HLS 兼容性加固 —— CENC 解密边界显式化（V0.2.6-A）、媒体验证判定收紧
   （V0.2.6-B）、跨播放器验收（V0.2.6-C）、跨封装器兼容性（GPAC/MP4Box，V0.2.6-D）、
   测试自动化 / CI / 文档收尾（V0.2.6-E）。
+- V0.2.6.1：CENC 定位与子样本边界加固、三态统计口径修正、
+  浏览器播放自检加入 currentTime 实际推进判定、CI / 素材生成器 / 归档完善。
+
+### V0.3（规划中）
+
+- **V0.3.1 DASH 下载**（优先）：DASH 本质是 fMP4 + XML 清单，
+  CENC 解密与 remux 合并管线可直接复用。
+  - A：MPD 解析器（Period / AdaptationSet / Representation，
+    SegmentList / SegmentTemplate / SegmentTimeline / SegmentBase）
+  - B：清晰度选择与分片列表生成（复用 V0.2.2 选择器模式）
+  - C：分片下载（复用 V0.2.3 并发 / 重试 / BYTERANGE；
+    Initialization Segment 对应 EXT-X-MAP 处理）
+  - D：合并导出（fMP4 走 V0.2.5 remux；加密流复用 CENC 逐样本解密）
+  - E：真实样本端到端（GPAC/MP4Box 测试集 + ffprobe 校验 + 多播放器验收）
+- **V0.3.2 HLS 直播录制**：直播 playlist 无 ENDLIST、滚动窗口，
+  下载管线需新增增量枚举能力。
+  - A：直播识别（`endList=false` 标记「直播中」，明确拒绝点播式导出）
+  - B：滑动窗口枚举（按 MEDIA-SEQUENCE 增量拉取、去重、定时刷新）
+  - C：边下边录（分片持续落 IndexedDB，手动停止后导出；断流 / 重试策略）
+  - D：本地直播夹具端到端（循环生成分片的模拟直播源，验证产物可播）
+- **V0.3.3 上架 v1.0**：权限最小化审查与隐私声明、商店图标 / 截图 / 文案、
+  Chrome Web Store 与 Edge 加载项商店双上架、版本号提至 1.0.0。
+
+待决策：Apple SAMPLE-AES（cbcs 模式）实现与否 —— 网页端加密流以 cenc 为主，
+cbcs 多见于 Apple 生态，建议排到 DASH 之后评估。
