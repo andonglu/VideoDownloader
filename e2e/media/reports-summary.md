@@ -1,6 +1,6 @@
 # V0.2.5-D3 真实 HLS 媒体兼容性验收报告（归档）
 
-- 归档时间：2026-12-01T02:02:46.837Z
+- 归档时间：2026-12-01T02:29:50.778Z
 - 扩展版本：V0.2.5
 - 数据来源：`e2e/media/reports/`（原始报告与产物不入库，本汇总入库）
 - 生成方式：`node e2e/media/archive.mjs`
@@ -113,16 +113,16 @@
 
 | 样本 | 产物 | VLC | Chrome | Edge | PotPlayer | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| s1-ts | `index.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
-| s2-fmp4 | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
-| s3-fmp4-audio | `master.mp4` | 未测 | 通过 | 通过 | 通过 |  |
-| s4-ts-audio | `master.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
-| s4-ts-audio | `master.audio.ts`（音轨） | 未测 | 不适用 | 不适用 | 通过 | |
-| s5-ts-aes | `index.ts` | 未测 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
-| s6-fmp4-aes | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
-| s7-fmp4-byterange | `index.mp4` | 未测 | 通过 | 通过 | 通过 |  |
-| s8-fmp4-cenc | `index.mp4` | 未测 | 通过 | 通过 | 未测 |  |
-| s9-fmp4-cenc-gpac | `index.mp4` | 未测 | 通过 | 通过 | 未测 |  |
+| s1-ts | `index.ts` | 通过 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s2-fmp4 | `index.mp4` | 通过 | 通过 | 通过 | 通过 |  |
+| s3-fmp4-audio | `master.mp4` | 通过 | 通过 | 通过 | 通过 |  |
+| s4-ts-audio | `master.ts` | 通过 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s4-ts-audio | `master.audio.ts`（音轨） | 通过 | 不适用 | 不适用 | 通过 | |
+| s5-ts-aes | `index.ts` | 通过 | 不适用 | 不适用 | 通过 | 浏览器不支持 MPEG-TS，需用 VLC/PotPlayer |
+| s6-fmp4-aes | `index.mp4` | 通过 | 通过 | 通过 | 通过 |  |
+| s7-fmp4-byterange | `index.mp4` | 通过 | 通过 | 通过 | 通过 |  |
+| s8-fmp4-cenc | `index.mp4` | 通过 | 通过 | 通过 | 通过 |  |
+| s9-fmp4-cenc-gpac | `index.mp4` | 通过 | 通过 | 通过 | 通过 |  |
 
 ## 六、遗留项汇总
 
