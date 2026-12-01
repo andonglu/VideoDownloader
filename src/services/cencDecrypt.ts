@@ -6,11 +6,19 @@
  * - 初始化段 moov 的样本入口为 `encv`/`enca`，其 `sinf` 给出原始格式
  *   （frma）、加密方案（schm）与每样本 IV 长度（schi/tenc）；解密后需把
  *   样本入口还原为原始格式，否则播放器会再次按加密流处理；
- * - 媒体分片的 `moof/traf` 中：`tfhd` 给出 track_ID 与基准偏移，`trun`
- *   给出样本布局，`senc` 给出每个样本的 IV 与（可选的）子样本划分；
+ * - 媒体分片的 `moof/traf` 中：`tfhd` 给出 track_ID 与样本入口序号，`trun`
+ *   给出样本布局（data_offset 为有符号 int(32)），`senc` 给出每个样本的 IV
+ *   与（可选的）子样本划分；
  * - 每个样本用 AES-128-CTR 解密：计数器由样本 IV 补齐到 16 字节（不足补 0）
  *   得到，样本之间各自从 0 计数；样本内含子样本时只解密 protected 段，
  *   且密钥流在各 protected 段之间连续（等价于把 protected 段拼接后整体解密）。
+ *
+ * 支持的布局：`cenc` 方案、`senc` 内嵌 IV（8/16 字节）、`default-base-is-moof`
+ * 定位、首个 sample description、有无子样本两种样本布局。
+ *
+ * 不支持（会明确抛错，不会静默产出损坏数据）：`cbcs` 等其它方案、constant IV
+ * （per_sample_iv_size=0）、以 `base_data_offset` 定位的分片、非首个 sample
+ * description、`saiz/saio`/`seig` 驱动的辅助加密信息。
  *
  * 不负责：密钥拉取、分片下载、合并与落盘。
  */
@@ -20,6 +28,7 @@ import {
   childBoxes,
   concatBytes,
   parseBoxes,
+  readI32,
   readU16,
   readU32,
   readU64,
@@ -435,6 +444,8 @@ interface TfhdInfo {
   trackId: number;
   flags: number;
   baseDataOffset?: number;
+  /** 该 traf 使用的样本入口序号（stsd 内 1 起）；缺省为 1 */
+  sampleDescriptionIndex: number;
   defaultSampleSize?: number;
 }
 
@@ -454,7 +465,12 @@ function parseTfhd(bytes: Uint8Array, tfhd: Mp4Box): TfhdInfo {
     offset += 8;
   }
 
-  if (flags & TFHD_SAMPLE_DESCRIPTION_INDEX) offset += 4;
+  let sampleDescriptionIndex = 1;
+
+  if (flags & TFHD_SAMPLE_DESCRIPTION_INDEX) {
+    sampleDescriptionIndex = readU32(bytes, offset);
+    offset += 4;
+  }
 
   if (flags & TFHD_DEFAULT_SAMPLE_DURATION) offset += 4;
 
@@ -465,7 +481,13 @@ function parseTfhd(bytes: Uint8Array, tfhd: Mp4Box): TfhdInfo {
     offset += 4;
   }
 
-  return { trackId, flags, baseDataOffset, defaultSampleSize };
+  return {
+    trackId,
+    flags,
+    baseDataOffset,
+    sampleDescriptionIndex,
+    defaultSampleSize,
+  };
 }
 
 interface TrunInfo {
@@ -487,7 +509,8 @@ function parseTrun(bytes: Uint8Array, trun: Mp4Box): TrunInfo {
   let dataOffset: number | undefined;
 
   if (flags & TRUN_DATA_OFFSET) {
-    dataOffset = readU32(bytes, offset);
+    // data_offset 在 ISO 14496-12 中是有符号 int(32)
+    dataOffset = readI32(bytes, offset);
     offset += 4;
   }
 
@@ -645,13 +668,22 @@ export async function decryptCencFragment(
   key: Uint8Array<ArrayBuffer>,
   tracks: Map<number, TrackEncryption>
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const moof = parseBoxes(fragment).find(
-    (box) => box.type === "moof"
-  );
+  const boxes = parseBoxes(fragment);
+
+  const moof = boxes.find((box) => box.type === "moof");
 
   if (!moof) {
     throw new Error("SAMPLE-AES 分片缺少 moof box");
   }
+
+  const mdat = boxes.find((box) => box.type === "mdat");
+
+  if (!mdat) {
+    throw new Error("SAMPLE-AES 分片缺少 mdat box");
+  }
+
+  const dataStart = mdat.start + mdat.headerSize;
+  const dataEnd = mdat.start + mdat.size;
 
   const out = fragment.slice();
 
@@ -673,6 +705,19 @@ export async function decryptCencFragment(
     if (!sencBox) throw new Error("加密分片缺少 senc box");
 
     const tfhd = parseTfhd(fragment, tfhdBox);
+
+    // base_data_offset 是原文件内绝对偏移，分片是独立字节段，无法据此定位
+    // （CMAF 禁止 base-data-offset-present）
+    if (tfhd.baseDataOffset !== undefined) {
+      throw new Error("暂不支持以 base_data_offset 定位的分片");
+    }
+
+    if (tfhd.sampleDescriptionIndex !== 1) {
+      throw new Error(
+        `暂不支持非首个 sample description（index=${tfhd.sampleDescriptionIndex}）`
+      );
+    }
+
     const track = tracks.get(tfhd.trackId);
 
     if (!track) {
@@ -683,14 +728,20 @@ export async function decryptCencFragment(
 
     const { ivSize } = track;
 
+    if (ivSize === 0) {
+      throw new Error(
+        "暂不支持 constant IV（per_sample_iv_size=0）"
+      );
+    }
+
     if (ivSize !== 8 && ivSize !== 16) {
       throw new Error(`暂不支持每样本 IV 长度：${ivSize}`);
     }
 
     const samples = parseSenc(fragment, sencBox, ivSize);
 
-    // 缺省以 moof 起始为基准（default-base-is-moof）
-    const base = tfhd.baseDataOffset ?? moof.start;
+    // 样本定位以 moof 起始为基准（default-base-is-moof）
+    const base = moof.start;
 
     let offset = base;
     let sampleIndex = 0;
@@ -716,6 +767,11 @@ export async function decryptCencFragment(
 
         if (size <= 0) {
           throw new Error("无法确定样本字节数");
+        }
+
+        // 样本区间必须完全落在 mdat 数据区内，避免 subarray 静默截断
+        if (offset < dataStart || offset + size > dataEnd) {
+          throw new Error("样本数据越出 mdat 范围");
         }
 
         await decryptSample(

@@ -45,6 +45,13 @@ function u16(value: number): Uint8Array<ArrayBuffer> {
   return new Uint8Array([(value >> 8) & 0xff, value & 0xff]);
 }
 
+function u64(value: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(8);
+  writeU32(bytes, 0, Math.floor(value / 2 ** 32));
+  writeU32(bytes, 4, value >>> 0);
+  return bytes;
+}
+
 /** tenc：ver/flags(4) + reserved(1) + reserved(1) + isProtected(1) + ivSize(1) + KID(16) */
 function tencPayload(ivSize: number): Uint8Array<ArrayBuffer> {
   const payload = new Uint8Array(24);
@@ -54,7 +61,7 @@ function tencPayload(ivSize: number): Uint8Array<ArrayBuffer> {
 }
 
 /** encv 样本入口：78 字节固定头 + avcC + sinf(frma/schm/schi(tenc)) */
-function encvEntry(): Uint8Array<ArrayBuffer> {
+function encvEntry(ivSize = IV_SIZE): Uint8Array<ArrayBuffer> {
   const fixed = new Uint8Array(78);
 
   const frma = makeBox("frma", ascii("avc1"));
@@ -65,7 +72,7 @@ function encvEntry(): Uint8Array<ArrayBuffer> {
     concatBytes([u32(0), ascii("cenc"), u32(0x0001_0000)])
   );
 
-  const schi = makeBox("schi", makeBox("tenc", tencPayload(IV_SIZE)));
+  const schi = makeBox("schi", makeBox("tenc", tencPayload(ivSize)));
 
   const sinf = makeBox("sinf", concatBytes([frma, schm, schi]));
 
@@ -76,14 +83,14 @@ function encvEntry(): Uint8Array<ArrayBuffer> {
 }
 
 /** 最小化但结构完整的初始化段：ftyp + moov(trak(tkhd/mdia(minf(stbl(stsd(encv)))))） */
-function encryptedInit(): Uint8Array<ArrayBuffer> {
+function encryptedInit(ivSize = IV_SIZE): Uint8Array<ArrayBuffer> {
   const tkhdPayload = new Uint8Array(20);
   writeU32(tkhdPayload, 12, TRACK_ID);
   const tkhd = makeBox("tkhd", tkhdPayload);
 
   const stsd = makeBox(
     "stsd",
-    concatBytes([u32(0), u32(1), encvEntry()])
+    concatBytes([u32(0), u32(1), encvEntry(ivSize)])
   );
 
   const mdia = makeBox(
@@ -104,11 +111,33 @@ interface SamplePlan {
   subsamples?: Array<{ clear: number; protected: number }>;
 }
 
+interface TrafOptions {
+  /** 额外 tfhd flags */
+  tfhdFlags?: number;
+  /** tfhd 中 track_ID 之后的附加负载（须与 tfhdFlags 对应） */
+  tfhdExtra?: Uint8Array;
+  /** senc 声明的样本数；默认与 samples 相同 */
+  sencCount?: number;
+  /** 是否写入 senc box；默认 true */
+  withSenc?: boolean;
+}
+
 function buildTraf(
   samples: SamplePlan[],
-  dataOffset: number
+  dataOffset: number,
+  options: TrafOptions = {}
 ): Uint8Array<ArrayBuffer> {
-  const tfhd = makeBox("tfhd", concatBytes([u32(0), u32(TRACK_ID)]));
+  const {
+    tfhdFlags = 0,
+    tfhdExtra = new Uint8Array(0),
+    sencCount = samples.length,
+    withSenc = true,
+  } = options;
+
+  const tfhd = makeBox(
+    "tfhd",
+    concatBytes([u32(tfhdFlags), u32(TRACK_ID), tfhdExtra])
+  );
 
   // flags：data_offset(0x1) + sample_size(0x2 00)
   const trunFlags = 0x000001 | 0x000200;
@@ -122,42 +151,54 @@ function buildTraf(
 
   const trun = makeBox("trun", concatBytes(trunParts));
 
-  const hasSub = samples.some((sample) => sample.subsamples);
-  const sencParts: Uint8Array[] = [
-    u32(hasSub ? 0x000002 : 0),
-    u32(samples.length),
-  ];
+  const parts: Uint8Array[] = [tfhd, trun];
 
-  for (const sample of samples) {
-    sencParts.push(sample.iv);
+  if (withSenc) {
+    const hasSub = samples.some((sample) => sample.subsamples);
+    const sencParts: Uint8Array[] = [
+      u32(hasSub ? 0x000002 : 0),
+      u32(sencCount),
+    ];
 
-    if (!hasSub) continue;
+    for (let i = 0; i < sencCount; i++) {
+      sencParts.push(samples[i].iv);
 
-    const subs = sample.subsamples ?? [];
-    sencParts.push(u16(subs.length));
+      if (!hasSub) continue;
 
-    for (const sub of subs) {
-      sencParts.push(
-        concatBytes([u16(sub.clear), u32(sub.protected)])
-      );
+      const subs = samples[i].subsamples ?? [];
+      sencParts.push(u16(subs.length));
+
+      for (const sub of subs) {
+        sencParts.push(
+          concatBytes([u16(sub.clear), u32(sub.protected)])
+        );
+      }
     }
+
+    parts.push(makeBox("senc", concatBytes(sencParts)));
   }
 
-  const senc = makeBox("senc", concatBytes(sencParts));
+  return makeBox("traf", concatBytes(parts));
+}
 
-  return makeBox("traf", concatBytes([tfhd, trun, senc]));
+interface FragmentOptions extends TrafOptions {
+  /** 覆盖自动计算的 data_offset（用于构造越界/非法偏移） */
+  dataOffset?: number;
 }
 
 function buildFragment(
   samples: SamplePlan[],
-  cipher: Uint8Array<ArrayBuffer>
+  cipher: Uint8Array<ArrayBuffer>,
+  options: FragmentOptions = {}
 ): Uint8Array<ArrayBuffer> {
-  // 先占位测量 moof 长度：dataOffset 字段恒为 4 字节，长度不受取值影响
-  const placeholder = buildTraf(samples, 0);
-  const moofSize = makeBox("moof", placeholder).length;
-  const dataOffset = moofSize + 8; // mdat 头部 8 字节
+  const { dataOffset: override, ...trafOptions } = options;
 
-  const moof = makeBox("moof", buildTraf(samples, dataOffset));
+  // 先占位测量 moof 长度：dataOffset 字段恒为 4 字节，长度不受取值影响
+  const placeholder = buildTraf(samples, 0, trafOptions);
+  const moofSize = makeBox("moof", placeholder).length;
+  const dataOffset = override ?? moofSize + 8; // mdat 头部 8 字节
+
+  const moof = makeBox("moof", buildTraf(samples, dataOffset, trafOptions));
 
   return concatBytes([moof, makeBox("mdat", cipher)]);
 }
@@ -344,5 +385,131 @@ describe("CENC 分片逐样本解密", () => {
     await expect(
       decryptCencFragment(fragment, KEY, new Map())
     ).rejects.toThrow(/未找到 track/);
+  });
+});
+
+describe("CENC 边界与不支持布局", () => {
+  const tracks = readTrackEncryption(encryptedInit());
+
+  it("负 data_offset 时明确报错（不静默）", async () => {
+    const sample = ascii("payload-data");
+    const iv = hex("0000000000000001");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher,
+      { dataOffset: -4 }
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/越出 mdat 范围/);
+  });
+
+  it("样本字节数超过 mdat 时明确报错", async () => {
+    const iv = hex("0000000000000002");
+    const cipher = await encrypt(ascii("1234"), iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: 16 }], // 声明 16 字节，超出 4 字节的 mdat
+      cipher
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/越出 mdat 范围/);
+  });
+
+  it("带 base_data_offset 的分片明确报错", async () => {
+    const sample = ascii("payload-data");
+    const iv = hex("0000000000000003");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher,
+      // 0x000001 = base-data-offset-present，值紧随 track_ID 之后
+      { tfhdFlags: 0x000001, tfhdExtra: u64(0) }
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/base_data_offset/);
+  });
+
+  it("per_sample_iv_size=0（constant IV）明确报错", async () => {
+    const sample = ascii("payload-data");
+    const iv = hex("0000000000000004");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher
+    );
+
+    await expect(
+      decryptCencFragment(
+        fragment,
+        KEY,
+        readTrackEncryption(encryptedInit(0))
+      )
+    ).rejects.toThrow(/constant IV/);
+  });
+
+  it("分片缺少 senc 时明确报错", async () => {
+    const sample = ascii("payload-data");
+    const iv = hex("0000000000000005");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher,
+      { withSenc: false }
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/缺少 senc/);
+  });
+
+  it("senc 样本数少于 trun 时明确报错", async () => {
+    const a = ascii("first-sample-0000");
+    const b = ascii("second-sample-000");
+    const iv = hex("0000000000000006");
+    const cipher = concatBytes([
+      await encrypt(a, iv),
+      await encrypt(b, iv),
+    ]);
+
+    const fragment = buildFragment(
+      [
+        { iv, size: a.length },
+        { iv, size: b.length },
+      ],
+      cipher,
+      { sencCount: 1 }
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/senc 样本数与 trun 不一致/);
+  });
+
+  it("非首个 sample description 明确报错", async () => {
+    const sample = ascii("payload-data");
+    const iv = hex("0000000000000007");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher,
+      // 0x000002 = sample-description-index-present，值紧随 track_ID 之后
+      { tfhdFlags: 0x000002, tfhdExtra: u32(2) }
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, tracks)
+    ).rejects.toThrow(/非首个 sample description/);
   });
 });

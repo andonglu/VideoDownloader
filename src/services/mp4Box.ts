@@ -40,6 +40,11 @@ export function readU64(bytes: Uint8Array, offset: number): number {
   return readU32(bytes, offset) * 2 ** 32 + readU32(bytes, offset + 4);
 }
 
+/** 读取 4 字节大端有符号整数（如 trun.data_offset 是有符号 int(32)） */
+export function readI32(bytes: Uint8Array, offset: number): number {
+  return readU32(bytes, offset) | 0;
+}
+
 export function readU16(bytes: Uint8Array, offset: number): number {
   return (bytes[offset] << 8) | bytes[offset + 1];
 }
