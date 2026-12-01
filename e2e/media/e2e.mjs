@@ -54,7 +54,15 @@ import {
 } from "../lib.mjs";
 
 import { startMediaServer } from "./server.mjs";
-import { compareMedia, probeMedia, decodeCheck } from "./verify.mjs";
+import {
+  compareMedia,
+  probeMedia,
+  decodeCheck,
+  checksMarkdown,
+  summarizeText,
+  PASS,
+  FAIL,
+} from "./verify.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
@@ -255,15 +263,15 @@ async function waitForDownloadReady(popup, frag, timeout = 25000) {
 /** 单独校验「音轨产物」（音频专用文件不含视频轨，无法走 compareMedia） */
 function compareAudioOnly(sourceFile, outputFile) {
   const checks = [];
-  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+  const add = (name, status, detail) => checks.push({ name, status, detail });
 
   const source = probeMedia(sourceFile);
   const output = probeMedia(outputFile);
 
-  add("源音轨可读取", source.ok, source.ok ? "ok" : source.error);
+  add("源音轨可读取", source.ok ? PASS : FAIL, source.ok ? "ok" : source.error);
   if (!source.ok) return { ok: false, checks, source, output };
 
-  add("产物可读取", output.ok, output.ok ? "ok" : output.error);
+  add("产物可读取", output.ok ? PASS : FAIL, output.ok ? "ok" : output.error);
   if (!output.ok) return { ok: false, checks, source, output };
 
   const s = source.media;
@@ -271,27 +279,27 @@ function compareAudioOnly(sourceFile, outputFile) {
 
   add(
     "音频轨存在",
-    !!o.audio,
+    o.audio ? PASS : FAIL,
     o.audio
       ? `${o.audio.codec_name} ${o.audio.sample_rate}Hz ${o.audio.channels}ch`
       : "产物无音频轨"
   );
-  add("产物无视频轨", !o.video, o.video ? "产物含视频轨" : "ok");
+  add("产物无视频轨", o.video ? FAIL : PASS, o.video ? "产物含视频轨" : "ok");
 
   if (s.audio && o.audio) {
     add(
       "音频编码一致",
-      s.audio.codec_name === o.audio.codec_name,
+      s.audio.codec_name === o.audio.codec_name ? PASS : FAIL,
       `源 ${s.audio.codec_name} / 产物 ${o.audio.codec_name}`
     );
     add(
       "采样率一致",
-      s.audio.sample_rate === o.audio.sample_rate,
+      s.audio.sample_rate === o.audio.sample_rate ? PASS : FAIL,
       `源 ${s.audio.sample_rate} / 产物 ${o.audio.sample_rate}`
     );
     add(
       "声道数一致",
-      s.audio.channels === o.audio.channels,
+      s.audio.channels === o.audio.channels ? PASS : FAIL,
       `源 ${s.audio.channels} / 产物 ${o.audio.channels}`
     );
   }
@@ -299,18 +307,18 @@ function compareAudioOnly(sourceFile, outputFile) {
   const tolerance = Math.max(0.3, s.duration * 0.03);
   add(
     "时长合理",
-    Math.abs(s.duration - o.duration) <= tolerance,
+    Math.abs(s.duration - o.duration) <= tolerance ? PASS : FAIL,
     `源 ${s.duration.toFixed(2)}s / 产物 ${o.duration.toFixed(2)}s（容差 ${tolerance.toFixed(2)}s）`
   );
 
   const decoded = decodeCheck(outputFile);
   add(
     "产物可完整解码",
-    decoded.ok,
+    decoded.ok ? PASS : FAIL,
     decoded.ok ? "ffmpeg 解码无错误" : decoded.errors.slice(0, 3).join(" | ")
   );
 
-  return { ok: checks.every((c) => c.ok), checks, source, output };
+  return { ok: checks.every((c) => c.status !== FAIL), checks, source, output };
 }
 
 /** 统计播放列表的分片数（#EXTINF 行数） */
@@ -349,16 +357,6 @@ function toFrag(relPath) {
   return `/${relPath.replace(/^samples\//, "")}`;
 }
 
-function checksTable(checks) {
-  return [
-    "| 检查项 | 结果 | 说明 |",
-    "| --- | --- | --- |",
-    ...checks.map(
-      (c) => `| ${c.name} | ${c.ok ? "通过" : "**失败**"} | ${c.detail} |`
-    ),
-  ].join("\n");
-}
-
 function mediaSummary(media) {
   if (!media) return "-";
   const v = media.video
@@ -374,7 +372,7 @@ function mediaSummary(media) {
 function failedComparison(detail) {
   return {
     ok: false,
-    checks: [{ name: "产物文件存在", ok: false, detail }],
+    checks: [{ name: "产物文件存在", status: FAIL, detail }],
   };
 }
 
@@ -595,7 +593,7 @@ try {
         output: videoProduct?.file ?? null,
         size: videoProduct?.size ?? 0,
         remuxHasAudio,
-        checks: comparison.checks.map((c) => `${c.name}:${c.ok ? "ok" : "FAIL"}`),
+        checks: comparison.checks.map((c) => `${c.name}:${c.status}`),
       })
     );
 
@@ -614,7 +612,7 @@ try {
           output: audioProduct?.file ?? null,
           size: audioProduct?.size ?? 0,
           checks: audioComparison.checks.map(
-            (c) => `${c.name}:${c.ok ? "ok" : "FAIL"}`
+            (c) => `${c.name}:${c.status}`
           ),
         })
       );
@@ -834,10 +832,17 @@ function writeReport(report) {
       "",
       "### 解码检查结果",
       "",
-      checksTable(sample.comparison.checks),
+      `- 视频产物：${summarizeText(sample.comparison.checks)}`,
+      "",
+      checksMarkdown(sample.comparison.checks),
       "",
       sample.audioComparison
-        ? ["音轨产物：", "", checksTable(sample.audioComparison.checks), ""].join("\n")
+        ? [
+            `- 音轨产物：${summarizeText(sample.audioComparison.checks)}`,
+            "",
+            checksMarkdown(sample.audioComparison.checks),
+            "",
+          ].join("\n")
         : null,
       "### 结论",
       "",

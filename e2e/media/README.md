@@ -142,14 +142,20 @@ node e2e/media/verify.mjs compare <source> <output> [--label id]  # 对比源与
   结果写入 `reports/selfcheck.{json,md}`。
 - `compare`：对「源播放列表」与「下载（合并后）产物」比较，检查项包括
   源/产物可读取、视频轨存在、音频轨存在、视频编码一致、视频分辨率一致、视频帧率一致、
+  **视频平均帧率一致**、**视频帧数一致**、
   音频编码一致、音频采样率一致、音频声道数一致、
   时长合理（容差 3% 或 0.3s）、音视频时间轴正常（起播偏移 ≤ 1s）、产物可完整解码，
   结果写入 `reports/compare-<label>.{json,md}`。
+- **检查项三态（V0.2.6.1-B）**：每项结果为 `通过` / `失败` / `跳过`。
+  `跳过` 表示前提不满足（如源本身无音频）或取不到数据而**未真正校验**，
+  **不计入通过数**、也不导致整体失败；整体 `ok` 仅由 `失败` 决定。
+- **帧数一致**：以 `ffprobe -count_frames` 实际解码计数（`nb_read_frames`）比较源与产物，
+  容差 `max(1, 源帧数 1%)`（V0.2.6.1-B 实测源 = 产物 = 150 帧）。
 - **不复用整文件 SHA256 比较**：HLS 的 TS / fMP4 分片合并后的容器与源文件本就不同，
   只能比较媒体流属性与解码结果。
 
-验证能力也以函数形式导出（`probeMedia` / `decodeCheck` / `compareMedia`），
-可直接被后续端到端脚本复用。
+验证能力也以函数形式导出（`probeMedia` / `decodeCheck` / `compareMedia` /
+`countVideoFrames` / `checksMarkdown` / `summarizeChecks`），可直接被后续端到端脚本复用。
 
 ## 7. 端到端全形态闭环（D3-B / D3-C）
 

@@ -67,6 +67,14 @@ function list(prefix, suffix = ".json") {
 const stamp = (r) => (r?.generatedAt ? r.generatedAt : "-");
 const line = (ok) => (ok ? "通过" : "**失败**");
 
+/** 检查项三态渲染；兼容旧二元 `ok` 字段（历史 compare 报告） */
+const checkLabel = (c) => {
+  const status = c.status ?? (c.ok ? "pass" : "fail");
+  if (status === "pass") return "通过";
+  if (status === "skip") return "跳过";
+  return "**失败**";
+};
+
 const lines = [];
 const push = (...xs) => lines.push(...xs);
 
@@ -139,7 +147,7 @@ if (compares.length) {
       "",
       "| 检查项 | 结果 | 说明 |",
       "| --- | --- | --- |",
-      ...c.checks.map((k) => `| ${k.name} | ${line(k.ok)} | ${k.detail} |`),
+      ...c.checks.map((k) => `| ${k.name} | ${checkLabel(k)} | ${k.detail} |`),
       ""
     );
   }

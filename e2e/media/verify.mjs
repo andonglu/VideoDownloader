@@ -157,6 +157,67 @@ export function parseRational(text) {
   return num / den;
 }
 
+// ---------- 检查项三态 ----------
+
+/**
+ * 检查项三态取值。
+ *
+ * - `pass`：检查真实成立；
+ * - `fail`：检查明确不成立；
+ * - `skip`：因前提不满足（如源本身无音频）或取不到数据而**未校验**。
+ *
+ * 关键口径：**`skip` 不计入通过数**，也不导致整体失败——避免「没有验证任何东西」的项被算作通过。
+ */
+export const PASS = "pass";
+export const FAIL = "fail";
+export const SKIP = "skip";
+
+/** 三态 → 报告文字 */
+export function statusLabel(status) {
+  if (status === PASS) return "通过";
+  if (status === SKIP) return "跳过";
+  return "**失败**";
+}
+
+/** 汇总三态计数（skip 单列，不并入通过） */
+export function summarizeChecks(checks) {
+  return {
+    pass: checks.filter((c) => c.status === PASS).length,
+    fail: checks.filter((c) => c.status === FAIL).length,
+    skip: checks.filter((c) => c.status === SKIP).length,
+  };
+}
+
+/** 汇总文案：如「通过 8 · 失败 0 · 跳过 1」 */
+export function summarizeText(checks) {
+  const { pass, fail, skip } = summarizeChecks(checks);
+  return `通过 ${pass} · 失败 ${fail} · 跳过 ${skip}`;
+}
+
+/** 读取视频轨实际解码帧数（`nb_read_frames`，需 `-count_frames` 完整解码）；取不到返回 null */
+export function countVideoFrames(file) {
+  try {
+    const out = execFileSync(
+      "ffprobe",
+      [
+        "-v", "error",
+        ...hlsFlags(file),
+        "-count_frames",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=nb_read_frames",
+        "-of", "json",
+        file,
+      ],
+      { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }
+    );
+
+    const frames = Number(JSON.parse(out).streams?.[0]?.nb_read_frames);
+    return Number.isFinite(frames) && frames > 0 ? frames : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 对比源媒体与下载产物。
  *
@@ -165,18 +226,18 @@ export function parseRational(text) {
  */
 export function compareMedia(sourceFile, outputFile) {
   const checks = [];
-  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+  const add = (name, status, detail) => checks.push({ name, status, detail });
 
   const source = probeMedia(sourceFile);
   const output = probeMedia(outputFile);
 
-  add("源媒体可读取", source.ok, source.ok ? "ok" : source.error);
+  add("源媒体可读取", source.ok ? PASS : FAIL, source.ok ? "ok" : source.error);
 
   if (!source.ok) {
     return { ok: false, checks, source, output };
   }
 
-  add("产物可读取", output.ok, output.ok ? "ok" : output.error);
+  add("产物可读取", output.ok ? PASS : FAIL, output.ok ? "ok" : output.error);
 
   if (!output.ok) {
     return { ok: false, checks, source, output };
@@ -185,23 +246,32 @@ export function compareMedia(sourceFile, outputFile) {
   const s = source.media;
   const o = output.media;
 
-  add("视频轨存在", !!o.video, o.video ? `${o.video.codec_name} ${o.video.width}x${o.video.height}` : "产物无视频轨");
+  add(
+    "视频轨存在",
+    o.video ? PASS : FAIL,
+    o.video ? `${o.video.codec_name} ${o.video.width}x${o.video.height}` : "产物无视频轨"
+  );
 
   if (s.audio) {
-    add("音频轨存在", !!o.audio, o.audio ? `${o.audio.codec_name} ${o.audio.sample_rate}Hz` : "产物无音频轨，源含音频");
+    add(
+      "音频轨存在",
+      o.audio ? PASS : FAIL,
+      o.audio ? `${o.audio.codec_name} ${o.audio.sample_rate}Hz` : "产物无音频轨，源含音频"
+    );
   } else {
-    add("音频轨存在", true, "源本身无音频，跳过");
+    // 源本身无音频：该项无对象可校验，记为「跳过」而非「通过」
+    add("音频轨存在", SKIP, "源本身无音频，未校验");
   }
 
   if (s.video && o.video) {
     add(
       "视频编码一致",
-      s.video.codec_name === o.video.codec_name,
+      s.video.codec_name === o.video.codec_name ? PASS : FAIL,
       `源 ${s.video.codec_name} / 产物 ${o.video.codec_name}`
     );
     add(
       "视频分辨率一致",
-      s.video.width === o.video.width && s.video.height === o.video.height,
+      s.video.width === o.video.width && s.video.height === o.video.height ? PASS : FAIL,
       `源 ${s.video.width}x${s.video.height} / 产物 ${o.video.width}x${o.video.height}`
     );
 
@@ -209,35 +279,51 @@ export function compareMedia(sourceFile, outputFile) {
     const outFps = parseRational(o.video.r_frame_rate);
     add(
       "视频帧率一致",
-      srcFps !== null && outFps !== null && Math.abs(srcFps - outFps) < 0.01,
+      srcFps !== null && outFps !== null && Math.abs(srcFps - outFps) < 0.01 ? PASS : FAIL,
       `源 ${s.video.r_frame_rate} / 产物 ${o.video.r_frame_rate}`
     );
+
+    // 平均帧率：识别 VFR / CFR 差异（与 r_frame_rate 互为补充）
+    const srcAvg = parseRational(s.video.avg_frame_rate);
+    const outAvg = parseRational(o.video.avg_frame_rate);
+    if (srcAvg !== null && outAvg !== null) {
+      add(
+        "视频平均帧率一致",
+        Math.abs(srcAvg - outAvg) < 0.01 ? PASS : FAIL,
+        `源 ${s.video.avg_frame_rate} / 产物 ${o.video.avg_frame_rate}`
+      );
+    } else {
+      add(
+        "视频平均帧率一致",
+        SKIP,
+        `取不到 avg_frame_rate（源 ${s.video.avg_frame_rate} / 产物 ${o.video.avg_frame_rate}）`
+      );
+    }
   }
 
   if (s.audio && o.audio) {
     add(
       "音频编码一致",
-      s.audio.codec_name === o.audio.codec_name,
+      s.audio.codec_name === o.audio.codec_name ? PASS : FAIL,
       `源 ${s.audio.codec_name} / 产物 ${o.audio.codec_name}`
     );
     add(
       "音频采样率一致",
-      s.audio.sample_rate === o.audio.sample_rate,
+      s.audio.sample_rate === o.audio.sample_rate ? PASS : FAIL,
       `源 ${s.audio.sample_rate}Hz / 产物 ${o.audio.sample_rate}Hz`
     );
     add(
       "音频声道数一致",
-      s.audio.channels === o.audio.channels,
+      s.audio.channels === o.audio.channels ? PASS : FAIL,
       `源 ${s.audio.channels}ch / 产物 ${o.audio.channels}ch`
     );
   }
 
   // 时长合理：允许 0.3 秒或 3% 的误差（分片边界、容器时间基差异），取较大者
   const tolerance = Math.max(0.3, s.duration * 0.03);
-  const durationOk = Math.abs(s.duration - o.duration) <= tolerance;
   add(
     "时长合理",
-    durationOk,
+    Math.abs(s.duration - o.duration) <= tolerance ? PASS : FAIL,
     `源 ${s.duration.toFixed(2)}s / 产物 ${o.duration.toFixed(2)}s（容差 ${tolerance.toFixed(2)}s）`
   );
 
@@ -248,19 +334,40 @@ export function compareMedia(sourceFile, outputFile) {
     );
     add(
       "音视频时间轴正常",
-      skew <= 1,
+      skew <= 1 ? PASS : FAIL,
       `起播偏移 ${skew.toFixed(3)}s（阈值 1s）`
     );
+  }
+
+  // 帧数一致：B0 实测源 / 产物帧数相同，容差取 max(1, 源帧数 1%)
+  if (s.video && o.video) {
+    const srcFrames = countVideoFrames(sourceFile);
+    const outFrames = countVideoFrames(outputFile);
+
+    if (srcFrames !== null && outFrames !== null) {
+      const framesTolerance = Math.max(1, Math.round(srcFrames * 0.01));
+      add(
+        "视频帧数一致",
+        Math.abs(srcFrames - outFrames) <= framesTolerance ? PASS : FAIL,
+        `源 ${srcFrames} 帧 / 产物 ${outFrames} 帧（容差 ${framesTolerance}）`
+      );
+    } else {
+      add(
+        "视频帧数一致",
+        SKIP,
+        `取不到帧数（源 ${srcFrames ?? "-"} / 产物 ${outFrames ?? "-"}）`
+      );
+    }
   }
 
   const decoded = decodeCheck(outputFile);
   add(
     "产物可完整解码",
-    decoded.ok,
+    decoded.ok ? PASS : FAIL,
     decoded.ok ? "ffmpeg 解码无错误" : decoded.errors.slice(0, 3).join(" | ")
   );
 
-  return { ok: checks.every((c) => c.ok), checks, source, output };
+  return { ok: checks.every((c) => c.status !== FAIL), checks, source, output };
 }
 
 // ---------- 报告 ----------
@@ -290,12 +397,13 @@ function mediaLine(media) {
   return `${v} / ${a}`;
 }
 
-function checksMarkdown(checks) {
+/** 检查项表格（三态渲染）；供本文件与 e2e.mjs 复用 */
+export function checksMarkdown(checks) {
   return [
     "| 检查项 | 结果 | 说明 |",
     "| --- | --- | --- |",
     ...checks.map(
-      (c) => `| ${c.name} | ${c.ok ? "通过" : "**失败**"} | ${c.detail} |`
+      (c) => `| ${c.name} | ${statusLabel(c.status)} | ${c.detail} |`
     ),
   ].join("\n");
 }
@@ -392,7 +500,7 @@ function runCompare(argv) {
     `- 生成时间：${report.generatedAt}`,
     `- 源：${source}`,
     `- 产物：${output}`,
-    `- 结果：${result.ok ? "通过" : "**存在失败项**"}`,
+    `- 结果：${result.ok ? "通过" : "**存在失败项**"}（${summarizeText(result.checks)}）`,
     "",
     "## 媒体属性",
     "",
