@@ -207,6 +207,23 @@ describe("HLS 分片加密信息", () => {
     expect(plan.init).toEqual({ uri: "init.mp4" });
   });
 
+  it("SAMPLE-AES-CTR 被放行并保留密钥地址", () => {
+    const plan = planHlsFragments(
+      playlist([
+        segment(0, "seg.m4s", undefined, undefined, {
+          method: "SAMPLE-AES-CTR",
+          uri: "https://cdn.example.com/key.bin",
+        }),
+      ])
+    );
+
+    expect(plan.segments[0].key).toEqual({
+      method: "SAMPLE-AES-CTR",
+      uri: "https://cdn.example.com/key.bin",
+      iv: "00000000000000000000000000000000",
+    });
+  });
+
   it("不支持的加密方式在规划阶段抛出异常", () => {
     expect(() =>
       planHlsFragments(

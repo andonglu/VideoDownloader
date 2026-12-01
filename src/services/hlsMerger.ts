@@ -18,6 +18,7 @@
  */
 import { getSegments, getTask } from "./hlsStorage";
 import { remuxFmp4 } from "./mp4Remux";
+import { stripCencFromInit } from "./cencDecrypt";
 import type {
   HlsStorageTask,
   StoredHlsSegment,
@@ -65,6 +66,20 @@ const TRACK_TYPES: Record<HlsMergeKind, TrackTypes> = {
 
 const FMP4_MIME = "video/mp4";
 const TS_MIME = "video/mp2t";
+
+/**
+ * 合并前把初始化段的加密样本入口还原为明文（encv/enca → frma 声明的
+ * 原始格式，并去掉 sinf）。分片在下载阶段已解密，若保留加密描述，
+ * 播放器会再次按加密流处理。未声明 CENC 时原样返回，可无脑调用。
+ */
+async function plainInitBlob(blob: Blob): Promise<Blob> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const plain = stripCencFromInit(bytes);
+
+  return plain.length === bytes.length
+    ? blob
+    : new Blob([plain], { type: blob.type });
+}
 
 /** 媒体分片按序号升序 */
 function mediaSegments(
@@ -154,7 +169,7 @@ export async function mergeTaskSegments(
   // 初始化段必须排在最前，其后才是媒体分片
   const parts: Blob[] = [];
 
-  if (init) parts.push(init.blob);
+  if (init) parts.push(await plainInitBlob(init.blob));
 
   for (const segment of media) {
     parts.push(segment.blob);

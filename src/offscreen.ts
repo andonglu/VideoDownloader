@@ -33,6 +33,10 @@ import {
   rebuildTaskSnapshot,
 } from "./services/hlsRecovery";
 import {
+  readTrackEncryption,
+  type TrackEncryption,
+} from "./services/cencDecrypt";
+import {
   mergeTaskProduct,
   mergeTaskSegments,
   type HlsMergeResult,
@@ -694,6 +698,42 @@ async function persistTask(
 }
 
 /**
+ * SAMPLE-AES-CTR 轨道解密所需的各轨加密参数。
+ *
+ * 仅当分片声明 SAMPLE-AES-CTR 且已拿到初始化段时解析。初始化段本身以
+ * 原始形式落库（保留 encv/enca 内的 sinf 描述），因此续传时同样能解析；
+ * 合并阶段再统一还原为明文样本入口。
+ */
+async function cencTrackEncryption(
+  spec: TrackSpec,
+  init: SegmentDownloadResult | undefined
+): Promise<Map<number, TrackEncryption> | undefined> {
+  const encrypted = spec.plan.segments.some(
+    (fragment) => fragment.key?.method === "SAMPLE-AES-CTR"
+  );
+
+  if (!encrypted) return undefined;
+
+  if (!init?.ok || !init.blob) {
+    throw new Error(
+      `${spec.label}SAMPLE-AES-CTR 缺少初始化段，无法确定样本加密参数`
+    );
+  }
+
+  const tracks = readTrackEncryption(
+    new Uint8Array(await init.blob.arrayBuffer())
+  );
+
+  if (tracks.size === 0) {
+    throw new Error(
+      `${spec.label}初始化段未声明 CENC 加密，无法解密分片`
+    );
+  }
+
+  return tracks;
+}
+
+/**
  * 下载一个轨道：先取初始化段（EXT-X-MAP），再并发取媒体分片。
  *
  * 返回 null 表示执行代号已失效（暂停 / 取消），由调用方直接结束；
@@ -742,11 +782,15 @@ async function downloadTrack(
 
   const initBytes = init?.ok ? init.bytes : 0;
 
+  // SAMPLE-AES-CTR 时从初始化段解析各轨加密参数，供分片逐样本解密
+  const cenc = await cencTrackEncryption(spec, init);
+
   const results = await downloadSegments(spec.plan.segments, {
     concurrency: CONCURRENCY,
     maxRetries: MAX_RETRIES,
     previous: spec.previous,
     signal,
+    cenc,
     onSegment: (result, index) => {
       if (!result.ok) return;
 

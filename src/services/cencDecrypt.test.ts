@@ -1,0 +1,348 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  childBoxes,
+  concatBytes,
+  makeBox,
+  parseBoxes,
+  writeU32,
+} from "./mp4Box";
+
+import {
+  decryptCencFragment,
+  hasCencInit,
+  readTrackEncryption,
+  stripCencFromInit,
+} from "./cencDecrypt";
+
+/** 000102…0f */
+const KEY = Uint8Array.from({ length: 16 }, (_, i) => i);
+
+const TRACK_ID = 1;
+const IV_SIZE = 8;
+
+function ascii(text: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(text, (char) => char.charCodeAt(0));
+}
+
+function hex(text: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(text.length / 2);
+
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(text.slice(i * 2, i * 2 + 2), 16);
+  }
+
+  return out;
+}
+
+function u32(value: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(4);
+  writeU32(bytes, 0, value);
+  return bytes;
+}
+
+function u16(value: number): Uint8Array<ArrayBuffer> {
+  return new Uint8Array([(value >> 8) & 0xff, value & 0xff]);
+}
+
+/** tenc：ver/flags(4) + reserved(1) + reserved(1) + isProtected(1) + ivSize(1) + KID(16) */
+function tencPayload(ivSize: number): Uint8Array<ArrayBuffer> {
+  const payload = new Uint8Array(24);
+  payload[6] = 1;
+  payload[7] = ivSize;
+  return payload;
+}
+
+/** encv 样本入口：78 字节固定头 + avcC + sinf(frma/schm/schi(tenc)) */
+function encvEntry(): Uint8Array<ArrayBuffer> {
+  const fixed = new Uint8Array(78);
+
+  const frma = makeBox("frma", ascii("avc1"));
+
+  const schm = makeBox(
+    "schm",
+    // schm 是 full box：ver/flags(4) + scheme_type(4) + scheme_version(4)
+    concatBytes([u32(0), ascii("cenc"), u32(0x0001_0000)])
+  );
+
+  const schi = makeBox("schi", makeBox("tenc", tencPayload(IV_SIZE)));
+
+  const sinf = makeBox("sinf", concatBytes([frma, schm, schi]));
+
+  return makeBox(
+    "encv",
+    concatBytes([fixed, makeBox("avcC", new Uint8Array(4)), sinf])
+  );
+}
+
+/** 最小化但结构完整的初始化段：ftyp + moov(trak(tkhd/mdia(minf(stbl(stsd(encv)))))） */
+function encryptedInit(): Uint8Array<ArrayBuffer> {
+  const tkhdPayload = new Uint8Array(20);
+  writeU32(tkhdPayload, 12, TRACK_ID);
+  const tkhd = makeBox("tkhd", tkhdPayload);
+
+  const stsd = makeBox(
+    "stsd",
+    concatBytes([u32(0), u32(1), encvEntry()])
+  );
+
+  const mdia = makeBox(
+    "mdia",
+    makeBox("minf", makeBox("stbl", stsd))
+  );
+
+  const trak = makeBox("trak", concatBytes([tkhd, mdia]));
+
+  const ftyp = makeBox("ftyp", concatBytes([ascii("isom"), u32(0)]));
+
+  return concatBytes([ftyp, makeBox("moov", trak)]);
+}
+
+interface SamplePlan {
+  iv: Uint8Array<ArrayBuffer>;
+  size: number;
+  subsamples?: Array<{ clear: number; protected: number }>;
+}
+
+function buildTraf(
+  samples: SamplePlan[],
+  dataOffset: number
+): Uint8Array<ArrayBuffer> {
+  const tfhd = makeBox("tfhd", concatBytes([u32(0), u32(TRACK_ID)]));
+
+  // flags：data_offset(0x1) + sample_size(0x2 00)
+  const trunFlags = 0x000001 | 0x000200;
+  const trunParts: Uint8Array[] = [
+    u32(trunFlags),
+    u32(samples.length),
+    u32(dataOffset),
+  ];
+
+  for (const sample of samples) trunParts.push(u32(sample.size));
+
+  const trun = makeBox("trun", concatBytes(trunParts));
+
+  const hasSub = samples.some((sample) => sample.subsamples);
+  const sencParts: Uint8Array[] = [
+    u32(hasSub ? 0x000002 : 0),
+    u32(samples.length),
+  ];
+
+  for (const sample of samples) {
+    sencParts.push(sample.iv);
+
+    if (!hasSub) continue;
+
+    const subs = sample.subsamples ?? [];
+    sencParts.push(u16(subs.length));
+
+    for (const sub of subs) {
+      sencParts.push(
+        concatBytes([u16(sub.clear), u32(sub.protected)])
+      );
+    }
+  }
+
+  const senc = makeBox("senc", concatBytes(sencParts));
+
+  return makeBox("traf", concatBytes([tfhd, trun, senc]));
+}
+
+function buildFragment(
+  samples: SamplePlan[],
+  cipher: Uint8Array<ArrayBuffer>
+): Uint8Array<ArrayBuffer> {
+  // 先占位测量 moof 长度：dataOffset 字段恒为 4 字节，长度不受取值影响
+  const placeholder = buildTraf(samples, 0);
+  const moofSize = makeBox("moof", placeholder).length;
+  const dataOffset = moofSize + 8; // mdat 头部 8 字节
+
+  const moof = makeBox("moof", buildTraf(samples, dataOffset));
+
+  return concatBytes([moof, makeBox("mdat", cipher)]);
+}
+
+/** 用与解密一致的规则（IV 补足 16 字节、整段连续）加密一段明文 */
+async function encrypt(
+  plain: Uint8Array<ArrayBuffer>,
+  iv: Uint8Array<ArrayBuffer>
+): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    KEY,
+    { name: "AES-CTR" },
+    false,
+    ["encrypt"]
+  );
+
+  const counter = new Uint8Array(16);
+  counter.set(iv);
+
+  const out = await crypto.subtle.encrypt(
+    { name: "AES-CTR", counter, length: 128 },
+    key,
+    plain
+  );
+
+  return new Uint8Array(out);
+}
+
+function mdatPayload(fragment: Uint8Array): Uint8Array {
+  const mdat = parseBoxes(fragment).find(
+    (box) => box.type === "mdat"
+  );
+
+  if (!mdat) throw new Error("缺少 mdat");
+
+  return fragment.subarray(
+    mdat.start + mdat.headerSize,
+    mdat.start + mdat.size
+  );
+}
+
+/** 取出 stsd 中的第一个样本入口类型 */
+function sampleEntryType(init: Uint8Array): string {
+  const child = (parent: ReturnType<typeof parseBoxes>[number], type: string) => {
+    const found = childBoxes(init, parent).find(
+      (item) => item.type === type
+    );
+    if (!found) throw new Error(`缺少 ${type}`);
+    return found;
+  };
+
+  const moov = parseBoxes(init).find((box) => box.type === "moov");
+  if (!moov) throw new Error("缺少 moov");
+
+  const trak = child(moov, "trak");
+  const mdia = child(trak, "mdia");
+  const minf = child(mdia, "minf");
+  const stbl = child(minf, "stbl");
+  const stsd = child(stbl, "stsd");
+
+  const entries = parseBoxes(
+    init,
+    stsd.start + stsd.headerSize + 8,
+    stsd.start + stsd.size
+  );
+
+  return entries[0].type;
+}
+
+describe("CENC 初始化段解析", () => {
+  it("读取每轨 IV 长度并识别 CENC", () => {
+    const tracks = readTrackEncryption(encryptedInit());
+
+    expect(hasCencInit(encryptedInit())).toBe(true);
+    expect(tracks.get(TRACK_ID)?.ivSize).toBe(IV_SIZE);
+  });
+
+  it("还原加密样本入口为明文格式并去掉 sinf", () => {
+    const plain = stripCencFromInit(encryptedInit());
+
+    expect(sampleEntryType(plain)).toBe("avc1");
+
+    const text = new TextDecoder("latin1").decode(plain);
+    expect(text).not.toContain("sinf");
+    expect(text).not.toContain("encv");
+    expect(readTrackEncryption(plain).size).toBe(0);
+  });
+
+  it("未加密的初始化段原样返回", () => {
+    const plain = concatBytes([
+      makeBox("ftyp", ascii("isom")),
+      makeBox("moov", makeBox("trak", makeBox("tkhd", new Uint8Array(20)))),
+    ]);
+
+    expect(stripCencFromInit(plain)).toBe(plain);
+    expect(hasCencInit(plain)).toBe(false);
+  });
+});
+
+describe("CENC 分片逐样本解密", () => {
+  it("无子样本时整样本解密", async () => {
+    const first = ascii("hello-world-0123456789");
+    const second = ascii("second-sample-bytes");
+    const iv0 = hex("0000000000000001");
+    const iv1 = hex("0000000000000002");
+
+    const cipher = concatBytes([
+      await encrypt(first, iv0),
+      await encrypt(second, iv1),
+    ]);
+
+    const fragment = buildFragment(
+      [
+        { iv: iv0, size: first.length },
+        { iv: iv1, size: second.length },
+      ],
+      cipher
+    );
+
+    const tracks = readTrackEncryption(encryptedInit());
+    const plain = await decryptCencFragment(fragment, KEY, tracks);
+
+    expect(Array.from(mdatPayload(plain))).toEqual([
+      ...first,
+      ...second,
+    ]);
+  });
+
+  it("有子样本时只解密 protected 段且密钥流连续", async () => {
+    const clearA = ascii("AAAA");
+    const protB = ascii("BBBBBBBB");
+    const clearC = ascii("CC");
+    const protD = ascii("DDDDDD");
+    const plainSample = concatBytes([clearA, protB, clearC, protD]);
+
+    const iv = hex("0011223344556677");
+
+    // 加密侧与解密侧一致：把 protected 段拼接后整体加密
+    const encProtected = await encrypt(
+      concatBytes([protB, protD]),
+      iv
+    );
+
+    const cipher = concatBytes([
+      clearA,
+      encProtected.subarray(0, protB.length),
+      clearC,
+      encProtected.subarray(protB.length),
+    ]);
+
+    const fragment = buildFragment(
+      [
+        {
+          iv,
+          size: plainSample.length,
+          subsamples: [
+            { clear: clearA.length, protected: protB.length },
+            { clear: clearC.length, protected: protD.length },
+          ],
+        },
+      ],
+      cipher
+    );
+
+    const tracks = readTrackEncryption(encryptedInit());
+    const plain = await decryptCencFragment(fragment, KEY, tracks);
+
+    expect(Array.from(mdatPayload(plain))).toEqual([
+      ...plainSample,
+    ]);
+  });
+
+  it("缺少该轨加密参数时抛出异常", async () => {
+    const iv = hex("0000000000000009");
+    const sample = ascii("payload-data");
+    const cipher = await encrypt(sample, iv);
+
+    const fragment = buildFragment(
+      [{ iv, size: sample.length }],
+      cipher
+    );
+
+    await expect(
+      decryptCencFragment(fragment, KEY, new Map())
+    ).rejects.toThrow(/未找到 track/);
+  });
+});

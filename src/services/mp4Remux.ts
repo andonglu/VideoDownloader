@@ -17,11 +17,18 @@
  * 因此分片内的相对偏移不受重排影响。
  */
 
-/** 普通 box：4 字节长度 + 4 字节类型 */
-const HEADER_SIZE = 8;
-
-/** 大 box：4 字节长度 1 + 4 字节类型 + 8 字节 largesize */
-const LARGE_HEADER_SIZE = 16;
+import {
+  HEADER_SIZE,
+  childBoxes,
+  concatBytes,
+  makeBox,
+  parseBoxes,
+  readU32,
+  readU64,
+  sliceBox,
+  writeU32,
+  type Mp4Box,
+} from "./mp4Box";
 
 /** tkhd 负载（version/flags 之后）中 track_ID 的偏移 */
 const TKHD_TRACK_ID_V0 = 12;
@@ -41,139 +48,6 @@ const TRACK_ID_IN_TREX = 4;
 
 /** sidx 负载中 reference_ID 的偏移 */
 const SIDX_REFERENCE_ID = 4;
-
-interface Mp4Box {
-  type: string;
-
-  /** box 起始偏移（含头部） */
-  start: number;
-
-  /** box 总长度（含头部） */
-  size: number;
-
-  /** 头部长度：8 或 16 */
-  headerSize: number;
-}
-
-function readU32(bytes: Uint8Array, offset: number): number {
-  return (
-    ((bytes[offset] << 24) |
-      (bytes[offset + 1] << 16) |
-      (bytes[offset + 2] << 8) |
-      bytes[offset + 3]) >>>
-    0
-  );
-}
-
-function readU64(bytes: Uint8Array, offset: number): number {
-  return readU32(bytes, offset) * 2 ** 32 + readU32(bytes, offset + 4);
-}
-
-function writeU32(
-  bytes: Uint8Array,
-  offset: number,
-  value: number
-): void {
-  bytes[offset] = (value >>> 24) & 0xff;
-  bytes[offset + 1] = (value >>> 16) & 0xff;
-  bytes[offset + 2] = (value >>> 8) & 0xff;
-  bytes[offset + 3] = value & 0xff;
-}
-
-function boxType(bytes: Uint8Array, offset: number): string {
-  return String.fromCharCode(
-    bytes[offset],
-    bytes[offset + 1],
-    bytes[offset + 2],
-    bytes[offset + 3]
-  );
-}
-
-/** 解析 [start, end) 范围内依次排列的 box */
-function parseBoxes(
-  bytes: Uint8Array,
-  start = 0,
-  end = bytes.length
-): Mp4Box[] {
-  const boxes: Mp4Box[] = [];
-
-  let offset = start;
-
-  while (offset + HEADER_SIZE <= end) {
-    const size32 = readU32(bytes, offset);
-    const type = boxType(bytes, offset + 4);
-
-    let size = size32;
-    let headerSize = HEADER_SIZE;
-
-    if (size32 === 1) {
-      if (offset + LARGE_HEADER_SIZE > end) {
-        throw new Error("MP4 box 头部不完整");
-      }
-
-      size = readU64(bytes, offset + 8);
-      headerSize = LARGE_HEADER_SIZE;
-    } else if (size32 === 0) {
-      // 长度为 0 表示延伸到末尾
-      size = end - offset;
-    }
-
-    if (size < headerSize || offset + size > end) {
-      throw new Error(`MP4 box「${type}」长度异常`);
-    }
-
-    boxes.push({ type, start: offset, size, headerSize });
-    offset += size;
-  }
-
-  return boxes;
-}
-
-/** 取 box 的原始字节（含头部） */
-function sliceBox(bytes: Uint8Array, box: Mp4Box): Uint8Array {
-  return bytes.slice(box.start, box.start + box.size);
-}
-
-function concatBytes(
-  parts: Uint8Array[]
-): Uint8Array<ArrayBuffer> {
-  const total = parts.reduce((sum, part) => sum + part.length, 0);
-
-  const out = new Uint8Array(total);
-
-  let offset = 0;
-
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-
-  return out;
-}
-
-/** 生成一个普通 box */
-function makeBox(type: string, payload: Uint8Array): Uint8Array {
-  const out = new Uint8Array(HEADER_SIZE + payload.length);
-
-  writeU32(out, 0, out.length);
-
-  for (let i = 0; i < 4; i++) {
-    out[4 + i] = type.charCodeAt(i);
-  }
-
-  out.set(payload, HEADER_SIZE);
-
-  return out;
-}
-
-/** box 的子 box 列表 */
-function childBoxes(bytes: Uint8Array, box: Mp4Box): Mp4Box[] {
-  return parseBoxes(
-    bytes,
-    box.start + box.headerSize,
-    box.start + box.size
-  );
-}
 
 /** 读取 trak 内 tkhd 声明的 track_ID */
 function tkhdTrackId(bytes: Uint8Array, trak: Mp4Box): number {

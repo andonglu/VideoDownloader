@@ -70,7 +70,9 @@ V0.2.5 —— HLS 分片下载、合并导出、加密解密、fMP4 复用，
 
 - [x] EXT-X-KEY / AES-128 整段分片解密（AES-128-CBC + PKCS7），
       密钥按 URI 拉取
-- [ ] SAMPLE-AES 未实现（需按容器还原加密样本）
+- [x] SAMPLE-AES-CTR（CENC / AES-128-CTR）逐样本解密：解析 init 段
+      `sinf/tenc` 与分片 `senc`/`trun`，还原加密样本
+- [ ] Apple SAMPLE-AES（cbcs 模式）未实现
 
 ### 独立音轨与复用（V0.2.5-A / C）
 
@@ -93,7 +95,8 @@ V0.2.5 —— HLS 分片下载、合并导出、加密解密、fMP4 复用，
 
 ## 已知限制
 
-- 加密仅支持整段 AES-128；SAMPLE-AES 未实现。
+- 加密支持整段 AES-128（AES-128-CBC + PKCS7）与 SAMPLE-AES-CTR
+  （CENC / AES-128-CTR）；Apple SAMPLE-AES（cbcs 模式）未实现。
 - 不绕过 DRM 或访问控制。
 
 ## 文件大小说明
@@ -135,5 +138,5 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
 ## 路线图
 
 - V0.2.5（D3）：真实 HLS 媒体兼容性验证 —— 使用真实可播放样本
-  （TS H.264+AAC、fMP4、独立音轨、AES-128），以 ffprobe 校验
+  （TS H.264+AAC、fMP4、独立音轨、AES-128、SAMPLE-AES-CTR/CENC），以 ffprobe 校验
   轨道 / 编码 / 时长 / 时间戳，并在 VLC / Chrome / Edge 实际播放。

@@ -12,6 +12,10 @@ import {
   fetchAes128Key,
   type HlsKeyBytes,
 } from "./hlsDecrypt";
+import {
+  decryptCencFragment,
+  type TrackEncryption,
+} from "./cencDecrypt";
 
 /** 字节范围（含首含尾） */
 export interface DownloadByteRange {
@@ -22,7 +26,7 @@ export interface DownloadByteRange {
   end: number;
 }
 
-/** 分片加密信息；目前支持整段 AES-128 */
+/** 分片加密信息；支持整段 AES-128 与 SAMPLE-AES-CTR（CENC） */
 export interface DownloadSegmentKey {
   /** 加密方式 */
   method: string;
@@ -30,7 +34,7 @@ export interface DownloadSegmentKey {
   /** 密钥地址 */
   uri?: string;
 
-  /** 归一化后的 16 字节 IV（hex） */
+  /** 归一化后的 16 字节 IV（hex）；仅 AES-128 使用 */
   iv?: string;
 }
 
@@ -139,6 +143,12 @@ export interface DownloadSegmentsOptions {
 
   /** 已有结果（续传）：ok 的分片会直接保留并跳过 */
   previous?: SegmentDownloadResult[];
+
+  /**
+   * SAMPLE-AES-CTR 初始化段解析出的各轨道加密参数（按 track_ID）。
+   * 分片声明 SAMPLE-AES-CTR 时据此逐样本解密。
+   */
+  cenc?: Map<number, TrackEncryption>;
 }
 
 const DEFAULT_CONCURRENCY = 4;
@@ -283,12 +293,15 @@ function loadAes128Key(
  * 按 EXT-X-KEY 解密分片；未声明加密时原样返回。
  *
  * `iv` 已在分片规划阶段归一化（显式 IV 或按媒体序号推导）。
+ * SAMPLE-AES-CTR 时 `cenc` 给出初始化段解析出的每轨 IV 长度，
+ * 分片按 senc/trun 描述的样本布局逐样本解密。
  */
 async function decodeSegmentBlob(
   key: DownloadSegmentKey,
   blob: Blob,
   cache: Map<string, Promise<HlsKeyBytes>>,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  cenc?: Map<number, TrackEncryption>
 ): Promise<Blob> {
   if (key.method === "AES-128") {
     if (!key.uri || !key.iv) {
@@ -305,6 +318,32 @@ async function decodeSegmentBlob(
       await blob.arrayBuffer(),
       keyBytes,
       key.iv
+    );
+
+    return new Blob([plain], { type: blob.type });
+  }
+
+  if (key.method === "SAMPLE-AES-CTR") {
+    if (!key.uri) {
+      throw new Error("SAMPLE-AES-CTR 分片缺少密钥地址");
+    }
+
+    if (!cenc || cenc.size === 0) {
+      throw new Error(
+        "缺少 SAMPLE-AES-CTR 初始化段，无法确定样本加密参数"
+      );
+    }
+
+    const keyBytes = await loadAes128Key(
+      key.uri,
+      cache,
+      fetchImpl
+    );
+
+    const plain = await decryptCencFragment(
+      new Uint8Array(await blob.arrayBuffer()),
+      keyBytes,
+      cenc
     );
 
     return new Blob([plain], { type: blob.type });
@@ -362,6 +401,7 @@ export async function downloadSegments(
     onSegment,
     signal,
     previous,
+    cenc,
   } = options;
 
   const specs: DownloadSegmentSpec[] = items.map((item) =>
@@ -488,7 +528,8 @@ export async function downloadSegments(
               spec.key,
               raw,
               keyCache,
-              fetchImpl
+              fetchImpl,
+              cenc
             )
           : raw;
 

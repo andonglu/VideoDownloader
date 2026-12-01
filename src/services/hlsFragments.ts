@@ -29,13 +29,13 @@ export interface HlsFragmentRange {
 
 /** 分片使用的加密信息；仅保留下载阶段解密所需字段 */
 export interface HlsFragmentKey {
-  /** 加密方式，目前仅支持 AES-128 */
+  /** 加密方式，目前支持 AES-128 与 SAMPLE-AES-CTR */
   method: string;
 
   /** 密钥地址 */
   uri?: string;
 
-  /** 归一化后的 16 字节 IV（hex）；AES-128 必需 */
+  /** 归一化后的 16 字节 IV（hex）；仅 AES-128 使用 */
   iv?: string;
 }
 
@@ -51,12 +51,16 @@ export interface HlsFragment {
   key?: HlsFragmentKey;
 }
 
-/** 可直接下载的加密方式：明文与整段 AES-128 */
-const SUPPORTED_KEY_METHODS = new Set(["AES-128"]);
+/** 可直接下载的加密方式：明文、整段 AES-128、SAMPLE-AES-CTR（CENC） */
+const SUPPORTED_KEY_METHODS = new Set([
+  "AES-128",
+  "SAMPLE-AES-CTR",
+]);
 
 /**
- * 拒绝需要按容器还原加密样本的加密方式（如 SAMPLE-AES）。
- * 在规划阶段失败，卡片即可给出明确原因，而不是等到每个分片下载后。
+ * 拒绝需要按容器还原加密样本、但当前无法处理的加密方式
+ * （如 Apple 的 SAMPLE-AES / cbcs 模式加密）。在规划阶段失败，
+ * 卡片即可给出明确原因，而不是等到每个分片下载后。
  */
 function assertSupportedKey(method: string): void {
   if (SUPPORTED_KEY_METHODS.has(method)) return;
