@@ -32,6 +32,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS = path.join(HERE, "reports");
 const OUT = path.join(HERE, "reports-summary.md");
 
+/** 扩展版本号取自 package.json，避免归档报告与代码版本不一致 */
+const { version } = JSON.parse(
+  fs.readFileSync(path.join(HERE, "..", "..", "package.json"), "utf8")
+);
+const VERSION = `V${version}`;
+
 /** 人工播放记录中的播放器维度（与 playback.mjs 的 results 字段一致） */
 const PLAYERS = ["vlc", "chrome", "edge", "potplayer"];
 
@@ -75,10 +81,10 @@ const playback = read("playback.json");
 const generatedAt = new Date().toISOString();
 
 push(
-  "# V0.2.5-D3 真实 HLS 媒体兼容性验收报告（归档）",
+  `# ${VERSION}-D3 真实 HLS 媒体兼容性验收报告（归档）`,
   "",
   `- 归档时间：${generatedAt}`,
-  `- 扩展版本：V0.2.5`,
+  `- 扩展版本：${VERSION}`,
   `- 数据来源：\`e2e/media/reports/\`（原始报告与产物不入库，本汇总入库）`,
   `- 生成方式：\`node e2e/media/archive.mjs\``,
   "",

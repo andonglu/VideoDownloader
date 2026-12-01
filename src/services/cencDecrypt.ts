@@ -13,12 +13,15 @@
  *   得到，样本之间各自从 0 计数；样本内含子样本时只解密 protected 段，
  *   且密钥流在各 protected 段之间连续（等价于把 protected 段拼接后整体解密）。
  *
- * 支持的布局：`cenc` 方案、`senc` 内嵌 IV（8/16 字节）、`default-base-is-moof`
- * 定位、首个 sample description、有无子样本两种样本布局。
+ * 支持的布局：`cenc` 方案、`senc` 内嵌 IV（8/16 字节）、以 moof 起始为基准的
+ * 样本定位（首个 traf 默认基准，或任一 traf 声明 `default-base-is-moof`）、
+ * 首个 sample description、有无子样本两种样本布局。
  *
  * 不支持（会明确抛错，不会静默产出损坏数据）：`cbcs` 等其它方案、constant IV
  * （per_sample_iv_size=0）、以 `base_data_offset` 定位的分片、非首个 sample
- * description、`saiz/saio`/`seig` 驱动的辅助加密信息。
+ * description、非首个 traf 且未声明 `default-base-is-moof` 的样本定位、
+ * 子样本长度与样本大小不一致、`senc` box 越界/截断、`saiz/saio`/`seig`
+ * 驱动的辅助加密信息。
  *
  * 不负责：密钥拉取、分片下载、合并与落盘。
  */
@@ -56,6 +59,8 @@ const TFHD_BASE_DATA_OFFSET = 0x000001;
 const TFHD_SAMPLE_DESCRIPTION_INDEX = 0x000002;
 const TFHD_DEFAULT_SAMPLE_DURATION = 0x000008;
 const TFHD_DEFAULT_SAMPLE_SIZE = 0x000010;
+/** 声明样本定位以所在 moof 起始为基准 */
+const TFHD_DEFAULT_BASE_IS_MOOF = 0x020000;
 
 /** trun 的 flags 位 */
 const TRUN_DATA_OFFSET = 0x000001;
@@ -539,24 +544,43 @@ function parseTrun(bytes: Uint8Array, trun: Mp4Box): TrunInfo {
   return { sampleCount, dataOffset, sampleSizes };
 }
 
-/** 解析 senc：按每样本 IV 长度依次取出 IV 与子样本划分 */
+/** senc box 越界 / 截断时的统一报错文案 */
+const SENC_TRUNCATED = "senc box 越界或被截断";
+
+/**
+ * 解析 senc：按每样本 IV 长度依次取出 IV 与子样本划分。
+ *
+ * 每次读取前都检查是否仍落在 senc box 内；`slice` 越界会静默截断、
+ * `readU16/readU32` 越界会静默读 0，因此边界必须在此显式判断，
+ * 不能依赖它们的越界行为。
+ */
 function parseSenc(
   bytes: Uint8Array,
   senc: Mp4Box,
   ivSize: number
 ): SampleEncryption[] {
+  const sencEnd = senc.start + senc.size;
+
   const payload = senc.start + senc.headerSize;
 
-  const flags = readU32(bytes, payload) & 0xffffff;
+  // flags(4) + sample_count(4)
+  if (payload + 8 > sencEnd) throw new Error(SENC_TRUNCATED);
 
-  let offset = payload + 4;
-  const count = readU32(bytes, offset);
-  offset += 4;
+  const flags = readU32(bytes, payload) & 0xffffff;
+  const count = readU32(bytes, payload + 4);
+
+  let offset = payload + 8;
+
+  const need = (n: number): void => {
+    if (offset + n > sencEnd) throw new Error(SENC_TRUNCATED);
+  };
 
   const hasSubsamples = (flags & SENC_SUBSAMPLES) !== 0;
   const samples: SampleEncryption[] = [];
 
   for (let i = 0; i < count; i++) {
+    need(ivSize);
+
     const iv = bytes.slice(offset, offset + ivSize);
     offset += ivSize;
 
@@ -565,12 +589,16 @@ function parseSenc(
       continue;
     }
 
+    need(2);
+
     const subsampleCount = readU16(bytes, offset);
     offset += 2;
 
     const subsamples: Subsample[] = [];
 
     for (let j = 0; j < subsampleCount; j++) {
+      need(6);
+
       subsamples.push({
         clear: readU16(bytes, offset),
         protected: readU32(bytes, offset + 2),
@@ -579,6 +607,11 @@ function parseSenc(
     }
 
     samples.push({ iv, subsamples });
+  }
+
+  // 解析必须恰好消耗 senc box，多出尾随字节视为布局异常
+  if (offset !== sencEnd) {
+    throw new Error("senc box 解析长度不符");
   }
 
   return samples;
@@ -605,12 +638,32 @@ async function decryptSample(
   const ranges: Array<[number, number]> = [];
 
   if (sample.subsamples && sample.subsamples.length > 0) {
+    // 子样本划分必须恰好覆盖整个样本（Σ(clear+protected) === size），
+    // 否则解密范围与样本边界不一致
+    const covered = sample.subsamples.reduce(
+      (sum, sub) => sum + sub.clear + sub.protected,
+      0
+    );
+
+    if (covered !== size) {
+      throw new Error(
+        `CENC 子样本长度与样本大小不一致（covered=${covered}, size=${size}）`
+      );
+    }
+
     let pos = start;
 
     for (const sub of sample.subsamples) {
       pos += sub.clear;
 
       if (sub.protected > 0) {
+        // 每段必须落在当前样本区间内；subarray 越界会静默截断，不能依赖
+        if (pos < start || pos + sub.protected > start + size) {
+          throw new Error(
+            `CENC 子样本长度与样本大小不一致（covered=${covered}, size=${size}）`
+          );
+        }
+
         ranges.push([pos, pos + sub.protected]);
       }
 
@@ -695,8 +748,13 @@ export async function decryptCencFragment(
     ["decrypt"]
   );
 
+  let trafIndex = 0;
+
   for (const traf of childBoxes(fragment, moof)) {
     if (traf.type !== "traf") continue;
+
+    const trafPosition = trafIndex;
+    trafIndex += 1;
 
     const tfhdBox = optionalChild(fragment, traf, "tfhd");
     const sencBox = optionalChild(fragment, traf, "senc");
@@ -710,6 +768,20 @@ export async function decryptCencFragment(
     // （CMAF 禁止 base-data-offset-present）
     if (tfhd.baseDataOffset !== undefined) {
       throw new Error("暂不支持以 base_data_offset 定位的分片");
+    }
+
+    // 定位基准规则（ISO 14496-12 §8.8.7 / §8.8.8）：
+    // - 声明了 default-base-is-moof → 基准为 moof 起始；
+    // - 未声明但为 moof 内首个 traf → 规范默认基准同为 moof 起始；
+    // - 未声明且非首个 traf → 规范默认基准是前一个 traf 数据末尾，本项目不支持，
+    //   明确拒绝而非猜测偏移。
+    const defaultBaseIsMoof =
+      (tfhd.flags & TFHD_DEFAULT_BASE_IS_MOOF) !== 0;
+
+    if (!defaultBaseIsMoof && trafPosition > 0) {
+      throw new Error(
+        "暂不支持：非首个 traf 未声明 default-base-is-moof 的样本定位"
+      );
     }
 
     if (tfhd.sampleDescriptionIndex !== 1) {
@@ -740,7 +812,8 @@ export async function decryptCencFragment(
 
     const samples = parseSenc(fragment, sencBox, ivSize);
 
-    // 样本定位以 moof 起始为基准（default-base-is-moof）
+    // 定位基准：此处只可能在「已声明 default-base-is-moof」或「首个 traf」
+    // 两种规范允许的情形下到达（其余已在上面拒绝），基准均为 moof 起始。
     const base = moof.start;
 
     let offset = base;
