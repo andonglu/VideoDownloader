@@ -294,7 +294,7 @@ function compareAudioOnly(sourceFile, outputFile) {
     );
   }
 
-  const tolerance = Math.max(1, s.duration * 0.05);
+  const tolerance = Math.max(0.3, s.duration * 0.03);
   add(
     "时长合理",
     Math.abs(s.duration - o.duration) <= tolerance,

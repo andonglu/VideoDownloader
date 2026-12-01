@@ -143,6 +143,20 @@ export function decodeCheck(file) {
 
 // ---------- 源 / 产物对比 ----------
 
+/** 解析 ffprobe 的帧率字符串（如 "25/1"）为数值；无法解析返回 null */
+export function parseRational(text) {
+  if (typeof text !== "string" || text === "") return null;
+
+  const [num, den] = text.split("/").map(Number);
+
+  if (!Number.isFinite(num)) return null;
+
+  if (den === undefined) return num;
+  if (!Number.isFinite(den) || den === 0) return null;
+
+  return num / den;
+}
+
 /**
  * 对比源媒体与下载产物。
  *
@@ -190,6 +204,14 @@ export function compareMedia(sourceFile, outputFile) {
       s.video.width === o.video.width && s.video.height === o.video.height,
       `源 ${s.video.width}x${s.video.height} / 产物 ${o.video.width}x${o.video.height}`
     );
+
+    const srcFps = parseRational(s.video.r_frame_rate);
+    const outFps = parseRational(o.video.r_frame_rate);
+    add(
+      "视频帧率一致",
+      srcFps !== null && outFps !== null && Math.abs(srcFps - outFps) < 0.01,
+      `源 ${s.video.r_frame_rate} / 产物 ${o.video.r_frame_rate}`
+    );
   }
 
   if (s.audio && o.audio) {
@@ -198,10 +220,20 @@ export function compareMedia(sourceFile, outputFile) {
       s.audio.codec_name === o.audio.codec_name,
       `源 ${s.audio.codec_name} / 产物 ${o.audio.codec_name}`
     );
+    add(
+      "音频采样率一致",
+      s.audio.sample_rate === o.audio.sample_rate,
+      `源 ${s.audio.sample_rate}Hz / 产物 ${o.audio.sample_rate}Hz`
+    );
+    add(
+      "音频声道数一致",
+      s.audio.channels === o.audio.channels,
+      `源 ${s.audio.channels}ch / 产物 ${o.audio.channels}ch`
+    );
   }
 
-  // 时长合理：允许 5% 或 1 秒的误差（分片边界、容器时间基差异）
-  const tolerance = Math.max(1, s.duration * 0.05);
+  // 时长合理：允许 0.3 秒或 3% 的误差（分片边界、容器时间基差异），取较大者
+  const tolerance = Math.max(0.3, s.duration * 0.03);
   const durationOk = Math.abs(s.duration - o.duration) <= tolerance;
   add(
     "时长合理",
