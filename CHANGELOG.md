@@ -4,6 +4,24 @@
 [package.json](package.json) 与 [manifest.json](manifest.json)。
 后续版本按日期倒序记录。
 
+## [未发布]
+
+### 新增
+
+- **DASH MPD 解析器（V0.3.1-A）**：把静态 MPD 解析为「轨道 + 初始化段 +
+  已展开的分片列表」，下游不再处理模板。支持单 Period、fMP4、
+  `BaseURL` 四级继承、`SegmentTemplate`（含 `SegmentTimeline` 与
+  `r=-1`）、`SegmentList`、`$RepresentationID$` / `$Number$` / `$Time$` /
+  `$Bandwidth$` 模板变量；`ContentProtection` 只记录（含 `default_KID`
+  与 DRM 体系识别），不解密。
+- 动态 MPD、多 Period、`SegmentBase` / `sidx`、WebM 容器、无法确定分片
+  数量的模板一律抛 `DashParseError` 明确失败，不做降级。
+
+### 说明
+
+- 本阶段是纯解析模块，尚未接入运行时（下载 / 合并归 V0.3.1-B 之后）。
+- 单测 28 例，含 ffmpeg 9.0.2 真实 DASH 输出的兼容性回归。
+
 ## [0.2.6.1] - 2026-12-01
 
 HLS 加固补丁：不新增加密格式支持，聚焦判定口径与工程化完善。

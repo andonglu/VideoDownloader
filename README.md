@@ -204,6 +204,8 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
   - 阶段拆分：A MPD 解析器 → B 清晰度选择与分片列表 →
     C 分片下载（复用并发 / 重试）→ D 合并导出（复用 remux）→
     E 真实样本端到端（GPAC/MP4Box 测试集 + ffprobe + 多播放器验收）
+  - 进度：**A 已完成**（`src/services/dashParser.ts`，28 用例，
+    含 ffmpeg 9.0.2 真实输出回归）；B–E 待做
 - **V0.3.2 HLS 直播录制**
 
   直播 playlist 无 ENDLIST、滚动窗口，需新增增量枚举能力。三个设计要点：

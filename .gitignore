@@ -21,3 +21,6 @@ e2e/artifacts/
 # D3-A 真实媒体测试集：只入库脚本与 manifest.json，样本与报告本地生成
 e2e/media/samples/
 e2e/media/reports/
+
+# 本地 AI 协作记录（不属于项目产物）
+.workbuddy-ai/

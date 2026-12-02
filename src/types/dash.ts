@@ -1,0 +1,133 @@
+/**
+ * DASH (MPEG-DASH) 数据类型
+ * ISO/IEC 23009-1 基础模型：MPD → Period → AdaptationSet → Representation。
+ *
+ * 本文件只描述解析结果，不负责网络请求、下载、解密或合并。
+ * 分片列表由解析器按 SegmentTemplate / SegmentTimeline / SegmentList
+ * **展开**后给出，下游不再处理模板。
+ */
+
+/** 字节范围，闭区间（与 HTTP Range 语义一致） */
+export interface DashByteRange {
+  /** 起始字节 */
+  start: number;
+
+  /** 结束字节（含） */
+  end: number;
+}
+
+/** 已展开的媒体分片 */
+export interface DashSegment {
+  /** 分片序号，从 `@startNumber` 开始 */
+  number: number;
+
+  /** 分片在 Period 内的起点，单位秒（已扣除 presentationTimeOffset） */
+  time: number;
+
+  /** 分片时长，单位秒 */
+  duration: number;
+
+  /** 分片绝对地址 */
+  uri: string;
+
+  /** 分片字节范围 */
+  byteRange?: DashByteRange;
+}
+
+/** 初始化段（EXT-X-MAP 的 DASH 对应物） */
+export interface DashInitSegment {
+  /** 初始化段绝对地址 */
+  uri: string;
+
+  /** 初始化段字节范围 */
+  byteRange?: DashByteRange;
+}
+
+/** ContentProtection 记录（本阶段只记录，不解密） */
+export interface DashContentProtection {
+  schemeIdUri: string;
+
+  /** `value` 属性，通常为加密方案版本 */
+  value?: string;
+
+  /** `cenc:default_KID` */
+  defaultKid?: string;
+
+  /** 是否属于已知 DRM 体系（Widevine / PlayReady / FairPlay） */
+  drm: boolean;
+}
+
+/** 单个轨道（视频 / 音频） */
+export interface DashRepresentation {
+  /** `@id`，模板变量 `$RepresentationID$` 的取值 */
+  id: string;
+
+  /** `@bandwidth`，单位 bit/s */
+  bandwidth: number;
+
+  mimeType?: string;
+  codecs?: string;
+  width?: number;
+  height?: number;
+
+  /** 帧率（已归一为小数，如 30000/1001 → 29.97） */
+  frameRate?: number;
+
+  /** 本轨道的绝对 base URL（已合并四级 BaseURL） */
+  baseUrl: string;
+
+  /** 初始化段；`SegmentList` 未声明时为空 */
+  init?: DashInitSegment;
+
+  /** 已展开的媒体分片，按时间升序 */
+  segments: DashSegment[];
+
+  /** ContentProtection 列表，空数组表示明文 */
+  contentProtection: DashContentProtection[];
+}
+
+/** 一组同类型轨道 */
+export interface DashAdaptationSet {
+  id?: string;
+
+  /** `@contentType`（video / audio / text …） */
+  contentType?: string;
+
+  mimeType?: string;
+  codecs?: string;
+  language?: string;
+
+  width?: number;
+  height?: number;
+  frameRate?: number;
+
+  representations: DashRepresentation[];
+}
+
+/** 单个 Period */
+export interface DashPeriod {
+  id?: string;
+
+  /** Period 时长，单位秒；缺省时由 MPD 总时长推导 */
+  duration?: number;
+
+  adaptations: DashAdaptationSet[];
+}
+
+/** 解析结果 */
+export interface DashManifest {
+  /** MPD 绝对地址 */
+  url: string;
+
+  /** 本阶段只解析静态 MPD */
+  type: "static";
+
+  /** `@mediaPresentationDuration`，单位秒 */
+  mediaPresentationDuration?: number;
+
+  /** `@minBufferTime`，单位秒 */
+  minBufferTime?: number;
+
+  /** 单 Period 时为长度 1 的数组 */
+  periods: DashPeriod[];
+}
