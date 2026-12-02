@@ -28,6 +28,9 @@ import type {
   StoredHlsSegment,
   StoredTrackPlan,
 } from "./types/download";
+import type { DashDownloadTask } from "./types/dash";
+import type { LiveRecordingTask } from "./types/live";
+import type { UnifiedDownloadTask } from "./types/task";
 
 type MessageListener = (
   message: unknown,
@@ -40,7 +43,7 @@ const env = vi.hoisted(() => {
   const tabRemoved: ((tabId: number) => void)[] = [];
 
   const sendMessage = vi.fn(
-    async (_message?: unknown) => undefined
+    async (_message?: unknown): Promise<unknown> => undefined
   );
 
   const chromeMock = {
@@ -317,5 +320,202 @@ describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
     expect(task?.status).toBe("paused");
     expect(task?.completed).toBe(1);
     expect(task?.total).toBe(1);
+  });
+});
+
+function liveRecord(
+  patch: Partial<LiveRecordingTask> = {}
+): LiveRecordingTask {
+  return {
+    id: "live-unified-1",
+    tabId: 8,
+    sourceUrl: `${BASE}/live.m3u8`,
+    url: `${BASE}/live.m3u8`,
+    status: "recording",
+    kind: "live",
+    segments: 6,
+    audioSegments: 0,
+    bytes: 250,
+    lastMediaSequence: 20,
+    refreshes: 3,
+    retries: 0,
+    hasAudio: false,
+    startedAt: 1_000,
+    updatedAt: 9_000,
+    ...patch,
+  };
+}
+
+function dashRecord(
+  patch: Partial<DashDownloadTask> = {}
+): DashDownloadTask {
+  return {
+    id: "dash-unified-1",
+    tabId: 3,
+    sourceUrl: `${BASE}/movie.mpd`,
+    status: "downloading",
+    video: { total: 8, completed: 2, failed: 0, bytes: 40 },
+    retries: 0,
+    startedAt: 1_100,
+    updatedAt: 8_000,
+    ...patch,
+  };
+}
+
+function mockOffscreenTasks(options: {
+  live?: LiveRecordingTask[];
+  dash?: DashDownloadTask[];
+}): void {
+  env.sendMessage.mockImplementation(async (message?: unknown) => {
+    const type = (message as { type?: string } | undefined)?.type;
+
+    if (type === "OFFSCREEN_PING") return { ok: true };
+    if (type === "OFFSCREEN_GET_LIVE_TASKS") {
+      return { tasks: options.live ?? [] };
+    }
+    if (type === "OFFSCREEN_GET_DASH_TASKS") {
+      return { tasks: options.dash ?? [] };
+    }
+
+    return undefined;
+  });
+}
+
+async function getAllUnifiedTasks(
+  extra: Record<string, unknown> = {}
+): Promise<UnifiedDownloadTask[]> {
+  const response = (await send({
+    type: "GET_ALL_UNIFIED_TASKS",
+    ...extra,
+  })) as { tasks?: UnifiedDownloadTask[] } | undefined;
+
+  return response?.tasks ?? [];
+}
+
+describe("V0.3.3-A 统一任务只读读取层", () => {
+  it("GET_ALL_UNIFIED_TASKS 组合 HLS / Live / DASH，并按 updatedAt 降序", async () => {
+    const hlsId = "bg-unified-hls";
+    const live = liveRecord({ updatedAt: 30_000 });
+    const dash = dashRecord({ updatedAt: 20_000 });
+
+    await putTask(
+      record(hlsId, {
+        tabId: 3,
+        status: "paused",
+        totalSegments: 2,
+        completedSegments: 1,
+        totalBytes: 10,
+        plan: plan([`${BASE}/s0.ts`, `${BASE}/s1.ts`]),
+        updatedAt: 10_000,
+      })
+    );
+    await saveSegments([segment(hlsId, 0, `${BASE}/s0.ts`, 10)]);
+
+    mockOffscreenTasks({ live: [live], dash: [dash] });
+
+    const tasks = await getAllUnifiedTasks();
+    const mine = tasks.filter((item) =>
+      [hlsId, live.id, dash.id].includes(item.task.id)
+    );
+
+    expect(mine.map((item) => [item.kind, item.task.id])).toEqual([
+      ["hls-live", live.id],
+      ["dash", dash.id],
+      ["hls", hlsId],
+    ]);
+    expect(mine.find((item) => item.kind === "hls")?.task).toMatchObject({
+      id: hlsId,
+      status: "paused",
+      sourceUrl: `${BASE}/video.m3u8`,
+    });
+    expect(tasks.some((item) => item.kind === "direct")).toBe(false);
+  });
+
+  it("旧查询消息仍返回未包装的原任务形状", async () => {
+    const hlsId = "bg-unified-legacy-hls";
+    const live = liveRecord({ id: "live-unified-legacy" });
+    const dash = dashRecord({ id: "dash-unified-legacy" });
+
+    await putTask(
+      record(hlsId, {
+        tabId: 5,
+        status: "paused",
+        totalSegments: 1,
+        plan: plan([`${BASE}/s0.ts`]),
+      })
+    );
+    await saveSegments([segment(hlsId, 0, `${BASE}/s0.ts`, 12)]);
+
+    mockOffscreenTasks({ live: [live], dash: [dash] });
+
+    const byTab = await getDownloadTasks(5);
+    const hlsByTab = byTab.find((item) => item.id === hlsId);
+    expect(hlsByTab).toBeDefined();
+    expect(hlsByTab).not.toHaveProperty("kind");
+    expect(hlsByTab).not.toHaveProperty("task");
+    expect(hlsByTab?.tabId).toBe(5);
+    expect(hlsByTab?.url).toBeDefined();
+
+    const otherTab = await getDownloadTasks(99);
+    expect(otherTab.find((item) => item.id === hlsId)).toBeUndefined();
+
+    const allHls = await getAllDownloadTasks();
+    const hlsAll = allHls.find((item) => item.id === hlsId);
+    expect(hlsAll).toBeDefined();
+    expect(allHls.every((item) => !("kind" in item) || !("task" in (item as object)))).toBe(true);
+    expect(hlsAll).not.toHaveProperty("kind");
+
+    const liveResponse = (await send({
+      type: "GET_LIVE_RECORDINGS",
+    })) as { tasks?: LiveRecordingTask[] };
+    const liveFound = liveResponse.tasks?.find((item) => item.id === live.id);
+    expect(liveFound).toEqual(live);
+    // Live 任务自身有播放列表类型字段 kind（vod/event/live），
+    // 这不是统一层的引擎判别；旧接口不得包成 { kind, task }。
+    expect(liveFound).not.toHaveProperty("task");
+    expect(liveFound?.kind).toBe("live");
+    expect(liveFound?.segments).toBe(live.segments);
+
+    const dashResponse = (await send({
+      type: "GET_DASH_DOWNLOAD_TASKS",
+    })) as { tasks?: DashDownloadTask[] };
+    expect(dashResponse.tasks?.find((item) => item.id === dash.id)).toEqual(
+      dash
+    );
+  });
+
+  it("GET_ALL_UNIFIED_TASKS 支持 kinds 与 tabId 过滤，空引擎不报错", async () => {
+    const hlsId = "bg-unified-filter-hls";
+
+    await putTask(
+      record(hlsId, {
+        tabId: 6,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/s0.ts`]),
+        updatedAt: 4_000,
+      })
+    );
+
+    mockOffscreenTasks({
+      live: [liveRecord({ id: "live-unified-filter", tabId: 6, updatedAt: 5_000 })],
+      dash: [],
+    });
+
+    const liveOnly = await getAllUnifiedTasks({ kinds: ["hls-live"] });
+    expect(liveOnly.every((item) => item.kind === "hls-live")).toBe(true);
+    expect(liveOnly.find((item) => item.task.id === "live-unified-filter")).toBeDefined();
+    expect(liveOnly.find((item) => item.task.id === hlsId)).toBeUndefined();
+
+    const tab6 = await getAllUnifiedTasks({ tabId: 6 });
+    const mine = tab6.filter((item) =>
+      [hlsId, "live-unified-filter"].includes(item.task.id)
+    );
+    expect(mine).toHaveLength(2);
+
+    mockOffscreenTasks({ live: [], dash: [] });
+    const emptyish = await getAllUnifiedTasks({ kinds: ["dash"] });
+    expect(emptyish).toEqual([]);
   });
 });

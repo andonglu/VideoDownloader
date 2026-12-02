@@ -1,0 +1,275 @@
+/**
+ * 统一下载任务视图。
+ *
+ * 这是一层只读包装：用判别联合挂上已经存在的 HLS / DASH / Live 任务对象，
+ * 不复制字段，也不改变各引擎的存储与控制协议。阶段 A 只提供模型与读取，
+ * 不改 Popup，不计算速度 / ETA。
+ */
+import type { DashDownloadTask } from "./dash";
+import type { HlsDownloadTask } from "./download";
+import type { LiveRecordingTask } from "./live";
+
+/** 下载引擎种类。direct 仅为类型预留，阶段 A 不进入统一列表。 */
+export type DownloadEngineKind =
+  | "direct"
+  | "hls"
+  | "dash"
+  | "hls-live";
+
+export const DOWNLOAD_ENGINE_KINDS = [
+  "direct",
+  "hls",
+  "dash",
+  "hls-live",
+] as const satisfies readonly DownloadEngineKind[];
+
+/**
+ * 普通文件下载的规划类型。
+ *
+ * 今天 Direct 只走 `chrome.downloads`，扩展内没有任务对象。
+ * 本接口先占位，阶段 A 不写入、不持久化、不出现在 `GET_ALL_UNIFIED_TASKS`。
+ */
+export interface DirectDownloadTask {
+  /** 建议将来使用 `file-${chromeDownloadId}`，或暂用 downloadId 字符串 */
+  id: string;
+
+  tabId: number;
+
+  sourceUrl: string;
+
+  status:
+    | "queued"
+    | "downloading"
+    | "completed"
+    | "failed"
+    | "canceled";
+
+  bytes: number;
+
+  totalBytes?: number;
+
+  chromeDownloadId?: number;
+
+  filename?: string;
+
+  error?: string;
+
+  startedAt: number;
+
+  updatedAt: number;
+}
+
+/**
+ * 统一任务：原对象按引用挂在 `task` 上，引擎专有字段不要拍平到这一层。
+ */
+export type UnifiedDownloadTask =
+  | { kind: "hls"; task: HlsDownloadTask }
+  | { kind: "dash"; task: DashDownloadTask }
+  | { kind: "hls-live"; task: LiveRecordingTask }
+  | { kind: "direct"; task: DirectDownloadTask };
+
+/**
+ * 列表展示用的归一化阶段。只用于 UI，不写库。
+ *
+ * 原 `status` 必须保留；阶段 B 的文案仍按引擎区分
+ * （「录制中」不能写成「下载中」）。
+ */
+export type TaskListPhase =
+  | "queued"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "merging"
+  | "exporting";
+
+/**
+ * 公共进度视图。类型在阶段 A 预留，速度与剩余时间由阶段 C 填充。
+ */
+export interface TaskProgressView {
+  bytes: number;
+
+  /** Live 通常缺省；Direct / 已知 Content-Length 时才有 */
+  totalBytes?: number;
+
+  completed?: number;
+
+  total?: number;
+
+  /** 短窗口滑动平均，内存即可；阶段 A 不计算 */
+  bytesPerSecond?: number;
+
+  /** 仅当 total 或 totalBytes 可知；Live 不应填写 */
+  etaSeconds?: number;
+
+  lastError?: string;
+}
+
+/** Popup / 测试查询统一任务列表 */
+export interface GetAllUnifiedTasksMessage {
+  type: "GET_ALL_UNIFIED_TASKS";
+
+  /** 缺省不过滤。现有 GET_DOWNLOAD_TASKS 的 tab 过滤在此变为显式选项。 */
+  tabId?: number;
+
+  /** 缺省全部引擎。本阶段即使传入 "direct" 也不会得到条目。 */
+  kinds?: DownloadEngineKind[];
+}
+
+export interface GetAllUnifiedTasksResponse {
+  tasks: UnifiedDownloadTask[];
+}
+
+/** 从包装后的任务读取共享字段，不修改原对象。 */
+export function unifiedTaskId(item: UnifiedDownloadTask): string {
+  return item.task.id;
+}
+
+export function unifiedTaskTabId(item: UnifiedDownloadTask): number {
+  return item.task.tabId;
+}
+
+export function unifiedTaskSourceUrl(
+  item: UnifiedDownloadTask
+): string {
+  return item.task.sourceUrl;
+}
+
+export function unifiedTaskStatus(
+  item: UnifiedDownloadTask
+): string {
+  return item.task.status;
+}
+
+export function unifiedTaskError(
+  item: UnifiedDownloadTask
+): string | undefined {
+  return item.task.error;
+}
+
+export function unifiedTaskStartedAt(
+  item: UnifiedDownloadTask
+): number {
+  return item.task.startedAt;
+}
+
+export function unifiedTaskUpdatedAt(
+  item: UnifiedDownloadTask
+): number {
+  return item.task.updatedAt;
+}
+
+/**
+ * 已下载字节。DASH 为视频轨加可选音轨之和，其余引擎用任务自身的 `bytes`。
+ */
+export function unifiedTaskBytes(item: UnifiedDownloadTask): number {
+  if (item.kind === "dash") {
+    return item.task.video.bytes + (item.task.audio?.bytes ?? 0);
+  }
+
+  return item.task.bytes;
+}
+
+/**
+ * 把引擎状态映射为列表阶段。合并 / 导出进行中优先于「已完成」。
+ */
+export function toTaskListPhase(
+  item: UnifiedDownloadTask
+): TaskListPhase {
+  if (item.kind === "hls-live") {
+    const merge = item.task.merge?.status;
+    const exp = item.task.export?.status;
+
+    if (merge === "merging") return "merging";
+    if (exp === "saving") return "exporting";
+    if (item.task.status === "paused") return "paused";
+    if (item.task.status === "failed") return "failed";
+    if (item.task.status === "stopped") return "completed";
+    return "running";
+  }
+
+  if (item.kind === "direct") {
+    switch (item.task.status) {
+      case "queued":
+        return "queued";
+      case "downloading":
+        return "running";
+      case "completed":
+        return "completed";
+      case "failed":
+        return "failed";
+      case "canceled":
+        return "canceled";
+    }
+  }
+
+  const merge = item.task.merge?.status;
+  const exp = item.task.export?.status;
+
+  if (merge === "merging") return "merging";
+  if (exp === "saving") return "exporting";
+
+  switch (item.task.status) {
+    case "queued":
+      return "queued";
+    case "downloading":
+      return "running";
+    case "paused":
+      return "paused";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "canceled":
+      return "canceled";
+    default:
+      return "running";
+  }
+}
+
+/**
+ * 从现有字段拼出进度视图。不计算速率或剩余时间。
+ */
+export function toTaskProgressView(
+  item: UnifiedDownloadTask
+): TaskProgressView {
+  const lastError =
+    item.task.error ??
+    (item.kind === "direct" ? undefined : item.task.merge?.error) ??
+    (item.kind === "direct" ? undefined : item.task.export?.error);
+
+  if (item.kind === "dash") {
+    const video = item.task.video;
+    const audio = item.task.audio;
+    return {
+      bytes: unifiedTaskBytes(item),
+      completed: video.completed + (audio?.completed ?? 0),
+      total: video.total + (audio?.total ?? 0),
+      lastError,
+    };
+  }
+
+  if (item.kind === "hls-live") {
+    return {
+      bytes: item.task.bytes,
+      completed: item.task.segments + item.task.audioSegments,
+      lastError,
+    };
+  }
+
+  if (item.kind === "hls") {
+    return {
+      bytes: item.task.bytes,
+      completed: item.task.completed,
+      total: item.task.total,
+      lastError,
+    };
+  }
+
+  return {
+    bytes: item.task.bytes,
+    totalBytes: item.task.totalBytes,
+    lastError,
+  };
+}

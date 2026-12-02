@@ -21,6 +21,8 @@ import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 
 import type { HlsDownloadTask } from "./types/download";
 import type { LiveRecordingTask } from "./types/live";
+import { collectUnifiedTasks } from "./services/taskRegistry";
+import type { DownloadEngineKind } from "./types/task";
 
 // 每个 Tab 独立保存检测结果
 const tabVideos = new Map<number, VideoQueryResponse>();
@@ -1538,6 +1540,55 @@ chrome.runtime.onMessage.addListener(
         .then(() => {
           sendResponse({
             tasks: [...downloadTasks.values()],
+          });
+        });
+
+      return true;
+    }
+
+    // 查询全部引擎的统一任务列表（只读组合，不改各引擎存储）
+    if (message?.type === "GET_ALL_UNIFIED_TASKS") {
+      const options: {
+        tabId?: number;
+        kinds?: DownloadEngineKind[];
+      } = {};
+
+      if (
+        message.tabId !== undefined &&
+        message.tabId !== null &&
+        Number.isInteger(Number(message.tabId))
+      ) {
+        options.tabId = Number(message.tabId);
+      }
+
+      if (Array.isArray(message.kinds)) {
+        options.kinds = message.kinds as DownloadEngineKind[];
+      }
+
+      hydrateDownloadTasks()
+        .catch(() => {})
+        .then(async () => {
+          const hls = [...downloadTasks.values()];
+
+          const [live, dash] = await Promise.all([
+            getLiveRecordings().catch(() => [...liveTasks.values()]),
+            getDashTasks().catch(() => []),
+          ]);
+
+          sendResponse({
+            tasks: collectUnifiedTasks({ hls, live, dash }, options),
+          });
+        })
+        .catch(() => {
+          sendResponse({
+            tasks: collectUnifiedTasks(
+              {
+                hls: [...downloadTasks.values()],
+                live: [...liveTasks.values()],
+                dash: [],
+              },
+              options
+            ),
           });
         });
 
