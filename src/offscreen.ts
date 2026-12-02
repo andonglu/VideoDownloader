@@ -49,6 +49,10 @@ import {
   type HlsMergeResult,
 } from "./services/hlsMerger";
 import {
+  mergeDashProduct,
+  type DashMergeResult,
+} from "./services/dashMerge";
+import {
   buildExportFilename,
   verifyMergedBlob,
   type HlsExportKind,
@@ -65,6 +69,8 @@ import type {
 } from "./types/download";
 import type {
   DashDownloadTask,
+  DashExportState,
+  DashMergeState,
   DashTrackProgress,
 } from "./types/dash";
 
@@ -1987,6 +1993,9 @@ async function executeDash(runtime: DashRuntime): Promise<void> {
   }
 
   publishDash(runtime, { status: "completed" });
+
+  // 下载完成后自动合并并导出（与 HLS 一致，不让用户多点一次）
+  void mergeDashTask(runtime.taskId);
 }
 
 async function startDashTask(
@@ -2113,11 +2122,203 @@ async function cancelDashTask(
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// V0.3.1-D：DASH 合并与导出
+//
+// 与 HLS 的差异：DASH 不写 IndexedDB 任务记录（任务只活在内存），
+// 因此合并所需的「分片总数」从内存里的下载计划取，而不是 getTask()。
+// 合并产物缓存在 dashMerged，供「重试保存」复用，避免重复读一遍分片。
+// ---------------------------------------------------------------------------
+
+const dashMerged = new Map<string, DashMergeResult>();
+
+/** 记录合并状态并广播 */
+function setDashMergeState(
+  runtime: DashRuntime,
+  merge: DashMergeState
+): void {
+  publishDash(runtime, { merge });
+}
+
+/** 记录保存状态并广播 */
+function setDashExportState(
+  runtime: DashRuntime,
+  state: DashExportState
+): void {
+  publishDash(runtime, { export: state });
+}
+
+/**
+ * 合并 DASH 任务的分片。
+ *
+ * 合并成功后默认自动导出（与 HLS 一致）；`autoExport: false` 供
+ * exportDashTask 在产物丢失时重新合并，避免两条路径互相递归。
+ */
+async function mergeDashTask(
+  taskId: string,
+  options: { autoExport?: boolean } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (!runtime) return { ok: false, error: "任务不存在" };
+
+  if (runtime.task.status !== "completed") {
+    return { ok: false, error: "任务尚未下载完成，无法合并" };
+  }
+
+  const video = runtime.video;
+
+  if (!video) {
+    return { ok: false, error: "任务缺少视频轨信息，无法合并" };
+  }
+
+  setDashMergeState(runtime, {
+    status: "merging",
+    updatedAt: Date.now(),
+  });
+
+  // 丢弃缓存产物，确保按当前存储内容重新合并
+  dashMerged.delete(taskId);
+
+  try {
+    const result = await mergeDashProduct(
+      taskId,
+      video.plan.segments.length,
+      runtime.audio?.plan.segments.length
+    );
+
+    dashMerged.set(taskId, result);
+
+    setDashMergeState(runtime, {
+      status: "merged",
+      format: "fmp4",
+      remuxed: result.remuxed,
+      segmentCount: result.segmentCount,
+      bytes: result.bytes,
+      updatedAt: Date.now(),
+    });
+
+    if (options.autoExport !== false) {
+      void exportDashTask(taskId);
+    }
+
+    return { ok: true };
+  } catch (error) {
+    const message = errorText(error);
+
+    setDashMergeState(runtime, {
+      status: "failed",
+      error: message,
+      updatedAt: Date.now(),
+    });
+
+    return { ok: false, error: message };
+  }
+}
+
+/**
+ * 把合并产物保存到下载目录。
+ *
+ * 产物不在缓存时先重新合并（「重试保存」场景）。落盘仍走
+ * Background 的 `chrome.downloads`：Offscreen 只负责把 Blob 变成
+ * blob: URL，下载结束后立即回收。
+ */
+async function exportDashTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (!runtime) return { ok: false, error: "任务不存在" };
+
+  let product = dashMerged.get(taskId);
+
+  if (!product) {
+    const merged = await mergeDashTask(taskId, {
+      autoExport: false,
+    });
+
+    if (!merged.ok) return merged;
+
+    product = dashMerged.get(taskId);
+
+    if (!product) {
+      return { ok: false, error: "合并产物丢失，请重新合并" };
+    }
+  }
+
+  const filename = buildExportFilename(
+    runtime.task.sourceUrl,
+    "fmp4",
+    taskId
+  );
+
+  setDashExportState(runtime, {
+    status: "saving",
+    filename,
+    updatedAt: Date.now(),
+  });
+
+  try {
+    // 先校验再落盘，避免把残缺容器写进下载目录
+    const integrity = await verifyMergedBlob(product.blob, "fmp4");
+
+    const objectUrl = URL.createObjectURL(product.blob);
+
+    let response: { ok?: boolean; error?: string } | undefined;
+
+    try {
+      response = (await chrome.runtime.sendMessage({
+        type: "EXPORT_MERGED_BLOB",
+        taskId,
+        tabId: runtime.task.tabId,
+        url: objectUrl,
+        filename,
+      })) as typeof response;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+
+    if (!response?.ok) {
+      throw new Error(response?.error ?? "保存失败");
+    }
+
+    setDashExportState(runtime, {
+      status: "saved",
+      filename,
+      bytes: product.bytes,
+      integrity,
+      updatedAt: Date.now(),
+    });
+
+    return { ok: true };
+  } catch (error) {
+    const message = errorText(error);
+
+    setDashExportState(runtime, {
+      status: "failed",
+      filename,
+      error: message,
+      updatedAt: Date.now(),
+    });
+
+    return { ok: false, error: message };
+  }
+}
+
 // C 阶段没有跨重启恢复：上一轮遗留的 dash-* 分片已无人引用，启动时清掉
 void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
 
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
+    // Background 在创建本文档后用它确认监听已就绪：
+    // createDocument 只保证文档创建完成，脚本可能还没跑到这里
+    if (message?.type === "OFFSCREEN_PING") {
+      sendResponse({ ok: true });
+
+      return false;
+    }
+
     if (message?.type === "OFFSCREEN_SYNC_TASKS") {
       // Background 重启后用持久化记录填充过快照，这里重新上报当前
       // 实时状态，避免两个内存 Map 分叉；同时补恢复一次漏掉的任务。
@@ -2173,6 +2374,20 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ tasks: [...dashTasks.values()] });
 
       return false;
+    }
+
+    // DASH 合并：合并成功后会自动导出，故等待合并结束再回应
+    if (message?.type === "OFFSCREEN_MERGE_DASH_TASK") {
+      void mergeDashTask(String(message.taskId)).then(sendResponse);
+
+      return true;
+    }
+
+    // DASH 重试保存：产物还在缓存时直接复用，否则重新合并
+    if (message?.type === "OFFSCREEN_EXPORT_DASH_TASK") {
+      void exportDashTask(String(message.taskId)).then(sendResponse);
+
+      return true;
     }
 
     // 控制类消息可能在 Offscreen 文档刚创建、恢复尚未结束时到达（浏览器重启

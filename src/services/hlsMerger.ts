@@ -71,8 +71,10 @@ const TS_MIME = "video/mp2t";
  * 合并前把初始化段的加密样本入口还原为明文（encv/enca → frma 声明的
  * 原始格式，并去掉 sinf）。分片在下载阶段已解密，若保留加密描述，
  * 播放器会再次按加密流处理。未声明 CENC 时原样返回，可无脑调用。
+ *
+ * HLS 与 DASH 两个合并器共用：DASH 在计划阶段已拒绝 CENC，这里属于防御。
  */
-async function plainInitBlob(blob: Blob): Promise<Blob> {
+export async function plainInitBlob(blob: Blob): Promise<Blob> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const plain = stripCencFromInit(bytes);
 

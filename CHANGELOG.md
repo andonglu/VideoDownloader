@@ -30,12 +30,28 @@
   下载计划；加密（CENC）、空分片、纯音频清单一律拒绝，不做降级。
 - Offscreen 启动时清理上一轮遗留的 `dash-*` 分片（C 阶段任务只活在内存，
   无任务记录的残留分片不会被任何任务引用）。
+- **DASH 合并与导出（V0.3.1-D）**：新增 `src/services/dashMerge.ts`，从 IndexedDB
+  读分片按序合并为 fMP4，有音轨时复用 `mp4Remux` 复为单个 MP4；下载完成后自动
+  合并并落盘（`VideoDownloader/<清单名>.mp4`），失败可「重新合并 / 重试保存」。
+  缺初始化段、缺分片、remux 失败一律明确报错，不产出残缺文件。
+- DASH 合并 / 导出状态只挂内存任务，不写 IndexedDB 任务记录——避免 Offscreen
+  启动时的 HLS 恢复流程把 MPD 当 M3U8 解析。
+
+### 修复
+
+- **首条任务消息可能被静默丢弃**：`chrome.offscreen.createDocument()` 只保证文档
+  创建完成，脚本未必已注册消息监听；此时发过去的任务消息被丢弃，而
+  `chrome.runtime.sendMessage()` 因 Popup 同为接收方仍正常 resolve，表现为
+  「提示已开始下载，实际没有任务」。现改为创建后用 `OFFSCREEN_PING` 轮询确认
+  监听就绪（25ms 间隔、3s 上限），超时明确报错。HLS 与 DASH 共用此路径。
+- DASH 清单地址导出时去掉 `.mpd` 扩展名，不再产生 `manifest.mpd.mp4`。
 
 ### 说明
 
-- 单测 201 例；`node e2e/v031c.mjs` 4/4（8 个资源各命中一次、
-  暂停后继续最终完成），`node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
-- 本阶段不合并、不导出：分片只保留在 IndexedDB，产物导出归 V0.3.1-D。
+- 单测 209 例；`node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
+  重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
+  `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
+- 真实样本的播放器验收（ffprobe + 多播放器）归 V0.3.1-E。
 
 ## [0.2.6.1] - 2026-12-01
 

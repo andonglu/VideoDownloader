@@ -42,6 +42,16 @@ describe("导出文件名", () => {
     ).toBe("VideoDownloader/movie.mp4");
   });
 
+  it("DASH 清单地址去掉 .mpd 扩展名", () => {
+    expect(
+      buildExportFilename(
+        "https://host/vod/manifest.mpd",
+        "fmp4",
+        "task-1"
+      )
+    ).toBe("VideoDownloader/manifest.mp4");
+  });
+
   it("无法解析出名称时回退为任务 ID", () => {
     expect(buildExportFilename("", "ts", "abc123")).toBe(
       "VideoDownloader/video-abc123.ts"

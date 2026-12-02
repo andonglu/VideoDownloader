@@ -701,7 +701,11 @@ export default function App() {
           ? "PAUSE_DASH_DOWNLOAD"
           : action === "resume"
             ? "RESUME_DASH_DOWNLOAD"
-            : "CANCEL_DASH_DOWNLOAD";
+            : action === "merge"
+              ? "MERGE_DASH_DOWNLOAD"
+              : action === "retry-save"
+                ? "EXPORT_DASH_DOWNLOAD"
+                : "CANCEL_DASH_DOWNLOAD";
 
       setStatus(null);
 

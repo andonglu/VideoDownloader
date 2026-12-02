@@ -648,26 +648,61 @@ async function ensureOffscreenDocument(): Promise<void> {
     documentUrls: [offscreenUrl],
   });
 
-  if (contexts.length > 0) return;
+  if (contexts.length === 0) {
+    // 并发创建时只允许一个，重复创建的错误可以忽略
+    offscreenCreating ??= chrome.offscreen
+      .createDocument({
+        url: OFFSCREEN_PATH,
+        reasons: [chrome.offscreen.Reason.BLOBS],
+        justification:
+          "在后台持续下载 HLS 分片并缓存为 Blob，避免 Service Worker 挂起导致任务中断。",
+      })
+      .catch((error: unknown) => {
+        if (!String(error).includes("Only a single offscreen")) {
+          throw error;
+        }
+      })
+      .finally(() => {
+        offscreenCreating = null;
+      });
 
-  // 并发创建时只允许一个，重复创建的错误可以忽略
-  offscreenCreating ??= chrome.offscreen
-    .createDocument({
-      url: OFFSCREEN_PATH,
-      reasons: [chrome.offscreen.Reason.BLOBS],
-      justification:
-        "在后台持续下载 HLS 分片并缓存为 Blob，避免 Service Worker 挂起导致任务中断。",
-    })
-    .catch((error: unknown) => {
-      if (!String(error).includes("Only a single offscreen")) {
-        throw error;
-      }
-    })
-    .finally(() => {
-      offscreenCreating = null;
-    });
+    await offscreenCreating;
+  }
 
-  await offscreenCreating;
+  await waitForOffscreenReady();
+}
+
+/** 等 Offscreen 就绪的轮询间隔与上限 */
+const OFFSCREEN_READY_STEP_MS = 25;
+const OFFSCREEN_READY_TIMEOUT_MS = 3_000;
+
+/**
+ * 确认 Offscreen 里的脚本**已经注册好消息监听**。
+ *
+ * `chrome.offscreen.createDocument()` 只保证文档创建完成，不保证脚本执行到
+ * `onMessage.addListener`。此时发过去的任务消息会被静默丢弃——而且
+ * `chrome.runtime.sendMessage` 不会报错：Popup 标签页同样是接收方，
+ * 它忽略该消息后 Promise 仍以 `undefined` 正常 resolve。结果是「界面显示已开始，
+ * 实际什么都没下」。因此创建后必须用 ping 确认真的能收到消息。
+ *
+ * 超过上限抛错，让调用方明确失败，而不是返回一个永远不会开始的任务。
+ */
+async function waitForOffscreenReady(): Promise<void> {
+  const deadline = Date.now() + OFFSCREEN_READY_TIMEOUT_MS;
+
+  while (Date.now() < deadline) {
+    const response = (await chrome.runtime
+      .sendMessage({ type: "OFFSCREEN_PING" })
+      .catch(() => undefined)) as { ok?: boolean } | undefined;
+
+    if (response?.ok === true) return;
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, OFFSCREEN_READY_STEP_MS)
+    );
+  }
+
+  throw new Error("下载引擎未就绪，请稍后重试");
 }
 
 /**
@@ -922,6 +957,9 @@ const DASH_CONTROL_TARGETS: Record<string, string> = {
   PAUSE_DASH_DOWNLOAD: "OFFSCREEN_PAUSE_DASH_TASK",
   RESUME_DASH_DOWNLOAD: "OFFSCREEN_RESUME_DASH_TASK",
   CANCEL_DASH_DOWNLOAD: "OFFSCREEN_CANCEL_DASH_TASK",
+  // V0.3.1-D：合并成功会自动导出；EXPORT 用于「重试保存」
+  MERGE_DASH_DOWNLOAD: "OFFSCREEN_MERGE_DASH_TASK",
+  EXPORT_DASH_DOWNLOAD: "OFFSCREEN_EXPORT_DASH_TASK",
 };
 
 async function controlDashDownload(
@@ -1220,11 +1258,13 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    // 暂停 / 继续 / 取消 DASH 下载
+    // 暂停 / 继续 / 取消 DASH 下载，以及合并 / 重试保存
     if (
       message?.type === "PAUSE_DASH_DOWNLOAD" ||
       message?.type === "RESUME_DASH_DOWNLOAD" ||
-      message?.type === "CANCEL_DASH_DOWNLOAD"
+      message?.type === "CANCEL_DASH_DOWNLOAD" ||
+      message?.type === "MERGE_DASH_DOWNLOAD" ||
+      message?.type === "EXPORT_DASH_DOWNLOAD"
     ) {
       controlDashDownload(
         String(message.type),

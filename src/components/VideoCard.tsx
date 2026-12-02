@@ -1128,11 +1128,49 @@ export function DashDownloadStatus({
       text = `已暂停（${trackText}，${formatBytes(bytes)}）`;
       break;
 
-    case "completed":
-      text =
+    case "completed": {
+      const base =
         `分片下载完成（${trackText}，` +
         `${formatBytes(bytes)}）`;
+
+      const merge = task.merge;
+      const exp = task.export;
+
+      if (merge?.status === "merging") {
+        text = `${base} · 正在合并…`;
+      } else if (merge?.status === "failed") {
+        text = `${base} · 合并失败：${
+          merge.error ?? "未知错误"
+        }`;
+      } else if (merge?.status !== "merged") {
+        text = base;
+      } else {
+        // DASH 首期只有 fMP4 一种产物，格式不必再判断
+        const merged = merge.remuxed
+          ? `已复用（视频 + 音轨，${
+              merge.segmentCount ?? completed
+            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`
+          : `已合并（${
+              merge.segmentCount ?? completed
+            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`;
+
+        if (exp?.status === "saving") {
+          text = `${merged} · 正在保存…`;
+        } else if (exp?.status === "saved") {
+          text =
+            `${merged} · 已保存（` +
+            `${formatBytes(exp.bytes ?? merge.bytes ?? 0)}` +
+            `${exp.integrity ? `，${exp.integrity}` : ""}）`;
+        } else if (exp?.status === "failed") {
+          text = `${merged} · 保存失败：${
+            exp.error ?? "未知错误"
+          }`;
+        } else {
+          text = merged;
+        }
+      }
       break;
+    }
 
     case "canceled":
       text = "已取消";
@@ -1147,12 +1185,21 @@ export function DashDownloadStatus({
       ? ["pause", "cancel"]
       : task.status === "paused"
         ? ["resume", "cancel"]
-        : [];
+        : task.status === "completed" &&
+            task.merge?.status === "merged" &&
+            task.export?.status === "failed"
+          ? ["retry-save"]
+          : task.status === "completed" &&
+              task.merge?.status === "failed"
+            ? ["merge"]
+            : [];
 
   const labels: Record<DashDownloadAction, string> = {
     pause: "暂停",
     resume: "继续",
     cancel: "取消",
+    merge: "重新合并",
+    "retry-save": "重试保存",
   };
 
   const percent =
@@ -1163,6 +1210,10 @@ export function DashDownloadStatus({
       className="hls-download"
       data-dash-status={task.status}
       data-dash-task={task.id}
+      data-dash-merge={task.merge?.status ?? ""}
+      data-dash-remuxed={task.merge?.remuxed ? "true" : ""}
+      data-dash-export={task.export?.status ?? ""}
+      data-dash-export-filename={task.export?.filename ?? ""}
     >
       <div className="hls-download-text">{text}</div>
 

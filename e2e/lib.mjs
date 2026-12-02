@@ -80,6 +80,7 @@ export async function launchExtension({
   browsersPath,
   userDataDir,
   channel,
+  downloadsPath,
 }) {
   process.env.PLAYWRIGHT_BROWSERS_PATH ||= browsersPath;
 
@@ -96,6 +97,8 @@ export async function launchExtension({
     {
       headless: false,
       viewport: { width: 420, height: 900 },
+      // 导出验收会把文件真的写出来；指定目录避免落到用户真实的下载目录
+      ...(downloadsPath ? { downloadsPath } : {}),
       ...(channel ? { channel } : {}),
       args: [
         `--disable-extensions-except=${dist}`,

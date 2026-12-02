@@ -212,7 +212,59 @@ export interface DashDownloadTask {
 
   error?: string;
 
+  /** 合并状态（V0.3.1-D；未合并时缺省） */
+  merge?: DashMergeState;
+
+  /** 合并产物保存状态（V0.3.1-D；未导出时缺省） */
+  export?: DashExportState;
+
   startedAt: number;
+
+  updatedAt: number;
+}
+
+/**
+ * 合并状态。
+ *
+ * DASH 的合并 / 导出状态只挂在内存任务上，不写 IndexedDB——
+ * 任务本身就不跨重启，写一半状态反而会误导恢复流程。
+ */
+export interface DashMergeState {
+  status: "merging" | "merged" | "failed";
+
+  /** 输出容器格式（DASH 首期只有 fmp4） */
+  format?: "fmp4";
+
+  /** 是否把视频与音轨复用为单个 MP4 */
+  remuxed?: boolean;
+
+  /** 参与合并的媒体分片数 */
+  segmentCount?: number;
+
+  /** 合并后字节数 */
+  bytes?: number;
+
+  /** 失败原因 */
+  error?: string;
+
+  updatedAt: number;
+}
+
+/** 合并产物保存到下载目录的状态 */
+export interface DashExportState {
+  status: "saving" | "saved" | "failed";
+
+  /** 落盘文件名（不含下载目录） */
+  filename?: string;
+
+  /** 落盘字节数 */
+  bytes?: number;
+
+  /** 容器完整性校验结论 */
+  integrity?: string;
+
+  /** 失败原因 */
+  error?: string;
 
   updatedAt: number;
 }
@@ -224,4 +276,11 @@ export interface DashDownloadUpdatedMessage {
 }
 
 /** 用户对 DASH 任务可执行的操作 */
-export type DashDownloadAction = "pause" | "resume" | "cancel";
+export type DashDownloadAction =
+  | "pause"
+  | "resume"
+  | "cancel"
+  /** 重新合并（V0.3.1-D） */
+  | "merge"
+  /** 重试保存合并产物（V0.3.1-D） */
+  | "retry-save";

@@ -49,7 +49,8 @@ export function buildExportFilename(
   }
 
   base = base
-    .replace(/\.(m3u8|m4s|mp4|ts|m4a)$/i, "")
+    // DASH 清单同样要去掉扩展名，否则会得到 manifest.mpd.mp4
+    .replace(/\.(m3u8|mpd|m4s|mp4|ts|m4a)$/i, "")
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 80);

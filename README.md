@@ -119,17 +119,25 @@ currentTime 实际推进判定、CI / 素材生成器 / 归档完善。
       分片列表、初始化段与加密标记
 - [x] 双轨分片下载（C）：视频轨 + 音频轨并行，复用 HLS 的并发 / 重试 /
       暂停继续 / 分片落库；CENC 清单直接拒绝
-- [ ] 合并导出（D）：复用 fMP4 组合与 remux 管线，产出单文件 MP4
+- [x] 合并导出（D）：分片按序合并、音视频 remux 为单个 MP4、
+      完整性校验后落盘；合并失败明确报错并给「重新合并」入口
 - [ ] 真实样本端到端（E）：GPAC / ffmpeg 样本 + ffprobe + 多播放器验收
+
+### 下载引擎可靠性（V0.3.1-D 附带修复）
+
+- [x] Offscreen 文档创建后确认监听已就绪（`OFFSCREEN_PING` 轮询，3 秒上限）。
+      `createDocument()` 只保证文档创建完成，脚本可能尚未注册监听，
+      此时首条任务消息会被静默丢弃——且 `sendMessage` 不报错（Popup 同为
+      接收方，忽略后仍正常 resolve）。修复前表现为「提示已开始下载，实际没有任务」
 
 ## 已知限制
 
 - 加密支持整段 AES-128（AES-128-CBC + PKCS7）与 SAMPLE-AES-CTR
   （CENC / AES-128-CTR）；Apple SAMPLE-AES（cbcs 模式）未实现。
 - 不绕过 DRM 或访问控制。
-- DASH 目前只到「分片下载」：尚未合并导出，产物留在 IndexedDB；
-  加密 DASH（CENC）直接拒绝，动态 MPD（直播）、多 Period、`SegmentBase`、
-  WebM 容器不支持；任务只活在内存，浏览器重启后不续传（遗留分片启动时清理）。
+- DASH 目前只到「分片下载 + 合并导出」：加密 DASH（CENC）直接拒绝，
+  动态 MPD（直播）、多 Period、`SegmentBase`、WebM 容器不支持；
+  任务只活在内存，浏览器重启后不续传（遗留分片启动时清理）。
 
 ## 文件大小说明
 
@@ -220,11 +228,13 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
   - 阶段拆分：A MPD 解析器 → B 清晰度选择与分片列表 →
     C 分片下载（复用并发 / 重试）→ D 合并导出（复用 remux）→
     E 真实样本端到端（GPAC/MP4Box 测试集 + ffprobe + 多播放器验收）
-  - 进度：**A / B / C 已完成**。A 为 MPD 解析器（`src/services/dashParser.ts`，28 用例，
+  - 进度：**A / B / C / D 已完成**。A 为 MPD 解析器（`src/services/dashParser.ts`，28 用例，
     含 ffmpeg 9.0.2 真实输出回归）；B 为轨道选择与分片列表
     （`src/services/dashSelection.ts` + Popup 面板，`node e2e/v031b.mjs` 6/6）；
     C 为双轨分片下载（`src/services/dashPlan.ts` + Offscreen 运行时，
-    复用 `downloadSegments` 的并发 / 重试，`node e2e/v031c.mjs` 4/4）。D–E 待做
+    复用 `downloadSegments` 的并发 / 重试，`node e2e/v031c.mjs` 4/4）；
+    D 为合并导出（`src/services/dashMerge.ts`，复用 `mp4Remux` 做音视频复用，
+    `node e2e/v031d.mjs` 5/5）。E 待做
 - **V0.3.2 HLS 直播录制**
 
   直播 playlist 无 ENDLIST、滚动窗口，需新增增量枚举能力。三个设计要点：
