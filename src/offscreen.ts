@@ -18,10 +18,17 @@ import {
 } from "./services/hlsFragments";
 import {
   downloadSegments,
+  type DownloadSegmentSpec,
   type HlsDownloadProgress,
   type SegmentDownloadResult,
 } from "./services/hlsDownloader";
+import { parseDashManifest } from "./services/dashParser";
 import {
+  buildDashPlan,
+  type DashTrackPlan,
+} from "./services/dashPlan";
+import {
+  deleteSegmentsByTaskPrefix,
   deleteTaskData,
   loadRecoverableTasks,
   putTask,
@@ -56,6 +63,10 @@ import type {
   StoredHlsSegment,
   StoredHlsSegmentType,
 } from "./types/download";
+import type {
+  DashDownloadTask,
+  DashTrackProgress,
+} from "./types/dash";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -1638,6 +1649,473 @@ async function exportTask(taskId: string): Promise<{
     : { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// V0.3.1-C：DASH 分片下载（视频轨 + 可选音频轨）
+//
+// 与 HLS 的差异：分片列表由 MPD 模板展开（dashPlan），两条轨道各自独立下载，
+// 因此用两个进度对象而不是一个 total。下载器本身复用 downloadSegments。
+// 本阶段不做跨重启恢复：任务只活在内存，启动时清掉上一轮遗留的 dash-* 分片。
+// ---------------------------------------------------------------------------
+
+interface StartDashTaskMessage {
+  type: "OFFSCREEN_START_DASH_TASK";
+  taskId: string;
+  tabId: number;
+  sourceUrl: string;
+  videoRepresentationId?: string | null;
+  audioRepresentationId?: string | null;
+}
+
+interface DashTrackRuntime {
+  kind: "video" | "audio";
+  plan: DashTrackPlan;
+
+  /** IndexedDB 中该轨道初始化段的类型 */
+  initType: StoredHlsSegmentType;
+
+  /** IndexedDB 中该轨道媒体分片的类型 */
+  mediaType: StoredHlsSegmentType;
+
+  /** 按 downloadSegments 下标保存结果（初始化段占 0），续传时作为 previous */
+  results: SegmentDownloadResult[];
+
+  completed: number;
+  failed: number;
+  bytes: number;
+  retries: number;
+
+  /** 初始化段是否已就绪（无初始化段的轨道视为就绪） */
+  initOk: boolean;
+}
+
+interface DashRuntime {
+  taskId: string;
+  task: DashDownloadTask;
+  controller: AbortController;
+  state: "running" | "paused" | "canceled" | "failed";
+  video?: DashTrackRuntime;
+  audio?: DashTrackRuntime;
+
+  /** 分片落库串行链：保证写序，完成前等待全部写完 */
+  writeChain: Promise<void>;
+
+  storageError?: string;
+}
+
+const dashTasks = new Map<string, DashDownloadTask>();
+const dashRuntimes = new Map<string, DashRuntime>();
+
+function broadcastDash(task: DashDownloadTask) {
+  void chrome.runtime
+    .sendMessage({
+      type: "DASH_DOWNLOAD_UPDATED",
+      task,
+    })
+    .catch(() => {
+      // 没有接收者时忽略
+    });
+}
+
+function trackProgress(
+  track: DashTrackRuntime | undefined
+): DashTrackProgress {
+  return {
+    total: track?.plan.segments.length ?? 0,
+    completed: track?.completed ?? 0,
+    failed: track?.failed ?? 0,
+    bytes: track?.bytes ?? 0,
+  };
+}
+
+/** 重算快照并广播；patch 用于状态与错误信息 */
+function publishDash(
+  runtime: DashRuntime,
+  patch: Partial<DashDownloadTask> = {}
+) {
+  runtime.task = {
+    ...runtime.task,
+    ...patch,
+    video: trackProgress(runtime.video),
+    audio: runtime.audio
+      ? trackProgress(runtime.audio)
+      : undefined,
+    retries:
+      (runtime.video?.retries ?? 0) +
+      (runtime.audio?.retries ?? 0),
+    updatedAt: Date.now(),
+  };
+
+  dashTasks.set(runtime.taskId, runtime.task);
+  broadcastDash(runtime.task);
+}
+
+async function fetchManifestText(
+  url: string
+): Promise<{ text: string; finalUrl: string }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    PLAYLIST_TIMEOUT_MS
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      redirect: "follow",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: {
+        Accept:
+          "application/dash+xml, application/xml, " +
+          "text/xml, */*",
+      },
+    });
+
+    if (!response.ok) {
+      if (response.body) {
+        void response.body.cancel().catch(() => {});
+      }
+
+      throw new Error(`MPD 请求失败：HTTP ${response.status}`);
+    }
+
+    return {
+      text: await response.text(),
+      finalUrl: response.url || url,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function createDashTrack(
+  kind: "video" | "audio",
+  plan: DashTrackPlan,
+  initType: StoredHlsSegmentType,
+  mediaType: StoredHlsSegmentType
+): DashTrackRuntime {
+  return {
+    kind,
+    plan,
+    initType,
+    mediaType,
+    results: [],
+    completed: 0,
+    failed: 0,
+    bytes: 0,
+    retries: 0,
+    initOk: plan.init === undefined,
+  };
+}
+
+/**
+ * 分片落库：写入成功后才释放 Blob。
+ *
+ * 写入失败会中断任务——存储写不进去（通常是配额）意味着后续分片同样写不进，
+ * 继续下载只会把内存撑爆。
+ */
+function persistDashSegment(
+  runtime: DashRuntime,
+  type: StoredHlsSegmentType,
+  index: number,
+  uri: string,
+  result: SegmentDownloadResult
+): void {
+  const blob = result.blob;
+
+  if (!blob) return;
+
+  runtime.writeChain = runtime.writeChain
+    .then(async () => {
+      await saveSegments([
+        {
+          taskId: runtime.taskId,
+          type,
+          index,
+          uri,
+          blob,
+          size: result.bytes,
+          downloadedAt: Date.now(),
+        },
+      ]);
+
+      result.blob = undefined;
+    })
+    .catch((error) => {
+      runtime.storageError ??=
+        `分片写入失败：${errorText(error)}`;
+      runtime.controller.abort();
+    });
+}
+
+/** 下载一条轨道；返回是否全部分片成功 */
+async function runDashTrack(
+  runtime: DashRuntime,
+  track: DashTrackRuntime
+): Promise<boolean> {
+  const hasInit = track.plan.init !== undefined;
+
+  const specs: DownloadSegmentSpec[] = [];
+
+  if (track.plan.init) {
+    specs.push({
+      uri: track.plan.init.uri,
+      range: track.plan.init.range,
+    });
+  }
+
+  for (const segment of track.plan.segments) {
+    specs.push({ uri: segment.uri, range: segment.range });
+  }
+
+  // 续传：把已有结果作为基线，重算计数（onSegment 只会对未完成分片触发）
+  track.completed = 0;
+  track.failed = 0;
+  track.bytes = 0;
+  track.initOk = !hasInit;
+
+  for (let index = 0; index < track.results.length; index++) {
+    const previous = track.results[index];
+
+    if (!previous?.ok) continue;
+
+    track.bytes += previous.bytes;
+
+    if (hasInit && index === 0) {
+      track.initOk = true;
+    } else {
+      track.completed += 1;
+    }
+  }
+
+  const results = await downloadSegments(specs, {
+    concurrency: CONCURRENCY,
+    maxRetries: MAX_RETRIES,
+    signal: runtime.controller.signal,
+    previous: track.results,
+    onProgress: (progress: HlsDownloadProgress) => {
+      track.retries = progress.retries;
+      publishDash(runtime);
+    },
+    onSegment: (result, index) => {
+      track.results[index] = result;
+
+      const isInit = hasInit && index === 0;
+
+      if (result.ok) {
+        track.bytes += result.bytes;
+
+        if (isInit) {
+          track.initOk = true;
+        } else {
+          track.completed += 1;
+        }
+      } else if (result.outcome === "failed") {
+        track.failed += 1;
+      }
+
+      if (result.ok) {
+        const mediaIndex = hasInit ? index - 1 : index;
+        const uri = isInit
+          ? track.plan.init?.uri ?? ""
+          : track.plan.segments[mediaIndex]?.uri ?? "";
+
+        persistDashSegment(
+          runtime,
+          isInit ? track.initType : track.mediaType,
+          isInit ? 0 : mediaIndex,
+          uri,
+          result
+        );
+      }
+
+      publishDash(runtime);
+    },
+  });
+
+  track.results = results;
+
+  return results.every((result) => result.ok);
+}
+
+async function executeDash(runtime: DashRuntime): Promise<void> {
+  const tracks = [runtime.video, runtime.audio].filter(
+    (track): track is DashTrackRuntime => track !== undefined
+  );
+
+  const okFlags = await Promise.all(
+    tracks.map((track) => runDashTrack(runtime, track))
+  );
+
+  await runtime.writeChain;
+
+  // 暂停 / 取消由控制函数改状态，这里不再覆盖
+  if (runtime.state !== "running") return;
+
+  if (runtime.storageError) {
+    runtime.state = "failed";
+    publishDash(runtime, {
+      status: "failed",
+      error: runtime.storageError,
+    });
+    return;
+  }
+
+  const failedTracks = tracks.filter(
+    (_track, index) => !okFlags[index]
+  );
+
+  if (failedTracks.length > 0) {
+    const names = failedTracks
+      .map((track) =>
+        track.kind === "video" ? "视频轨" : "音频轨"
+      )
+      .join("、");
+
+    const failedCount = failedTracks.reduce(
+      (sum, track) => sum + track.failed,
+      0
+    );
+
+    runtime.state = "failed";
+    publishDash(runtime, {
+      status: "failed",
+      error: `${names}下载失败（${failedCount} 个分片）`,
+    });
+    return;
+  }
+
+  publishDash(runtime, { status: "completed" });
+}
+
+async function startDashTask(
+  message: StartDashTaskMessage
+): Promise<void> {
+  const runtime: DashRuntime = {
+    taskId: message.taskId,
+    task: {
+      id: message.taskId,
+      tabId: message.tabId,
+      sourceUrl: message.sourceUrl,
+      status: "queued",
+      video: { total: 0, completed: 0, failed: 0, bytes: 0 },
+      retries: 0,
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+    },
+    controller: new AbortController(),
+    state: "running",
+    writeChain: Promise.resolve(),
+  };
+
+  dashRuntimes.set(message.taskId, runtime);
+  publishDash(runtime);
+
+  try {
+    const { text, finalUrl } = await fetchManifestText(
+      message.sourceUrl
+    );
+
+    const manifest = parseDashManifest(text, finalUrl);
+
+    const plan = buildDashPlan(
+      manifest,
+      message.videoRepresentationId ?? null,
+      message.audioRepresentationId ?? null
+    );
+
+    runtime.video = createDashTrack(
+      "video",
+      plan.video,
+      "init",
+      "media"
+    );
+
+    if (plan.audio) {
+      runtime.audio = createDashTrack(
+        "audio",
+        plan.audio,
+        "audio-init",
+        "audio"
+      );
+    }
+
+    publishDash(runtime, {
+      status: "downloading",
+      videoRepresentationId: plan.video.representationId,
+      audioRepresentationId: plan.audio?.representationId,
+    });
+
+    void executeDash(runtime);
+  } catch (error) {
+    runtime.state = "failed";
+    publishDash(runtime, {
+      status: "failed",
+      error: errorText(error),
+    });
+  }
+}
+
+function pauseDashTask(
+  taskId: string
+): { ok: boolean; error?: string } {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (!runtime) return { ok: false, error: "任务不存在" };
+
+  if (runtime.state !== "running") {
+    return { ok: false, error: "任务不在下载中" };
+  }
+
+  runtime.state = "paused";
+  runtime.controller.abort();
+  publishDash(runtime, { status: "paused" });
+
+  return { ok: true };
+}
+
+function resumeDashTask(
+  taskId: string
+): { ok: boolean; error?: string } {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (!runtime) return { ok: false, error: "任务不存在" };
+
+  if (runtime.state !== "paused") {
+    return { ok: false, error: "任务不在暂停状态" };
+  }
+
+  runtime.state = "running";
+  runtime.controller = new AbortController();
+  publishDash(runtime, { status: "downloading" });
+  void executeDash(runtime);
+
+  return { ok: true };
+}
+
+async function cancelDashTask(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (!runtime) return { ok: false, error: "任务不存在" };
+
+  runtime.state = "canceled";
+  runtime.controller.abort();
+  publishDash(runtime, { status: "canceled" });
+
+  await runtime.writeChain.catch(() => {});
+  await deleteTaskData(taskId).catch(() => {});
+
+  dashRuntimes.delete(taskId);
+
+  return { ok: true };
+}
+
+// C 阶段没有跨重启恢复：上一轮遗留的 dash-* 分片已无人引用，启动时清掉
+void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
+
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
     if (message?.type === "OFFSCREEN_SYNC_TASKS") {
@@ -1660,6 +2138,41 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: true });
 
       return true;
+    }
+
+    if (message?.type === "OFFSCREEN_START_DASH_TASK") {
+      void startDashTask(message as StartDashTaskMessage);
+
+      sendResponse({ ok: true });
+
+      return true;
+    }
+
+    if (
+      message?.type === "OFFSCREEN_PAUSE_DASH_TASK" ||
+      message?.type === "OFFSCREEN_RESUME_DASH_TASK" ||
+      message?.type === "OFFSCREEN_CANCEL_DASH_TASK"
+    ) {
+      const taskId = String(message.taskId);
+
+      if (message.type === "OFFSCREEN_PAUSE_DASH_TASK") {
+        sendResponse(pauseDashTask(taskId));
+      } else if (
+        message.type === "OFFSCREEN_RESUME_DASH_TASK"
+      ) {
+        sendResponse(resumeDashTask(taskId));
+      } else {
+        void cancelDashTask(taskId).then(sendResponse);
+      }
+
+      return true;
+    }
+
+    // Popup 重新打开时恢复 DASH 任务列表（C 阶段只活在本 Offscreen 内存）
+    if (message?.type === "OFFSCREEN_GET_DASH_TASKS") {
+      sendResponse({ tasks: [...dashTasks.values()] });
+
+      return false;
     }
 
     // 控制类消息可能在 Offscreen 文档刚创建、恢复尚未结束时到达（浏览器重启

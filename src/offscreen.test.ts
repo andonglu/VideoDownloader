@@ -481,6 +481,7 @@ describe("V0.2.5-D1 分片持久化状态", () => {
         onRequestPlaylist: () => {},
         selectedRepresentations: new Map(),
         onSelectRepresentation: () => {},
+        onDashTaskAction: () => {},
         downloadTask: task,
         onTaskAction: () => {},
       })

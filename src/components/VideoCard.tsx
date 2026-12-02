@@ -8,6 +8,8 @@ import type {
 } from "../types/hls";
 import type {
   DashAdaptationSet,
+  DashDownloadAction,
+  DashDownloadTask,
   DashFetchResult,
   DashRepresentation,
 } from "../types/dash";
@@ -31,6 +33,11 @@ interface Props {
   onSelectVariant: (uri: string | null) => void;
   onRequestPlaylist: (uri: string) => void;
   dashResult?: DashFetchResult;
+  dashTask?: DashDownloadTask;
+  onDashTaskAction: (
+    task: DashDownloadTask,
+    action: DashDownloadAction
+  ) => void;
   selectedRepresentations: Map<string, string>;
   onSelectRepresentation: (
     kind: "video" | "audio",
@@ -1075,6 +1082,120 @@ export function HlsDownloadStatus({
   );
 }
 
+/**
+ * DASH 分片下载进度：视频轨 / 音轨分别计数。
+ *
+ * 样式复用 HLS 的进度条与按钮类，避免同一个 Popup 里出现两套观感。
+ */
+export function DashDownloadStatus({
+  task,
+  onAction,
+}: {
+  task: DashDownloadTask;
+  onAction: (
+    task: DashDownloadTask,
+    action: DashDownloadAction
+  ) => void;
+}) {
+  const video = task.video;
+  const audio = task.audio;
+
+  const total = video.total + (audio?.total ?? 0);
+  const completed =
+    video.completed + (audio?.completed ?? 0);
+  const bytes = video.bytes + (audio?.bytes ?? 0);
+
+  const tracks = [`视频 ${video.completed}/${video.total}`];
+
+  if (audio) {
+    tracks.push(`音频 ${audio.completed}/${audio.total}`);
+  }
+
+  const trackText = tracks.join(" · ");
+
+  let text: string;
+
+  switch (task.status) {
+    case "queued":
+      text = "准备下载分片…";
+      break;
+
+    case "downloading":
+      text = `下载分片 ${trackText} · ${formatBytes(bytes)}`;
+      break;
+
+    case "paused":
+      text = `已暂停（${trackText}，${formatBytes(bytes)}）`;
+      break;
+
+    case "completed":
+      text =
+        `分片下载完成（${trackText}，` +
+        `${formatBytes(bytes)}）`;
+      break;
+
+    case "canceled":
+      text = "已取消";
+      break;
+
+    default:
+      text = `下载失败：${task.error ?? "未知错误"}`;
+  }
+
+  const actions: DashDownloadAction[] =
+    task.status === "downloading"
+      ? ["pause", "cancel"]
+      : task.status === "paused"
+        ? ["resume", "cancel"]
+        : [];
+
+  const labels: Record<DashDownloadAction, string> = {
+    pause: "暂停",
+    resume: "继续",
+    cancel: "取消",
+  };
+
+  const percent =
+    total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  return (
+    <div
+      className="hls-download"
+      data-dash-status={task.status}
+      data-dash-task={task.id}
+    >
+      <div className="hls-download-text">{text}</div>
+
+      {task.retries > 0 && (
+        <div className="hls-download-retry">
+          已重试 {task.retries} 次
+        </div>
+      )}
+
+      {total > 0 && (
+        <div className="hls-download-bar">
+          <i style={{ width: `${percent}%` }} />
+        </div>
+      )}
+
+      {actions.length > 0 && (
+        <div className="hls-download-actions">
+          {actions.map((action) => (
+            <button
+              key={action}
+              type="button"
+              className={`hls-download-action hls-download-${action}`}
+              onClick={() => onAction(task, action)}
+            >
+              {labels[action]}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function VideoCard({
   video,
   downloading,
@@ -1084,6 +1205,8 @@ export function VideoCard({
   onSelectVariant,
   onRequestPlaylist,
   dashResult,
+  dashTask,
+  onDashTaskAction,
   selectedRepresentations,
   onSelectRepresentation,
   downloadTask,
@@ -1166,13 +1289,23 @@ export function VideoCard({
   const supported =
     video.kind === "file" ||
     video.kind === "unknown" ||
-    video.kind === "hls";
+    video.kind === "hls" ||
+    video.kind === "dash";
 
-  // HLS 分片任务未结束时不允许重复触发
+  // 分片任务未结束时不允许重复触发（HLS / DASH 各自一套任务）
   const taskActive =
     downloadTask?.status === "queued" ||
     downloadTask?.status === "downloading" ||
     downloadTask?.status === "paused";
+
+  const dashActive =
+    dashTask?.status === "queued" ||
+    dashTask?.status === "downloading" ||
+    dashTask?.status === "paused";
+
+  const taskPaused =
+    downloadTask?.status === "paused" ||
+    dashTask?.status === "paused";
 
   return (
     <div className="video-card">
@@ -1228,16 +1361,16 @@ export function VideoCard({
 
       <button
         className="download-btn"
-        disabled={downloading || !supported || taskActive}
+        disabled={downloading || !supported || taskActive || dashActive}
         onClick={() => onDownload(video)}
       >
         {!supported
           ? "暂不支持下载"
           : downloading
             ? "下载中…"
-            : downloadTask?.status === "paused"
+            : taskPaused
               ? "已暂停"
-              : taskActive
+              : taskActive || dashActive
                 ? "下载中…"
                 : "下载"}
       </button>
@@ -1246,6 +1379,13 @@ export function VideoCard({
         <HlsDownloadStatus
           task={downloadTask}
           onAction={onTaskAction}
+        />
+      )}
+
+      {video.kind === "dash" && dashTask && (
+        <DashDownloadStatus
+          task={dashTask}
+          onAction={onDashTaskAction}
         />
       )}
     </div>

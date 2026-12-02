@@ -279,6 +279,47 @@ export async function deleteTaskData(
 }
 
 /**
+ * 删除指定前缀任务的残留分片。
+ *
+ * 供 DASH 使用：V0.3.1-C 不做跨重启恢复，任务只活在 Offscreen 内存里，
+ * 因此启动时清掉上一轮遗留的 `dash-*` 分片——没有任务记录意味着没人会用它。
+ * 返回删除的分片数量。
+ */
+export async function deleteSegmentsByTaskPrefix(
+  prefix: string
+): Promise<number> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readwrite"
+  );
+  const store = transaction.objectStore(SEGMENT_STORE);
+
+  const request = store.index(TASK_ID_INDEX).openCursor();
+
+  let removed = 0;
+
+  request.onsuccess = () => {
+    const cursor = request.result;
+
+    if (!cursor) return;
+
+    const value = cursor.value as StoredHlsSegment;
+
+    if (value.taskId.startsWith(prefix)) {
+      store.delete(cursor.primaryKey);
+      removed += 1;
+    }
+
+    cursor.continue();
+  };
+
+  await transactionDone(transaction);
+
+  return removed;
+}
+
+/**
  * 读取全部任务记录及其分片，供跨运行环境恢复使用。
  */
 export async function loadRecoverableTasks(): Promise<

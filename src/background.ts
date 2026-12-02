@@ -17,7 +17,7 @@ import type {
   HlsFetchResult,
 } from "./types/hls";
 
-import type { DashFetchResult } from "./types/dash";
+import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 
 import type { HlsDownloadTask } from "./types/download";
 
@@ -890,6 +890,76 @@ async function controlHlsDownload(
   return { ok: true };
 }
 
+/**
+ * 启动 DASH 分片下载。
+ *
+ * 只传 MPD 地址与选中的 Representation id：分片列表由 Offscreen 内部解析生成，
+ * 上千条分片塞进消息会撑爆通道。
+ */
+async function startDashDownload(
+  tabId: number,
+  sourceUrl: string,
+  videoRepresentationId: string | null,
+  audioRepresentationId: string | null
+): Promise<{ taskId: string }> {
+  await ensureOffscreenDocument();
+
+  const taskId = `dash-${crypto.randomUUID()}`;
+
+  await chrome.runtime.sendMessage({
+    type: "OFFSCREEN_START_DASH_TASK",
+    taskId,
+    tabId,
+    sourceUrl,
+    videoRepresentationId,
+    audioRepresentationId,
+  });
+
+  return { taskId };
+}
+
+const DASH_CONTROL_TARGETS: Record<string, string> = {
+  PAUSE_DASH_DOWNLOAD: "OFFSCREEN_PAUSE_DASH_TASK",
+  RESUME_DASH_DOWNLOAD: "OFFSCREEN_RESUME_DASH_TASK",
+  CANCEL_DASH_DOWNLOAD: "OFFSCREEN_CANCEL_DASH_TASK",
+};
+
+async function controlDashDownload(
+  type: string,
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const target = DASH_CONTROL_TARGETS[type];
+
+  if (!target) return { ok: false, error: "未知操作" };
+  if (!taskId) return { ok: false, error: "缺少任务 ID" };
+
+  await ensureOffscreenDocument();
+
+  const response = (await chrome.runtime.sendMessage({
+    type: target,
+    taskId,
+  })) as { ok?: boolean; error?: string } | undefined;
+
+  if (response && response.ok === false) {
+    return {
+      ok: false,
+      error: response.error ?? "操作失败",
+    };
+  }
+
+  return { ok: true };
+}
+
+async function getDashTasks(): Promise<DashDownloadTask[]> {
+  await ensureOffscreenDocument();
+
+  const response = (await chrome.runtime.sendMessage({
+    type: "OFFSCREEN_GET_DASH_TASKS",
+  })) as { tasks?: DashDownloadTask[] } | undefined;
+
+  return Array.isArray(response?.tasks) ? response.tasks : [];
+}
+
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
 
@@ -1112,6 +1182,68 @@ chrome.runtime.onMessage.addListener(
             ok: false,
             error: String(error),
           });
+        });
+
+      return true;
+    }
+
+    // 启动 DASH 分片下载
+    if (message?.type === "START_DASH_DOWNLOAD") {
+      const tabId = Number(message.tabId);
+      const sourceUrl = String(message.url ?? "");
+      const videoRepresentationId = message.videoRepresentationId
+        ? String(message.videoRepresentationId)
+        : null;
+      const audioRepresentationId = message.audioRepresentationId
+        ? String(message.audioRepresentationId)
+        : null;
+
+      if (!Number.isInteger(tabId) || !validHttpUrl(sourceUrl)) {
+        sendResponse({ ok: false, error: "无效的下载地址" });
+
+        return false;
+      }
+
+      startDashDownload(
+        tabId,
+        sourceUrl,
+        videoRepresentationId,
+        audioRepresentationId
+      )
+        .then((result) => {
+          sendResponse({ ok: true, ...result });
+        })
+        .catch((error) => {
+          sendResponse({ ok: false, error: String(error) });
+        });
+
+      return true;
+    }
+
+    // 暂停 / 继续 / 取消 DASH 下载
+    if (
+      message?.type === "PAUSE_DASH_DOWNLOAD" ||
+      message?.type === "RESUME_DASH_DOWNLOAD" ||
+      message?.type === "CANCEL_DASH_DOWNLOAD"
+    ) {
+      controlDashDownload(
+        String(message.type),
+        String(message.taskId ?? "")
+      )
+        .then(sendResponse)
+        .catch((error) => {
+          sendResponse({ ok: false, error: String(error) });
+        });
+
+      return true;
+    }
+
+    // Popup 重新打开时读取 DASH 任务（C 阶段任务只活在 Offscreen 内存）
+    if (message?.type === "GET_DASH_DOWNLOAD_TASKS") {
+      getDashTasks()
+        .then((tasks) => sendResponse({ tasks }))
+        .catch((error) => {
+          sendResponse({ tasks: [], error: String(error) });
         });
 
       return true;

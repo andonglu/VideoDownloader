@@ -21,6 +21,9 @@ import type {
 } from "./types/hls";
 
 import type {
+  DashDownloadAction,
+  DashDownloadTask,
+  DashDownloadUpdatedMessage,
   DashFetchResult,
 } from "./types/dash";
 
@@ -60,6 +63,11 @@ export default function App() {
   // DASH 轨道选择：Key 为 `${视频URL}|${video|audio}`，值为 Representation@id
   const [selectedRepresentations, setSelectedRepresentations] =
     useState<Map<string, string>>(() => new Map());
+
+  // DASH 分片下载任务（Key 为 MPD 地址）
+  const [dashTasks, setDashTasks] = useState<
+    Map<string, DashDownloadTask>
+  >(() => new Map());
 
   // 防止同一 MPD 重复请求
   const dashRequested = useRef(new Set<string>());
@@ -144,6 +152,32 @@ export default function App() {
         for (const result of results) {
           next.set(result.url, result);
         }
+        return next;
+      });
+    },
+    []
+  );
+
+  // 合并 DASH 任务快照（Key 为 MPD 地址）
+  const applyDashTasks = useCallback(
+    (tasks: DashDownloadTask[]) => {
+      const next = new Map<string, DashDownloadTask>();
+
+      for (const task of tasks) {
+        next.set(task.sourceUrl, task);
+      }
+
+      setDashTasks(next);
+    },
+    []
+  );
+
+  // 单条 DASH 任务更新
+  const upsertDashTask = useCallback(
+    (task: DashDownloadTask) => {
+      setDashTasks((old) => {
+        const next = new Map(old);
+        next.set(task.sourceUrl, task);
         return next;
       });
     },
@@ -324,6 +358,17 @@ export default function App() {
           applyDashResults(dashResponse.results);
         }
 
+        // 恢复当前 Tab 的 DASH 下载任务（任务只活在 Offscreen 内存）
+        const dashTaskResponse = await chrome.runtime.sendMessage({
+          type: "GET_DASH_DOWNLOAD_TASKS",
+        }) as {
+          tasks?: DashDownloadTask[];
+        };
+
+        if (Array.isArray(dashTaskResponse?.tasks)) {
+          applyDashTasks(dashTaskResponse.tasks);
+        }
+
         // 恢复当前 Tab 的下载任务进度
         const taskResponse = await chrome.runtime.sendMessage({
           type: "GET_DOWNLOAD_TASKS",
@@ -346,6 +391,7 @@ export default function App() {
     applyResponse,
     applyHlsResults,
     applyDashResults,
+    applyDashTasks,
     applyTasks,
     refreshGlobalTasks,
     currentTabId,
@@ -437,6 +483,23 @@ export default function App() {
     }
   }, [videos, currentTabId, dashResults, applyDashResult]);
 
+  // 监听 DASH 分片下载进度
+  useEffect(() => {
+    const listener = (message: DashDownloadUpdatedMessage) => {
+      if (message?.type !== "DASH_DOWNLOAD_UPDATED") {
+        return;
+      }
+
+      upsertDashTask(message.task);
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [upsertDashTask]);
+
   // 监听 HLS 分片下载任务进度
   useEffect(() => {
     const listener = (
@@ -526,6 +589,34 @@ export default function App() {
       setStatus(null);
 
       try {
+        // DASH：把当前选中的视频 / 音频 Representation 一起交给后台
+        if (video.kind === "dash") {
+          if (currentTabId === null) {
+            setStatus("找不到当前标签页");
+            return;
+          }
+
+          const result = (await chrome.runtime.sendMessage({
+            type: "START_DASH_DOWNLOAD",
+            tabId: currentTabId,
+            url: video.url,
+            videoRepresentationId:
+              selectedRepresentations.get(`${video.url}|video`) ??
+              null,
+            audioRepresentationId:
+              selectedRepresentations.get(`${video.url}|audio`) ??
+              null,
+          })) as { ok?: boolean; error?: string };
+
+          if (!result?.ok) {
+            setStatus(result?.error ?? "启动 DASH 下载失败");
+          } else {
+            setStatus("已开始下载 DASH 分片…");
+          }
+
+          return;
+        }
+
         // HLS：走分片下载引擎，手动选择的清晰度会覆盖自动选择
         if (video.kind === "hls") {
           if (currentTabId === null) {
@@ -566,7 +657,7 @@ export default function App() {
         setDownloadingId(null);
       }
     },
-    [currentTabId, selectedVariants]
+    [currentTabId, selectedVariants, selectedRepresentations]
   );
 
   // 控制 HLS 下载任务：暂停 / 继续 / 取消 / 合并 / 重试保存
@@ -590,6 +681,34 @@ export default function App() {
           type,
           taskId: task.id,
           tabId: task.tabId,
+        })) as { ok?: boolean; error?: string };
+
+        if (!res?.ok) {
+          setStatus(res?.error ?? "操作失败");
+        }
+      } catch (err) {
+        setStatus(`操作失败：${String(err)}`);
+      }
+    },
+    []
+  );
+
+  // 控制 DASH 下载任务：暂停 / 继续 / 取消
+  const controlDashTask = useCallback(
+    async (task: DashDownloadTask, action: DashDownloadAction) => {
+      const type =
+        action === "pause"
+          ? "PAUSE_DASH_DOWNLOAD"
+          : action === "resume"
+            ? "RESUME_DASH_DOWNLOAD"
+            : "CANCEL_DASH_DOWNLOAD";
+
+      setStatus(null);
+
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type,
+          taskId: task.id,
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {
@@ -648,6 +767,8 @@ export default function App() {
         onSelectVariant={selectVariant}
         onRequestPlaylist={requestPlaylist}
         dashResults={dashResults}
+        dashTasks={dashTasks}
+        onDashTaskAction={controlDashTask}
         selectedRepresentations={selectedRepresentations}
         onSelectRepresentation={selectRepresentation}
         downloadTasks={downloadTasks}

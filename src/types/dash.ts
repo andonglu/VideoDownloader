@@ -153,3 +153,75 @@ export interface DashFetchResult {
 
   fetchedAt: number;
 }
+
+// ---------------------------------------------------------------------------
+// V0.3.1-C：分片下载
+// ---------------------------------------------------------------------------
+
+export type DashDownloadStatus =
+  | "queued"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+/** 单条轨道的下载进度 */
+export interface DashTrackProgress {
+  /** 分片总数（不含初始化段） */
+  total: number;
+
+  /** 已完成分片数 */
+  completed: number;
+
+  /** 最终失败分片数 */
+  failed: number;
+
+  /** 已下载字节数（含初始化段） */
+  bytes: number;
+}
+
+/**
+ * DASH 分片下载任务。
+ *
+ * 与 HLS 任务分开建模：DASH 天然是「视频轨 + 可选音频轨」两条独立轨道，
+ * 用两个进度对象表达比塞进一个 total 更诚实。
+ */
+export interface DashDownloadTask {
+  id: string;
+
+  tabId: number;
+
+  /** 卡片上展示的 MPD 地址 */
+  sourceUrl: string;
+
+  status: DashDownloadStatus;
+
+  /** 当前下载的视频 Representation */
+  videoRepresentationId?: string;
+
+  /** 当前下载的音频 Representation（纯视频清单时缺省） */
+  audioRepresentationId?: string;
+
+  video: DashTrackProgress;
+
+  audio?: DashTrackProgress;
+
+  /** 累计重试次数 */
+  retries: number;
+
+  error?: string;
+
+  startedAt: number;
+
+  updatedAt: number;
+}
+
+/** Offscreen 上报 DASH 任务进度 */
+export interface DashDownloadUpdatedMessage {
+  type: "DASH_DOWNLOAD_UPDATED";
+  task: DashDownloadTask;
+}
+
+/** 用户对 DASH 任务可执行的操作 */
+export type DashDownloadAction = "pause" | "resume" | "cancel";
