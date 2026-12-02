@@ -72,9 +72,18 @@
   录制停止后自动合并并导出，合并 / 保存状态写回 `liveTasks` store；
   失败可「重新合并 / 重试保存」。Playwright 下载验收按产物字节定位文件，
   不依赖其 GUID 文件名。
+- **HLS 真实直播样本端到端（V0.3.2-F）**：新增 `e2e/v032f.mjs` 与
+  `e2e/media/live-verify.mjs`。ffmpeg 实时推送 12 秒 H.264 + AAC fMP4 HLS，
+  扩展录制 6 片到 `ENDLIST`，自动合并导出 1.17 MB MP4；ffprobe 确认
+  640×360 / 25fps / AAC 48kHz 双声道，完整解码无错误；
+  Chrome / Edge 播放均通过（`currentTime` Δ≈0.96s）。
+  `archive.mjs` 新增直播报告与第八节汇总。本阶段未修改扩展运行时。
 
 ### 修复
 
+- **播放自检写回后报错**：`playback-browser.mjs --write` 在成功写回后仍引用
+  已参数化删除的 `PLAYBACK_JSON` 常量，导致浏览器播放已通过但脚本以
+  `ReferenceError` 退出。改为打印当前输入路径 `playbackJson`。
 - **直播录制漏掉开头分片**：从页面检测到点击录制、再到 `resolveMediaPlaylist()`
   与首轮刷新之间，M3U8 窗口可能已经滑走；开头几个分片从未进入去重索引。
   现在点击录制那一刻就先把首份快照喂入 B 索引，待下载记录留给首轮刷新一起处理。
@@ -106,6 +115,8 @@
   暂停期间零请求、两次 503 后仍续录、浏览器重启后自动继续且旧片不重下。
   `node e2e/v032e.mjs` 3/3：停止后自动合并保存、落盘 84 B 与分片拼接一致、
   liveTasks store 中 merge / export 状态完整。
+  `node e2e/v032f.mjs` 3/3、`live-verify.mjs` 4/4、Chrome / Edge 播放 2/2；
+  真实直播产物 12.101s / 1,228,114 B，流属性与完整解码均通过。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
   `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
   三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。

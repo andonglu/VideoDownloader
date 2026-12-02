@@ -252,7 +252,7 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
   - 阶段拆分：A 动态播放列表识别与状态机 → B 分片增量枚举与去重 →
     C 连续下载与分片持久化 → D 暂停 / 停止 / 断流重试 / 崩溃恢复
     （核心能力，非附加）→ E 模拟直播端到端 → F 真实直播样本
-  - 进度：**A / B / C / D / E 已完成**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
+  - 进度：**A / B / C / D / E / F 已完成，V0.3.2 收官**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
     `EXT-X-DISCONTINUITY-SEQUENCE` 并标注分片级不连续序号；新增
     `src/services/hlsLive.ts`（16 用例）以 `vod / event / live / undetermined`
     四类与 `idle / observing / recording / stopped / failed` 状态机表达录制意图。
@@ -269,7 +269,10 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
     （`node e2e/v032d.mjs` 3/3）。
     E 完成录制产物合并导出：按 B 索引顺序合并 live 分片，TS 直接拼接、
     fMP4 音视频复用为 MP4；停止后自动合并并保存
-    （`node e2e/v032e.mjs` 3/3）。F 真实直播样本待做
+    （`node e2e/v032e.mjs` 3/3）。
+    F 用 ffmpeg 实时推送 12 秒 fMP4 HLS，扩展录制 6 片并导出 1.17 MB MP4；
+    ffprobe 确认 H.264 640×360 / AAC 48kHz 双声道，完整解码无错，
+    Chrome / Edge 播放均通过（Δ≈0.96s）。归档汇总新增第八节
 - **V0.3.3 下载管理器完善**
 
   DASH 与直播加入后任务种类明显增多：多任务队列与优先级、

@@ -392,5 +392,5 @@ if (write) {
     playbackJson,
     JSON.stringify(playback, null, 2) + "\n"
   );
-  console.log("已写回：" + PLAYBACK_JSON);
+  console.log("已写回：" + playbackJson);
 }
