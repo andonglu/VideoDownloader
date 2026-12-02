@@ -1436,11 +1436,10 @@ function cancelTask(taskId: string): {
  * 合并产物（Blob）保留在 Offscreen，供后续导出阶段落盘；
  * 卡片只展示分片数 / 格式 / 大小等摘要。
  */
-async function mergeTask(taskId: string): Promise<{
+async function mergeTaskCore(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+}> {
   const task = tasks.get(taskId);
 
   if (!task) {
@@ -1488,12 +1487,6 @@ async function mergeTask(taskId: string): Promise<{
       }
     }
 
-    // 合并成功后自动落盘；导出状态由 exportTask 另行上报
-    const hold = defaultTaskIoLock.hold(taskId, "merge-export");
-    void exportTask(taskId).finally(() => {
-      if (hold.ok) defaultTaskIoLock.release(taskId);
-    });
-
     return { ok: true };
   } catch (error) {
     const message = errorText(error);
@@ -1518,6 +1511,18 @@ async function mergeTask(taskId: string): Promise<{
 
     return { ok: false, error: message };
   }
+}
+
+async function mergeTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const result = await mergeTaskCore(taskId);
+    if (result.ok) {
+      await exportTaskCore(taskId);
+    }
+    return result;
   });
 }
 
@@ -1672,11 +1677,10 @@ async function exportTrack(
  * 导出任务的合并产物：视频轨必导；存在独立音轨时，未与视频复用
  * （即非 fMP4 源）则单独导出为音频文件。
  */
-async function exportTask(taskId: string): Promise<{
+async function exportTaskCore(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+}> {
   const task = tasks.get(taskId);
 
   if (!task) {
@@ -1699,7 +1703,15 @@ async function exportTask(taskId: string): Promise<{
   return errors.length > 0
     ? { ok: false, error: errors.join("；") }
     : { ok: true };
-  });
+}
+
+async function exportTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () =>
+    exportTaskCore(taskId)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2198,14 +2210,12 @@ function setDashExportState(
 /**
  * 合并 DASH 任务的分片。
  *
- * 合并成功后默认自动导出（与 HLS 一致）；`autoExport: false` 供
- * exportDashTask 在产物丢失时重新合并，避免两条路径互相递归。
+ * 合并成功后由外层入口自动导出（与 HLS 一致）。
+ * 产物丢失时的重新合并走 mergeDashTaskCore，不再二次抢锁。
  */
-async function mergeDashTask(
-  taskId: string,
-  options: { autoExport?: boolean } = {}
-): Promise<{ ok: boolean; error?: string }>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+async function mergeDashTaskCore(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
   const runtime = dashRuntimes.get(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
@@ -2246,13 +2256,6 @@ async function mergeDashTask(
       updatedAt: Date.now(),
     });
 
-    if (options.autoExport !== false) {
-      const hold = defaultTaskIoLock.hold(taskId, "merge-export");
-      void exportDashTask(taskId).finally(() => {
-        if (hold.ok) defaultTaskIoLock.release(taskId);
-      });
-    }
-
     return { ok: true };
   } catch (error) {
     const message = errorText(error);
@@ -2265,6 +2268,17 @@ async function mergeDashTask(
 
     return { ok: false, error: message };
   }
+}
+
+async function mergeDashTask(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const result = await mergeDashTaskCore(taskId);
+    if (result.ok) {
+      await exportDashTaskCore(taskId);
+    }
+    return result;
   });
 }
 
@@ -2275,11 +2289,10 @@ async function mergeDashTask(
  * Background 的 `chrome.downloads`：Offscreen 只负责把 Blob 变成
  * blob: URL，下载结束后立即回收。
  */
-async function exportDashTask(taskId: string): Promise<{
+async function exportDashTaskCore(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+}> {
   const runtime = dashRuntimes.get(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
@@ -2287,9 +2300,7 @@ async function exportDashTask(taskId: string): Promise<{
   let product = dashMerged.get(taskId);
 
   if (!product) {
-    const merged = await mergeDashTask(taskId, {
-      autoExport: false,
-    });
+    const merged = await mergeDashTaskCore(taskId);
 
     if (!merged.ok) return merged;
 
@@ -2357,7 +2368,15 @@ async function exportDashTask(taskId: string): Promise<{
 
     return { ok: false, error: message };
   }
-  });
+}
+
+async function exportDashTask(taskId: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () =>
+    exportDashTaskCore(taskId)
+  );
 }
 
 // ---------- HLS 直播录制（V0.3.2-C） ----------
@@ -3334,11 +3353,9 @@ function setLiveExportState(
   });
 }
 
-async function mergeLiveTask(
-  taskId: string,
-  autoExport = true
-): Promise<{ ok: boolean; error?: string }>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+async function mergeLiveTaskCore(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
   const task = liveTasks.get(taskId);
   const stored = await getLiveTask(taskId);
 
@@ -3379,13 +3396,6 @@ async function mergeLiveTask(
       updatedAt: Date.now(),
     });
 
-    if (autoExport) {
-      const hold = defaultTaskIoLock.hold(taskId, "merge-export");
-      void exportLiveTask(taskId).finally(() => {
-        if (hold.ok) defaultTaskIoLock.release(taskId);
-      });
-    }
-
     return { ok: true };
   } catch (error) {
     const message = errorText(error);
@@ -3398,6 +3408,17 @@ async function mergeLiveTask(
 
     return { ok: false, error: message };
   }
+}
+
+async function mergeLiveTask(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const result = await mergeLiveTaskCore(taskId);
+    if (result.ok) {
+      await exportLiveTaskCore(taskId);
+    }
+    return result;
   });
 }
 
@@ -3503,10 +3524,9 @@ async function exportLiveTrack(
   }
 }
 
-async function exportLiveTask(
+async function exportLiveTaskCore(
   taskId: string
-): Promise<{ ok: boolean; error?: string }>  {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+): Promise<{ ok: boolean; error?: string }> {
   const task = liveTasks.get(taskId);
   const stored = await getLiveTask(taskId);
 
@@ -3536,7 +3556,14 @@ async function exportLiveTask(
   return errors.length
     ? { ok: false, error: errors.join("；") }
     : { ok: true };
-  });
+}
+
+async function exportLiveTask(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () =>
+    exportLiveTaskCore(taskId)
+  );
 }
 
 // C 阶段遗留的 live-* 分片现在有任务记录可归属，不再清理；
