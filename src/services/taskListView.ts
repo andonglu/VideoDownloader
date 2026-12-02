@@ -1,0 +1,198 @@
+/**
+ * 统一任务列表的展示辅助：绑定键、引擎文案、列表 upsert。
+ *
+ * 只组合阶段 A 已经提供的包装类型，不打开 IndexedDB，
+ * 也不计算速度 / 剩余时间。
+ */
+import { isDownloadEngineKind } from "./taskRegistry";
+import {
+  toTaskListPhase,
+  type DownloadEngineKind,
+  type TaskListPhase,
+  type UnifiedDownloadTask,
+  unifiedTaskId,
+  unifiedTaskSourceUrl,
+  unifiedTaskUpdatedAt,
+} from "../types/task";
+
+import type { DashDownloadTask } from "../types/dash";
+import type { HlsDownloadTask } from "../types/download";
+import type { LiveRecordingTask } from "../types/live";
+
+export function engineKindLabel(kind: DownloadEngineKind): string {
+  switch (kind) {
+    case "hls":
+      return "HLS";
+    case "dash":
+      return "DASH";
+    case "hls-live":
+      return "直播";
+    case "direct":
+      return "文件";
+  }
+}
+
+/**
+ * 卡片与列表用来区分「同一地址、不同引擎」的绑定键。
+ */
+export function unifiedTaskBindingKey(
+  kind: DownloadEngineKind,
+  sourceUrl: string
+): string {
+  return `${kind}::${sourceUrl}`;
+}
+
+/**
+ * 列表行的稳定身份：kind + 任务 id。
+ * 即使将来出现相同 id 前缀，也不会把两种引擎合成一行。
+ */
+export function unifiedTaskListKey(item: UnifiedDownloadTask): string {
+  return `${item.kind}:${unifiedTaskId(item)}`;
+}
+
+export function wrapHlsTask(task: HlsDownloadTask): UnifiedDownloadTask {
+  return { kind: "hls", task };
+}
+
+export function wrapDashTask(task: DashDownloadTask): UnifiedDownloadTask {
+  return { kind: "dash", task };
+}
+
+export function wrapLiveTask(task: LiveRecordingTask): UnifiedDownloadTask {
+  return { kind: "hls-live", task };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object";
+}
+
+function hasTaskIdentity(value: unknown): value is { id: string } {
+  return isRecord(value) && typeof value.id === "string" && value.id.length > 0;
+}
+
+/**
+ * 校验 Background 返回的判别联合条目。Direct 与脏记录一律丢弃。
+ */
+export function asUnifiedTask(value: unknown): UnifiedDownloadTask | null {
+  if (!isRecord(value)) return null;
+
+  const kind = value.kind;
+  if (!isDownloadEngineKind(kind) || kind === "direct") return null;
+  if (!hasTaskIdentity(value.task)) return null;
+
+  if (kind === "hls") {
+    return { kind, task: value.task as HlsDownloadTask };
+  }
+
+  if (kind === "dash") {
+    return { kind, task: value.task as DashDownloadTask };
+  }
+
+  return { kind: "hls-live", task: value.task as LiveRecordingTask };
+}
+
+/**
+ * 接受 `GET_ALL_UNIFIED_TASKS` 快照。非法输入返回 null，调用方应保留旧列表。
+ */
+export function acceptUnifiedTasks(
+  tasks: unknown
+): UnifiedDownloadTask[] | null {
+  if (!Array.isArray(tasks)) return null;
+
+  const items: UnifiedDownloadTask[] = [];
+
+  for (const value of tasks) {
+    const item = asUnifiedTask(value);
+    if (item) items.push(item);
+  }
+
+  items.sort(compareUnifiedTasks);
+  return items;
+}
+
+export function compareUnifiedTasks(
+  a: UnifiedDownloadTask,
+  b: UnifiedDownloadTask
+): number {
+  const delta = unifiedTaskUpdatedAt(b) - unifiedTaskUpdatedAt(a);
+  if (delta !== 0) return delta;
+  return unifiedTaskId(a).localeCompare(unifiedTaskId(b));
+}
+
+/**
+ * 按 kind + id 覆盖已有行，并保持 updatedAt 降序。
+ */
+export function upsertUnifiedTask(
+  list: readonly UnifiedDownloadTask[],
+  item: UnifiedDownloadTask
+): UnifiedDownloadTask[] {
+  const key = unifiedTaskListKey(item);
+  const next = list.filter((entry) => unifiedTaskListKey(entry) !== key);
+  next.push(item);
+  next.sort(compareUnifiedTasks);
+  return next;
+}
+
+const HEADLINE: Record<
+  Exclude<DownloadEngineKind, "direct">,
+  Record<TaskListPhase, string>
+> = {
+  hls: {
+    queued: "准备下载",
+    running: "下载中",
+    paused: "已暂停",
+    completed: "下载完成",
+    failed: "下载失败",
+    canceled: "已取消",
+    merging: "正在合并",
+    exporting: "正在保存",
+  },
+  dash: {
+    queued: "准备下载",
+    running: "下载中",
+    paused: "已暂停",
+    completed: "下载完成",
+    failed: "下载失败",
+    canceled: "已取消",
+    merging: "正在合并",
+    exporting: "正在保存",
+  },
+  "hls-live": {
+    queued: "正在启动录制",
+    running: "录制中",
+    paused: "已暂停",
+    completed: "录制已停止",
+    failed: "录制失败",
+    canceled: "录制已停止",
+    merging: "正在合并",
+    exporting: "正在保存",
+  },
+};
+
+/**
+ * 列表用的短状态文案。直播必须是「录制中」，不能写成「下载中」。
+ * 详细进度仍由各引擎原有状态组件负责。
+ */
+export function unifiedStatusHeadline(item: UnifiedDownloadTask): string {
+  if (item.kind === "direct") {
+    const phase = toTaskListPhase(item);
+    if (phase === "running") return "下载中";
+    if (phase === "queued") return "准备下载";
+    if (phase === "paused") return "已暂停";
+    if (phase === "completed") return "下载完成";
+    if (phase === "failed") return "下载失败";
+    if (phase === "canceled") return "已取消";
+    return "下载中";
+  }
+
+  return HEADLINE[item.kind][toTaskListPhase(item)];
+}
+
+/** 供测试或调试列出当前绑定键，不改变原任务对象。 */
+export function listBindingKeys(
+  items: readonly UnifiedDownloadTask[]
+): string[] {
+  return items.map((item) =>
+    unifiedTaskBindingKey(item.kind, unifiedTaskSourceUrl(item))
+  );
+}

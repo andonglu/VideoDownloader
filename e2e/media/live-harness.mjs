@@ -614,6 +614,37 @@ export function upsertLiveReport(reportPath, sample) {
   return out;
 }
 
+export function readGlobalListFn() {
+  return () => {
+    const section = document.querySelector(".download-tasks");
+    const rows = [...document.querySelectorAll(".download-task")].map(
+      (el) => {
+        const live = el.querySelector("[data-live-status]");
+        const hls = el.querySelector("[data-task-status]");
+        const dash = el.querySelector("[data-dash-status]");
+        return {
+          id: el.getAttribute("data-task-id"),
+          kind: el.getAttribute("data-task-kind"),
+          binding: el.getAttribute("data-task-binding"),
+          liveStatus: live?.getAttribute("data-live-status") ?? null,
+          taskStatus: hls?.getAttribute("data-task-status") ?? null,
+          dashStatus: dash?.getAttribute("data-dash-status") ?? null,
+          kindLabel: (
+            el.querySelector(".download-task-kind")?.textContent ?? ""
+          ).trim(),
+          text: (el.textContent ?? "").replace(/\s+/g, " ").trim(),
+        };
+      }
+    );
+
+    return {
+      hasSection: Boolean(section),
+      count: rows.length,
+      rows,
+    };
+  };
+}
+
 export function readCardFn() {
   return () => {
     const cards = [...document.querySelectorAll(".video-card")];
@@ -805,6 +836,41 @@ export async function runLiveRecording({
       recordOk,
       JSON.stringify({ clicked, saved, diagnostic })
     );
+
+    let globalList = null;
+    if (checks.globalList) {
+      await refreshFrom(popup, testPage);
+      try {
+        await popup.waitForFunction(
+          () =>
+            [...document.querySelectorAll(".download-task")].some(
+              (el) => el.getAttribute("data-task-kind") === "hls-live"
+            ),
+          { timeout: 15_000 }
+        );
+      } catch {
+        // 下面用快照判定，这里只是尽量等到行出现
+      }
+      globalList = await popup.evaluate(readGlobalListFn());
+      const liveRows = (globalList?.rows ?? []).filter(
+        (row) => row.kind === "hls-live"
+      );
+      const liveRow = liveRows[0] ?? null;
+      const globalOk = Boolean(
+        globalList?.hasSection &&
+          liveRow &&
+          liveRow.id &&
+          liveRow.liveStatus &&
+          liveRow.kindLabel === "直播" &&
+          !String(liveRow.text).includes("下载中")
+      );
+      check(
+        checks.globalList.id,
+        checks.globalList.name,
+        globalOk,
+        JSON.stringify({ globalList, liveRow })
+      );
+    }
 
     ffmpegResult = await ffmpeg.done;
     collector.stop();

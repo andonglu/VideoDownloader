@@ -140,6 +140,47 @@ body {
   white-space: nowrap;
 }
 
+.download-task-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.download-task-head .download-task-url {
+  margin-bottom: 0;
+  flex: 1;
+  min-width: 0;
+}
+
+.download-task-kind {
+  flex: none;
+  border-radius: 10px;
+  padding: 2px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.download-task-kind-hls {
+  background: #ddf4ff;
+  color: #0969da;
+}
+
+.download-task-kind-dash {
+  background: #fbefff;
+  color: #8250df;
+}
+
+.download-task-kind-hls-live {
+  background: #ffebe9;
+  color: #cf222e;
+}
+
+.download-task-kind-direct {
+  background: #eaeef2;
+  color: #57606a;
+}
+
 .video-card {
   border: 1px solid #d0d7de;
   border-radius: 8px;

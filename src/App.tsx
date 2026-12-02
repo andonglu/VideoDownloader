@@ -6,7 +6,21 @@ import {
 } from "react";
 
 import { VideoList } from "./components/VideoList";
-import { HlsDownloadStatus } from "./components/VideoCard";
+import {
+  DashDownloadStatus,
+  HlsDownloadStatus,
+  LiveRecordingStatus,
+} from "./components/VideoCard";
+import {
+  acceptUnifiedTasks,
+  engineKindLabel,
+  unifiedTaskBindingKey,
+  unifiedTaskListKey,
+  upsertUnifiedTask,
+  wrapDashTask,
+  wrapHlsTask,
+  wrapLiveTask,
+} from "./services/taskListView";
 
 import {
   type DetectedVideo,
@@ -38,6 +52,8 @@ import type {
   LiveRecordingTask,
   LiveRecordingUpdatedMessage,
 } from "./types/live";
+
+import type { UnifiedDownloadTask } from "./types/task";
 
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
@@ -98,7 +114,7 @@ export default function App() {
   // 浏览器重启后标签页 ID 会变化，仅按 tabId 查询会丢失历史任务；这里保存
   // 全局任务列表，与「当前页面检测结果」完全分离，避免两者混淆。
   const [globalTasks, setGlobalTasks] = useState<
-    HlsDownloadTask[]
+    UnifiedDownloadTask[]
   >([]);
 
   // 防止重复查询同一资源的文件大小
@@ -256,27 +272,24 @@ export default function App() {
     []
   );
 
-  // 合并一条全局任务快照（存在则覆盖，不存在则追加）
+  // 合并一条全局统一任务快照（按 kind + id 覆盖，保持 updatedAt 降序）
   const upsertGlobalTask = useCallback(
-    (task: HlsDownloadTask) => {
-      setGlobalTasks((old) => {
-        const next = old.filter((item) => item.id !== task.id);
-        next.push(task);
-        return next;
-      });
+    (item: UnifiedDownloadTask) => {
+      setGlobalTasks((old) => upsertUnifiedTask(old, item));
     },
     []
   );
 
-  // 拉取全部下载任务（与当前标签页无关）
+  // 拉取全部下载任务（与当前标签页无关）：HLS + Live + 仍存活的 DASH
   const refreshGlobalTasks = useCallback(async () => {
     try {
       const res = (await chrome.runtime.sendMessage({
-        type: "GET_ALL_DOWNLOAD_TASKS",
-      })) as { tasks?: HlsDownloadTask[] };
+        type: "GET_ALL_UNIFIED_TASKS",
+      })) as { tasks?: UnifiedDownloadTask[] };
 
-      if (Array.isArray(res?.tasks)) {
-        setGlobalTasks(res.tasks);
+      const accepted = acceptUnifiedTasks(res?.tasks);
+      if (accepted) {
+        setGlobalTasks(accepted);
       }
     } catch {
       // 拉取失败时保留已有列表，避免界面闪烁
@@ -539,6 +552,7 @@ export default function App() {
       }
 
       upsertDashTask(message.task);
+      upsertGlobalTask(wrapDashTask(message.task));
     };
 
     chrome.runtime.onMessage.addListener(listener);
@@ -546,7 +560,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [upsertDashTask]);
+  }, [upsertDashTask, upsertGlobalTask]);
 
   // 监听 HLS 分片下载任务进度
   useEffect(() => {
@@ -560,7 +574,7 @@ export default function App() {
       const task = message.task;
 
       // 全局任务列表与 Tab 无关，任何任务的更新都要反映到列表
-      upsertGlobalTask(task);
+      upsertGlobalTask(wrapHlsTask(task));
 
       // 当前页面卡片只关心当前 Tab 的任务
       if (task.tabId !== currentTabId) {
@@ -592,6 +606,7 @@ export default function App() {
 
       // 不按 tabId 过滤：重启后标签页 ID 变了，但录制任务要继续显示
       upsertLiveTask(message.task);
+      upsertGlobalTask(wrapLiveTask(message.task));
     };
 
     chrome.runtime.onMessage.addListener(listener);
@@ -599,7 +614,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [upsertLiveTask]);
+  }, [upsertLiveTask, upsertGlobalTask]);
 
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
@@ -929,24 +944,52 @@ export default function App() {
           </div>
 
           <div className="download-task-list">
-            {globalTasks.map((task) => (
+            {globalTasks.map((item) => (
               <div
                 className="download-task"
-                key={task.id}
-                data-task-id={task.id}
-                data-task-tab={task.tabId}
+                key={unifiedTaskListKey(item)}
+                data-task-id={item.task.id}
+                data-task-kind={item.kind}
+                data-task-tab={item.task.tabId}
+                data-task-binding={unifiedTaskBindingKey(
+                  item.kind,
+                  item.task.sourceUrl
+                )}
               >
-                <div
-                  className="download-task-url"
-                  title={task.sourceUrl}
-                >
-                  {task.sourceUrl}
+                <div className="download-task-head">
+                  <span
+                    className={`download-task-kind download-task-kind-${item.kind}`}
+                  >
+                    {engineKindLabel(item.kind)}
+                  </span>
+                  <div
+                    className="download-task-url"
+                    title={item.task.sourceUrl}
+                  >
+                    {item.task.sourceUrl}
+                  </div>
                 </div>
 
-                <HlsDownloadStatus
-                  task={task}
-                  onAction={controlTask}
-                />
+                {item.kind === "hls" && (
+                  <HlsDownloadStatus
+                    task={item.task}
+                    onAction={controlTask}
+                  />
+                )}
+
+                {item.kind === "hls-live" && (
+                  <LiveRecordingStatus
+                    task={item.task}
+                    onAction={controlLiveTask}
+                  />
+                )}
+
+                {item.kind === "dash" && (
+                  <DashDownloadStatus
+                    task={item.task}
+                    onAction={controlDashTask}
+                  />
+                )}
               </div>
             ))}
           </div>

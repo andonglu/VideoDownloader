@@ -28,6 +28,10 @@ const failed = await runLiveRecording({
       id: "T2",
       name: "源流是真实 MPEG-TS HLS 且以 ENDLIST 正常收尾",
     },
+    globalList: {
+      id: "T4",
+      name: "全局任务列表可见本次直播录制（含引擎标记与 data-live-status）",
+    },
     exported: {
       id: "T3",
       name: "导出产物已另存到稳定路径",
