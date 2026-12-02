@@ -58,6 +58,13 @@
   Popup 对 LIVE / 未明确列表显示「录制直播」按钮与录制进度。
   直播分片用 B 阶段的身份字符串作为主键 —— `StoredHlsSegment.index`
   兼容数字与字符串，**无需升库版本**，旧任务与合并 / 恢复逻辑均适配。
+- **HLS 直播韧性（V0.3.2-D）**：新增 `liveTasks` object store（DB v3），
+  把录制状态机、B 索引、轨道信息与进度持久化；暂停 / 继续用
+  `AbortController` 中断在途请求并重建循环，播放列表抓取失败按
+  800ms / 1600ms 指数退避重试 3 次。Offscreen 启动时恢复录制任务，
+  非终态自动续录、暂停态保持暂停；已落库分片不重复下载。
+  标签页关闭不再把录制任务标记为停止（浏览器重启后标签页 ID 会变化，
+  任务查询与进度监听也不再按 tabId 过滤）。
 
 ### 修复
 
@@ -81,13 +88,15 @@
 
 ### 说明
 
-- 单测 243 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
-  V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment）；
+- 单测 246 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+  V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment；
+  D 新增 3 例：PAUSE / RESUME / 终态免疫）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
   `node e2e/v032c.mjs` 4/4：滚动窗口 6 片各下一次、`ENDLIST` 自动停止、
-  落库键为身份字符串、主动停止生效。
+  落库键为身份字符串、主动停止生效；`node e2e/v032d.mjs` 3/3：
+  暂停期间零请求、两次 503 后仍续录、浏览器重启后自动继续且旧片不重下。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
   `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
   三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。

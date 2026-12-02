@@ -52,6 +52,7 @@ export type HlsRecordingPhase =
   | "idle"
   | "observing"
   | "recording"
+  | "paused"
   | "stopped"
   | "failed";
 
@@ -84,6 +85,8 @@ export type HlsRecordingEvent =
   | { type: "START"; snapshot: HlsPlaylistSnapshot }
   | { type: "SNAPSHOT"; snapshot: HlsPlaylistSnapshot }
   | { type: "STOP" }
+  | { type: "PAUSE" }
+  | { type: "RESUME" }
   | { type: "ERROR"; error: string }
   | { type: "RESET" };
 
@@ -290,6 +293,24 @@ export function reduceRecordingState(
       };
     }
 
+    case "PAUSE": {
+      if (!isRecordingActive(state)) return state;
+
+      return { ...state, phase: "paused" };
+    }
+
+    case "RESUME": {
+      if (state.phase !== "paused") return state;
+
+      return {
+        ...state,
+        phase:
+          state.kind === "undetermined"
+            ? "observing"
+            : "recording",
+      };
+    }
+
     case "ERROR": {
       if (!isRecordingActive(state)) return state;
 
@@ -306,6 +327,32 @@ export function reduceRecordingState(
     default:
       return state;
   }
+}
+
+/**
+ * 录制状态可序列化：所有字段都是普通对象 / 数组 / 原始值。
+ * 这里显式做一次 JSON 往返，避免调用方把后续修改意外写回内存状态。
+ */
+export function serializeRecordingState(
+  state: HlsRecordingState
+): HlsRecordingState {
+  return JSON.parse(JSON.stringify(state)) as HlsRecordingState;
+}
+
+/** 恢复录制状态；缺少必要字段时显式报错，不猜一个默认状态 */
+export function restoreRecordingState(
+  data: HlsRecordingState | undefined
+): HlsRecordingState {
+  if (
+    !data ||
+    typeof data.phase !== "string" ||
+    typeof data.kind !== "string" ||
+    typeof data.observations !== "number"
+  ) {
+    throw new Error("录制状态记录无效");
+  }
+
+  return serializeRecordingState(data);
 }
 
 /** 便于后续接入 UI 与日志：给出人可读的类型描述 */

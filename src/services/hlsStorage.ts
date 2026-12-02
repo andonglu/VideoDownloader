@@ -10,6 +10,7 @@ import type {
   HlsStorageTask,
   StoredHlsSegment,
 } from "../types/download";
+import type { StoredLiveTask } from "../types/liveStorage";
 
 const DB_NAME = "video-downloader-hls";
 
@@ -19,9 +20,14 @@ const DB_NAME = "video-downloader-hls";
  * v1 → v2（V0.2.5-D2）：仅在任务记录中追加可恢复字段（分片计划、状态、
  * 来源地址等）。对象存储与主键未变，因此升级不会重建或丢失已有数据；
  * 旧记录缺少新字段时由恢复逻辑退化为「仅可合并 / 导出」。
+ *
+ * v2 → v3（V0.3.2-D）：新增 `liveTasks` store 存放直播录制任务。
+ * 与 HLS VOD 任务分开，避免恢复流程按 VOD 语义解析直播记录。
+ * 已有 store 与数据不动。
  */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const TASK_STORE = "tasks";
+const LIVE_TASK_STORE = "liveTasks";
 const SEGMENT_STORE = "segments";
 const TASK_ID_INDEX = "taskId";
 
@@ -38,6 +44,12 @@ function openDatabase(): Promise<IDBDatabase> {
 
       if (!db.objectStoreNames.contains(TASK_STORE)) {
         db.createObjectStore(TASK_STORE, {
+          keyPath: "taskId",
+        });
+      }
+
+      if (!db.objectStoreNames.contains(LIVE_TASK_STORE)) {
+        db.createObjectStore(LIVE_TASK_STORE, {
           keyPath: "taskId",
         });
       }
@@ -261,6 +273,62 @@ export async function listTasks(): Promise<HlsStorageTask[]> {
   return requestToPromise<HlsStorageTask[]>(
     transaction.objectStore(TASK_STORE).getAll()
   );
+}
+
+// ---------- 直播录制任务（与 HLS VOD 任务分开） ----------
+
+export async function putLiveTask(
+  task: StoredLiveTask
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    LIVE_TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(LIVE_TASK_STORE).put(task);
+
+  await transactionDone(transaction);
+}
+
+export async function getLiveTask(
+  taskId: string
+): Promise<StoredLiveTask | undefined> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    LIVE_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredLiveTask | undefined>(
+    transaction.objectStore(LIVE_TASK_STORE).get(taskId)
+  );
+}
+
+export async function listLiveTasks(): Promise<StoredLiveTask[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    LIVE_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredLiveTask[]>(
+    transaction.objectStore(LIVE_TASK_STORE).getAll()
+  );
+}
+
+export async function deleteLiveTask(
+  taskId: string
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    LIVE_TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(LIVE_TASK_STORE).delete(taskId);
+
+  await transactionDone(transaction);
 }
 
 /** 删除任务摘要及其全部分片 */

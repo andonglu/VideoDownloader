@@ -1122,7 +1122,11 @@ export function LiveRecordingStatus({
           task.audioSegments
             ? `（视频 ${task.segments} · 音轨 ${task.audioSegments}）`
             : ""
-        } · ${formatBytes(task.bytes)}`;
+        } · ${formatBytes(task.bytes)}${
+          task.retries ? ` · 已重试 ${task.retries} 次` : ""
+        }`;
+      case "paused":
+        return `已暂停 · ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
       case "stopped":
         return `录制已停止 · 共 ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
       default:
@@ -1130,10 +1134,20 @@ export function LiveRecordingStatus({
     }
   })();
 
-  const active =
-    task.status === "starting" ||
-    task.status === "observing" ||
-    task.status === "recording";
+  const actions: LiveRecordingAction[] =
+    task.status === "paused"
+      ? ["resume", "stop"]
+      : task.status === "starting" ||
+          task.status === "observing" ||
+          task.status === "recording"
+        ? ["pause", "stop"]
+        : [];
+
+  const labels: Record<LiveRecordingAction, string> = {
+    pause: "暂停",
+    resume: "继续",
+    stop: "停止录制",
+  };
 
   return (
     <div
@@ -1143,16 +1157,26 @@ export function LiveRecordingStatus({
       data-live-segments={task.segments}
       data-live-audio-segments={task.audioSegments}
       data-live-bytes={task.bytes}
+      data-live-retries={task.retries}
     >
       <div className="hls-download-text">{text}</div>
-      {active && (
+      {actions.length > 0 && (
         <div className="hls-download-actions">
-          <button
-            className="hls-download-action hls-download-cancel"
-            onClick={() => onAction(task, "stop")}
-          >
-            停止录制
-          </button>
+          {actions.map((action) => (
+            <button
+              key={action}
+              className={`hls-download-action ${
+                action === "stop"
+                  ? "hls-download-cancel"
+                  : action === "pause"
+                    ? "hls-download-pause"
+                    : "hls-download-resume"
+              }`}
+              onClick={() => onAction(task, action)}
+            >
+              {labels[action]}
+            </button>
+          ))}
         </div>
       )}
     </div>
@@ -1453,7 +1477,8 @@ export function VideoCard({
   const liveActive =
     liveTask?.status === "starting" ||
     liveTask?.status === "observing" ||
-    liveTask?.status === "recording";
+    liveTask?.status === "recording" ||
+    liveTask?.status === "paused";
 
   const canRecord =
     video.kind === "hls" &&

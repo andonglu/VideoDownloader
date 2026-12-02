@@ -853,6 +853,7 @@ async function startLiveRecording(
     bytes: 0,
     lastMediaSequence: 0,
     refreshes: 0,
+    retries: 0,
     hasAudio: false,
     startedAt: now,
     updatedAt: now,
@@ -883,12 +884,36 @@ async function startLiveRecording(
   return task;
 }
 
-async function stopLiveRecording(
+async function getLiveRecordings(): Promise<LiveRecordingTask[]> {
+  await ensureOffscreenDocument();
+
+  const result = (await chrome.runtime.sendMessage({
+    type: "OFFSCREEN_GET_LIVE_TASKS",
+  })) as { tasks?: LiveRecordingTask[] };
+
+  const tasks = Array.isArray(result?.tasks)
+    ? result.tasks
+    : [];
+
+  for (const task of tasks) liveTasks.set(task.id, task);
+
+  return tasks;
+}
+
+async function controlLiveRecording(
+  action: "pause" | "resume" | "stop",
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
   try {
+    const type =
+      action === "pause"
+        ? "OFFSCREEN_PAUSE_LIVE"
+        : action === "resume"
+          ? "OFFSCREEN_RESUME_LIVE"
+          : "OFFSCREEN_STOP_LIVE";
+
     const result = (await chrome.runtime.sendMessage({
-      type: "OFFSCREEN_STOP_LIVE",
+      type,
       taskId,
     })) as { ok?: boolean; error?: string };
 
@@ -1274,28 +1299,45 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    // 停止 HLS 直播录制
-    if (message?.type === "STOP_LIVE_RECORDING") {
-      stopLiveRecording(String(message.taskId ?? "")).then(
-        sendResponse
-      );
+    // 暂停 / 继续 / 停止 HLS 直播录制
+    if (
+      message?.type === "PAUSE_LIVE_RECORDING" ||
+      message?.type === "RESUME_LIVE_RECORDING" ||
+      message?.type === "STOP_LIVE_RECORDING"
+    ) {
+      const action =
+        message.type === "PAUSE_LIVE_RECORDING"
+          ? "pause"
+          : message.type === "RESUME_LIVE_RECORDING"
+            ? "resume"
+            : "stop";
+
+      controlLiveRecording(
+        action,
+        String(message.taskId ?? "")
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse({ ok: false, error: String(error) })
+        );
 
       return true;
     }
 
-    // 查询直播录制任务
+    // 查询直播录制任务：等 Offscreen 恢复完成后再回应，
+    // 否则浏览器重启后第一次查询会拿到空列表。
     if (message?.type === "GET_LIVE_RECORDINGS") {
-      const tabId = Number(message.tabId);
+      getLiveRecordings()
+        .then((tasks) => {
+          // 不按 tabId 过滤：浏览器重启后标签页 ID 会变化，
+          // 但恢复出的录制任务仍要出现在对应卡片上。
+          sendResponse({ tasks });
+        })
+        .catch(() => {
+          sendResponse({ tasks: [...liveTasks.values()] });
+        });
 
-      sendResponse({
-        tasks: Number.isInteger(tabId)
-          ? [...liveTasks.values()].filter(
-              (task) => task.tabId === tabId
-            )
-          : [...liveTasks.values()],
-      });
-
-      return false;
+      return true;
     }
 
     // Offscreen 上报直播录制进度
@@ -1557,17 +1599,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   tabVideos.delete(tabId);
   tabHls.delete(tabId);
 
-  // C 阶段直播任务没有跨重启恢复，标签页关闭即停止录制
+  // 直播任务刻意不随标签页关闭而停止：浏览器重启后要能续录。
+  // 这里只清掉 Background 内存快照，Offscreen 与 IndexedDB 仍保留任务。
   for (const [id, task] of liveTasks) {
-    if (task.tabId !== tabId) continue;
-
-    liveTasks.delete(id);
-    void chrome.runtime
-      .sendMessage({
-        type: "OFFSCREEN_STOP_LIVE",
-        taskId: id,
-      })
-      .catch(() => {});
+    if (task.tabId === tabId) liveTasks.delete(id);
   }
 
   for (const [id, task] of downloadTasks) {

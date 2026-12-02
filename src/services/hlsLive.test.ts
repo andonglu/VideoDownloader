@@ -318,3 +318,45 @@ describe("类型描述", () => {
     expect(describeKind("undetermined")).toBe("识别中");
   });
 });
+
+describe("暂停与继续", () => {
+  it("PAUSE 进入 paused，RESUME 回到 recording", () => {
+    let state = reduceRecordingState(createRecordingState(), {
+      type: "START",
+      snapshot: snap({ declaredType: "LIVE" }),
+    });
+
+    state = reduceRecordingState(state, { type: "PAUSE" });
+    expect(state.phase).toBe("paused");
+    expect(isRecordingActive(state)).toBe(false);
+
+    state = reduceRecordingState(state, { type: "RESUME" });
+    expect(state.phase).toBe("recording");
+  });
+
+  it("未明确类型暂停后继续回到 observing", () => {
+    let state = reduceRecordingState(createRecordingState(), {
+      type: "START",
+      snapshot: snap(),
+    });
+
+    state = reduceRecordingState(state, { type: "PAUSE" });
+    state = reduceRecordingState(state, { type: "RESUME" });
+
+    expect(state.phase).toBe("observing");
+  });
+
+  it("终态不会被 PAUSE / RESUME 复活", () => {
+    const stopped = reduceRecordingState(
+      createRecordingState(),
+      {
+        type: "START",
+        snapshot: snap({ declaredType: "VOD" }),
+      }
+    );
+
+    expect(
+      reduceRecordingState(stopped, { type: "RESUME" })
+    ).toBe(stopped);
+  });
+});

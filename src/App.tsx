@@ -590,9 +590,8 @@ export default function App() {
         return;
       }
 
-      if (message.task.tabId === currentTabId) {
-        upsertLiveTask(message.task);
-      }
+      // 不按 tabId 过滤：重启后标签页 ID 变了，但录制任务要继续显示
+      upsertLiveTask(message.task);
     };
 
     chrome.runtime.onMessage.addListener(listener);
@@ -600,7 +599,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [currentTabId, upsertLiveTask]);
+  }, [upsertLiveTask]);
 
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
@@ -762,19 +761,24 @@ export default function App() {
     [currentTabId]
   );
 
-  // 控制 HLS 直播录制任务（C 阶段只有停止）
+  // 控制 HLS 直播录制任务：暂停 / 继续 / 停止
   const controlLiveTask = useCallback(
     async (
       task: LiveRecordingTask,
       action: LiveRecordingAction
     ) => {
-      if (action !== "stop") return;
+      const type =
+        action === "pause"
+          ? "PAUSE_LIVE_RECORDING"
+          : action === "resume"
+            ? "RESUME_LIVE_RECORDING"
+            : "STOP_LIVE_RECORDING";
 
       setStatus(null);
 
       try {
         const res = (await chrome.runtime.sendMessage({
-          type: "STOP_LIVE_RECORDING",
+          type,
           taskId: task.id,
           tabId: task.tabId,
         })) as { ok?: boolean; error?: string };

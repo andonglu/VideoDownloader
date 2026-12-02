@@ -10,6 +10,7 @@ export type LiveRecordingStatus =
   | "starting"
   | "observing"
   | "recording"
+  | "paused"
   | "stopped"
   | "failed";
 
@@ -51,6 +52,9 @@ export interface LiveRecordingTask {
   /** 录制次数刷新计数 */
   refreshes: number;
 
+  /** 断流重试次数 */
+  retries: number;
+
   /** 是否存在独立音轨 */
   hasAudio: boolean;
 
@@ -75,8 +79,8 @@ export interface StartLiveRecordingMessage {
   variantUri?: string | null;
 }
 
-/** Popup 对录制任务可执行的操作（D 阶段再扩展暂停 / 继续） */
-export type LiveRecordingAction = "stop";
+/** Popup 对录制任务可执行的操作 */
+export type LiveRecordingAction = "pause" | "resume" | "stop";
 
 /** Popup 请求控制录制任务 */
 export interface LiveRecordingControlMessage {

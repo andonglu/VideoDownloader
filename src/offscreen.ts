@@ -14,6 +14,8 @@ import {
   classifySnapshot,
   createRecordingState,
   reduceRecordingState,
+  restoreRecordingState,
+  serializeRecordingState,
   snapshotOf,
   type HlsRecordingState,
 } from "./services/hlsLive";
@@ -22,6 +24,8 @@ import {
   identityKey,
   ingestSnapshot,
   forgetSegment,
+  restoreHlsLiveSegmentIndex,
+  serializeHlsLiveSegmentIndex,
   type HlsLiveSegmentIndex,
   type HlsLiveSegmentRecord,
 } from "./services/hlsLiveSegments";
@@ -45,7 +49,10 @@ import {
 import {
   deleteSegmentsByTaskPrefix,
   deleteTaskData,
+  getSegments,
+  listLiveTasks,
   loadRecoverableTasks,
+  putLiveTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
@@ -92,6 +99,10 @@ import type {
   DashTrackProgress,
 } from "./types/dash";
 import type { LiveRecordingTask } from "./types/live";
+import type {
+  StoredLiveTask,
+  StoredLiveTrack,
+} from "./types/liveStorage";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -2357,10 +2368,13 @@ interface LiveTrackRuntime {
 
 interface LiveRuntime {
   taskId: string;
+  sourceUrl: string;
+  variantUri: string | null;
   state: HlsRecordingState;
   controller: AbortController;
   gen: number;
   refreshes: number;
+  retries: number;
   video: LiveTrackRuntime;
   audio?: LiveTrackRuntime;
 }
@@ -2370,6 +2384,8 @@ const liveRuntimes = new Map<string, LiveRuntime>();
 
 const LIVE_MIN_REFRESH_MS = 500;
 const LIVE_MAX_REFRESH_MS = 5_000;
+const LIVE_STREAM_MAX_RETRIES = 3;
+const LIVE_STREAM_RETRY_BASE_MS = 800;
 
 function broadcastLive(task: LiveRecordingTask): void {
   void chrome.runtime
@@ -2398,6 +2414,58 @@ function updateLive(
 }
 
 /** 可被停止信号中断的等待 */
+function storedLiveTrack(
+  track: LiveTrackRuntime
+): StoredLiveTrack {
+  return {
+    label: track.label,
+    playlistUrl: track.playlistUrl,
+    trackKey: track.trackKey,
+    initType: track.initType,
+    mediaType: track.mediaType,
+    index: serializeHlsLiveSegmentIndex(track.index),
+    segments: track.segments,
+    bytes: track.bytes,
+  };
+}
+
+/** 把录制状态机 + B 索引 + 进度写进独立 store */
+async function persistLiveTask(
+  runtime: LiveRuntime
+): Promise<void> {
+  const task = liveTasks.get(runtime.taskId);
+  if (!task) return;
+
+  const record: StoredLiveTask = {
+    taskId: task.id,
+    tabId: task.tabId,
+    sourceUrl: task.sourceUrl,
+    playlistUrl: runtime.video.playlistUrl,
+    variantUri: runtime.variantUri,
+    status: task.status,
+    kind: task.kind,
+    recording: serializeRecordingState(runtime.state),
+    video: storedLiveTrack(runtime.video),
+    audio: runtime.audio
+      ? storedLiveTrack(runtime.audio)
+      : undefined,
+    segments: task.segments,
+    audioSegments: task.audioSegments,
+    bytes: task.bytes,
+    lastMediaSequence: task.lastMediaSequence,
+    refreshes: task.refreshes,
+    retries: task.retries,
+    hasAudio: task.hasAudio,
+    error: task.error,
+    stopReason: task.stopReason,
+    startedAt: task.startedAt,
+    updatedAt: task.updatedAt,
+  };
+
+  await putLiveTask(record);
+}
+
+/** 等待一个可被停止信号中断的休眠 */
 function liveSleep(
   ms: number,
   signal: AbortSignal
@@ -2607,22 +2675,68 @@ async function runLiveTrack(
   return { failed };
 }
 
+/**
+ * 抓播放列表并做断流重试。
+ *
+ * 重试期间任务仍是 recording，retries 递增；超过上限才抛出，
+ * 由 runLiveLoop 转为 failed。暂停会中断等待，不留野定时器。
+ */
+async function fetchLivePlaylist(
+  runtime: LiveRuntime,
+  url: string,
+  alive: () => boolean
+): Promise<HlsMediaPlaylist> {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= LIVE_STREAM_MAX_RETRIES; attempt += 1) {
+    if (!alive()) throw new Error("录制已停止");
+
+    try {
+      const text = await fetchPlaylistText(url);
+      const playlist = parseHlsPlaylist(text, url);
+
+      if (playlist.type !== "media") {
+        throw new Error("录制目标的播放列表不是 Media Playlist");
+      }
+
+      if (runtime.retries > 0) {
+        updateLive(runtime.taskId, { error: undefined });
+      }
+
+      return playlist;
+    } catch (error) {
+      if (!alive()) throw error;
+
+      lastError = error;
+
+      if (attempt === LIVE_STREAM_MAX_RETRIES) break;
+
+      runtime.retries += 1;
+      updateLive(runtime.taskId, {
+        retries: runtime.retries,
+        error: `播放列表获取失败，第 ${runtime.retries} 次重试：${errorText(error)}`,
+      });
+
+      await liveSleep(
+        LIVE_STREAM_RETRY_BASE_MS * 2 ** attempt,
+        runtime.controller.signal
+      );
+    }
+  }
+
+  throw lastError;
+}
+
 /** 一轮刷新：抓播放列表 → A 状态机 → B 枚举 → 下载 → 上报 */
 async function refreshLive(
   runtime: LiveRuntime,
   alive: () => boolean
 ): Promise<{ stopped: boolean; refreshMs: number }> {
-  const text = await fetchPlaylistText(
-    runtime.video.playlistUrl
+  const playlist = await fetchLivePlaylist(
+    runtime,
+    runtime.video.playlistUrl,
+    alive
   );
-  const playlist = parseHlsPlaylist(
-    text,
-    runtime.video.playlistUrl
-  );
-
-  if (playlist.type !== "media") {
-    throw new Error("录制目标的播放列表不是 Media Playlist");
-  }
 
   runtime.state = reduceRecordingState(runtime.state, {
     type: "SNAPSHOT",
@@ -2643,17 +2757,11 @@ async function refreshLive(
   let audioFailed = 0;
 
   if (runtime.audio) {
-    const audioText = await fetchPlaylistText(
-      runtime.audio.playlistUrl
+    const audioPlaylist = await fetchLivePlaylist(
+      runtime,
+      runtime.audio.playlistUrl,
+      alive
     );
-    const audioPlaylist = parseHlsPlaylist(
-      audioText,
-      runtime.audio.playlistUrl
-    );
-
-    if (audioPlaylist.type !== "media") {
-      throw new Error("独立音轨的播放列表不是 Media Playlist");
-    }
 
     const audio = await runLiveTrack(
       runtime,
@@ -2676,12 +2784,22 @@ async function refreshLive(
       runtime.video.bytes + (runtime.audio?.bytes ?? 0),
     lastMediaSequence: playlist.mediaSequence,
     refreshes: runtime.refreshes,
+    retries: runtime.retries,
     stopReason: runtime.state.stopReason,
     error:
       video.failed + audioFailed > 0
         ? `${video.failed + audioFailed} 个分片下载失败，将在下一轮重试`
         : undefined,
   });
+
+  try {
+    await persistLiveTask(runtime);
+  } catch (error) {
+    updateLive(runtime.taskId, {
+      error: `录制状态持久化失败：${errorText(error)}`,
+    });
+    throw error;
+  }
 
   return {
     stopped,
@@ -2715,6 +2833,9 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
       stopReason: runtime.state.stopReason ?? "user",
       error: undefined,
     });
+    await persistLiveTask(runtime).catch((error) => {
+      console.warn("直播终态持久化失败：", error);
+    });
   } catch (error) {
     if (!alive()) return;
 
@@ -2722,8 +2843,16 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
       status: "failed",
       error: errorText(error),
     });
+    await persistLiveTask(runtime).catch((persistError) => {
+      console.warn("直播失败状态持久化失败：", persistError);
+    });
   } finally {
-    if (liveRuntimes.get(runtime.taskId) === runtime) {
+    // 暂停时保留 runtime（含 B 索引），继续时直接复用；
+    // 停止 / 失败才释放内存，状态已写入 IndexedDB。
+    if (
+      liveRuntimes.get(runtime.taskId) === runtime &&
+      liveTasks.get(runtime.taskId)?.status !== "paused"
+    ) {
       liveRuntimes.delete(runtime.taskId);
     }
   }
@@ -2746,6 +2875,7 @@ async function startLiveTask(
     bytes: 0,
     lastMediaSequence: 0,
     refreshes: 0,
+    retries: 0,
     hasAudio: false,
     startedAt: now,
     updatedAt: now,
@@ -2790,10 +2920,13 @@ async function startLiveTask(
 
     const runtime: LiveRuntime = {
       taskId: task.id,
+      sourceUrl: message.sourceUrl,
+      variantUri: message.variantUri,
       state,
       controller: new AbortController(),
       gen: 0,
       refreshes: 0,
+      retries: 0,
       video: {
         label: "视频",
         playlistUrl,
@@ -2846,6 +2979,17 @@ async function startLiveTask(
       lastMediaSequence: playlist.mediaSequence,
     });
 
+    try {
+      await persistLiveTask(runtime);
+    } catch (error) {
+      updateLive(task.id, {
+        status: "failed",
+        error: `录制任务初始化失败：${errorText(error)}`,
+      });
+
+      return;
+    }
+
     void runLiveLoop(runtime);
   } catch (error) {
     updateLive(task.id, {
@@ -2853,6 +2997,68 @@ async function startLiveTask(
       error: errorText(error),
     });
   }
+}
+
+function pauseLiveTask(taskId: string): {
+  ok: boolean;
+  error?: string;
+} {
+  const runtime = liveRuntimes.get(taskId);
+
+  if (!runtime) {
+    return { ok: false, error: "任务不存在或已结束" };
+  }
+
+  runtime.controller.abort();
+  runtime.state = reduceRecordingState(runtime.state, {
+    type: "PAUSE",
+  });
+
+  updateLive(taskId, {
+    status: "paused",
+    error: undefined,
+  });
+
+  void persistLiveTask(runtime).catch((error) => {
+    console.warn("暂停状态持久化失败：", error);
+  });
+
+  return { ok: true };
+}
+
+function resumeLiveTask(taskId: string): {
+  ok: boolean;
+  error?: string;
+} {
+  const runtime = liveRuntimes.get(taskId);
+
+  if (!runtime) {
+    return { ok: false, error: "任务不存在，请重新启动录制" };
+  }
+
+  if (liveTasks.get(taskId)?.status !== "paused") {
+    return { ok: true };
+  }
+
+  runtime.state = reduceRecordingState(runtime.state, {
+    type: "RESUME",
+  });
+  runtime.controller = new AbortController();
+
+  updateLive(taskId, {
+    status:
+      runtime.state.phase === "observing"
+        ? "observing"
+        : "recording",
+    error: undefined,
+  });
+
+  void persistLiveTask(runtime).catch((error) => {
+    console.warn("继续状态持久化失败：", error);
+  });
+  void runLiveLoop(runtime);
+
+  return { ok: true };
 }
 
 function stopLiveTask(taskId: string): {
@@ -2872,13 +3078,179 @@ function stopLiveTask(taskId: string): {
   updateLive(taskId, {
     status: "stopped",
     stopReason: "user",
+    error: undefined,
   });
+
+  if (runtime) {
+    void persistLiveTask(runtime).catch((error) => {
+      console.warn("停止状态持久化失败：", error);
+    });
+    liveRuntimes.delete(taskId);
+  }
 
   return { ok: true };
 }
 
-// C 阶段没有跨重启恢复：上一轮遗留的 live-* / dash-* 分片已无人引用
-void deleteSegmentsByTaskPrefix("live-").catch(() => {});
+function liveTaskFromRecord(
+  record: StoredLiveTask
+): LiveRecordingTask {
+  return {
+    id: record.taskId,
+    tabId: record.tabId ?? 0,
+    sourceUrl: record.sourceUrl,
+    url: record.playlistUrl,
+    status: record.status,
+    kind: record.kind,
+    segments: record.segments,
+    audioSegments: record.audioSegments,
+    bytes: record.bytes,
+    lastMediaSequence: record.lastMediaSequence,
+    refreshes: record.refreshes,
+    retries: record.retries,
+    hasAudio: Boolean(record.audio),
+    error: record.error,
+    stopReason: record.stopReason,
+    startedAt: record.startedAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+async function restoreLiveTrack(
+  record: StoredLiveTrack,
+  taskId: string
+): Promise<LiveTrackRuntime> {
+  const segments = await getSegments(taskId);
+  const storedInit = segments.find(
+    (segment) =>
+      segment.type === record.initType && segment.blob
+  );
+
+  const init: SegmentDownloadResult | undefined =
+    storedInit?.blob
+      ? {
+          uri: storedInit.uri,
+          ok: true,
+          bytes: storedInit.size,
+          retries: 0,
+          blob: storedInit.blob,
+          outcome: "success",
+        }
+      : undefined;
+
+  return {
+    label: record.label,
+    playlistUrl: record.playlistUrl,
+    trackKey: record.trackKey,
+    initType: record.initType,
+    mediaType: record.mediaType,
+    index: restoreHlsLiveSegmentIndex(record.index),
+    pending: [],
+    init,
+    initDone: Boolean(init),
+    segments: record.segments,
+    bytes: record.bytes,
+  };
+}
+
+/** 恢复流程的在途 Promise，避免重复初始化 */
+let liveRestoring: Promise<void> | null = null;
+
+/**
+ * 从 IndexedDB 恢复直播录制任务。
+ *
+ * - 终态任务只恢复快照，不复活；
+ * - paused 保持暂停等用户继续；
+ * - recording / observing / starting 自动续录；
+ * - 已落库分片由 B 索引保证不重复下载。
+ */
+function restoreLiveTasks(): Promise<void> {
+  if (liveRestoring) return liveRestoring;
+
+  const run = (async () => {
+    const records = await listLiveTasks();
+
+    for (const record of records) {
+      if (liveTasks.has(record.taskId)) continue;
+
+      const terminal =
+        record.status === "stopped" ||
+        record.status === "failed";
+
+      if (terminal) {
+        const snapshot = liveTaskFromRecord(record);
+        liveTasks.set(record.taskId, snapshot);
+        broadcastLive(snapshot);
+        continue;
+      }
+
+      const video = await restoreLiveTrack(
+        record.video,
+        record.taskId
+      );
+      const audio = record.audio
+        ? await restoreLiveTrack(
+            record.audio,
+            record.taskId
+          )
+        : undefined;
+
+      let state = restoreRecordingState(record.recording);
+
+      if (record.status === "paused") {
+        state = reduceRecordingState(state, {
+          type: "PAUSE",
+        });
+      } else {
+        state = reduceRecordingState(state, {
+          type: "RESUME",
+        });
+      }
+
+      const runtime: LiveRuntime = {
+        taskId: record.taskId,
+        sourceUrl: record.sourceUrl,
+        variantUri: record.variantUri,
+        state,
+        controller: new AbortController(),
+        gen: 0,
+        refreshes: record.refreshes,
+        retries: record.retries,
+        video,
+        ...(audio ? { audio } : {}),
+      };
+
+      const snapshot: LiveRecordingTask = {
+        ...liveTaskFromRecord(record),
+        status:
+          record.status === "paused"
+            ? "paused"
+            : state.phase === "observing"
+              ? "observing"
+              : "recording",
+        kind: state.kind,
+        retries: record.retries,
+      };
+
+      liveTasks.set(record.taskId, snapshot);
+      liveRuntimes.set(record.taskId, runtime);
+      broadcastLive(snapshot);
+
+      // 非暂停任务自动续录：这才是"崩溃后续录"
+      if (record.status !== "paused") {
+        void runLiveLoop(runtime);
+      }
+    }
+  })().finally(() => {
+    liveRestoring = null;
+  });
+
+  liveRestoring = run;
+
+  return run;
+}
+
+// C 阶段遗留的 live-* 分片现在有任务记录可归属，不再清理；
+// DASH 仍是无任务记录的临时分片，启动时清掉。
 void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
 
 chrome.runtime.onMessage.addListener(
@@ -2913,6 +3285,25 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    if (
+      message?.type === "OFFSCREEN_PAUSE_LIVE" ||
+      message?.type === "OFFSCREEN_RESUME_LIVE"
+    ) {
+      const taskId = String(message.taskId);
+
+      void restoreLiveTasks()
+        .catch(() => {})
+        .then(() => {
+          sendResponse(
+            message.type === "OFFSCREEN_PAUSE_LIVE"
+              ? pauseLiveTask(taskId)
+              : resumeLiveTask(taskId)
+          );
+        });
+
+      return true;
+    }
+
     if (message?.type === "OFFSCREEN_START_LIVE") {
       void startLiveTask(message as StartLiveMessage);
 
@@ -2928,9 +3319,13 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") {
-      sendResponse({ tasks: [...liveTasks.values()] });
+      void restoreLiveTasks()
+        .catch(() => {})
+        .then(() => {
+          sendResponse({ tasks: [...liveTasks.values()] });
+        });
 
-      return false;
+      return true;
     }
 
     if (message?.type === "OFFSCREEN_START_DASH_TASK") {
@@ -3038,4 +3433,8 @@ chrome.runtime.onMessage.addListener(
 // 幂等：重复初始化不会产生重复任务。
 void restoreTasks().catch((error) => {
   console.warn("任务恢复失败：", error);
+});
+
+void restoreLiveTasks().catch((error) => {
+  console.warn("直播任务恢复失败：", error);
 });
