@@ -31,6 +31,10 @@ import type {
 import type { DashDownloadTask } from "./types/dash";
 import type { LiveRecordingTask } from "./types/live";
 import type { UnifiedDownloadTask } from "./types/task";
+import {
+  getDefaultTaskQueue,
+  resetDefaultTaskQueue,
+} from "./services/taskQueue";
 
 type MessageListener = (
   message: unknown,
@@ -517,5 +521,329 @@ describe("V0.3.3-A 统一任务只读读取层", () => {
     mockOffscreenTasks({ live: [], dash: [] });
     const emptyish = await getAllUnifiedTasks({ kinds: ["dash"] });
     expect(emptyish).toEqual([]);
+  });
+});
+
+function mockQueueOffscreen() {
+  const calls: {
+    type: string;
+    taskId?: string;
+    sourceUrl?: string;
+  }[] = [];
+
+  env.sendMessage.mockImplementation(async (message?: unknown) => {
+    const msg = message as {
+      type?: string;
+      taskId?: string;
+      sourceUrl?: string;
+    };
+
+    if (msg?.type) {
+      calls.push({
+        type: msg.type,
+        taskId: msg.taskId,
+        sourceUrl: msg.sourceUrl,
+      });
+    }
+
+    if (msg?.type === "OFFSCREEN_PING") return { ok: true };
+    if (msg?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+    if (msg?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+
+    return { ok: true };
+  });
+
+  return calls;
+}
+
+function startTypes(calls: { type: string }[]): string[] {
+  return calls
+    .map((call) => call.type)
+    .filter((type) =>
+      [
+        "OFFSCREEN_START_TASK",
+        "OFFSCREEN_START_DASH_TASK",
+        "OFFSCREEN_START_LIVE",
+        "OFFSCREEN_RESUME_TASK",
+        "OFFSCREEN_RESUME_DASH_TASK",
+        "OFFSCREEN_RESUME_LIVE",
+        "OFFSCREEN_CANCEL_TASK",
+        "OFFSCREEN_CANCEL_DASH_TASK",
+        "OFFSCREEN_STOP_LIVE",
+      ].includes(type)
+    );
+}
+
+describe("V0.3.3-D 任务级队列与并发上限", () => {
+  beforeEach(() => {
+    resetDefaultTaskQueue({
+      vodConcurrency: 1,
+      liveConcurrency: 1,
+    });
+  });
+
+  afterEach(() => {
+    resetDefaultTaskQueue();
+  });
+
+  it("点播满员时新 HLS 进入 queued，且不发 Offscreen 启动消息", async () => {
+    const calls = mockQueueOffscreen();
+
+    const first = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 21,
+      url: `${BASE}/queue-a.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const second = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 21,
+      url: `${BASE}/queue-b.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(first.task?.status).toBe("queued");
+    expect(second.task?.status).toBe("queued");
+    expect(getDefaultTaskQueue().isRunning(first.task!.id)).toBe(true);
+    expect(getDefaultTaskQueue().isWaiting(second.task!.id)).toBe(true);
+
+    expect(
+      startTypes(calls).filter((type) => type === "OFFSCREEN_START_TASK")
+    ).toHaveLength(1);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_START_TASK" &&
+          call.taskId === first.task?.id
+      )
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_START_TASK" &&
+          call.taskId === second.task?.id
+      )
+    ).toBe(false);
+
+    const listed = await getDownloadTasks(21);
+    const waiting = listed.find((task) => task.id === second.task?.id);
+    expect(waiting?.status).toBe("queued");
+  });
+
+  it("运行中任务完成后启动下一个排队任务", async () => {
+    const calls = mockQueueOffscreen();
+
+    const first = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 22,
+      url: `${BASE}/queue-done-a.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const second = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 22,
+      url: `${BASE}/queue-done-b.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    expect(getDefaultTaskQueue().isWaiting(second.task!.id)).toBe(true);
+
+    listener()(
+      {
+        type: "HLS_DOWNLOAD_UPDATED",
+        task: {
+          ...first.task,
+          status: "completed",
+          total: 2,
+          completed: 2,
+          updatedAt: Date.now(),
+        },
+      },
+      {},
+      () => {}
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        calls.some(
+          (call) =>
+            call.type === "OFFSCREEN_START_TASK" &&
+            call.taskId === second.task?.id
+        )
+      ).toBe(true);
+    });
+
+    expect(getDefaultTaskQueue().isRunning(second.task!.id)).toBe(true);
+    expect(getDefaultTaskQueue().isWaiting(second.task!.id)).toBe(false);
+    expect(getDefaultTaskQueue().isRunning(first.task!.id)).toBe(false);
+  });
+
+  it("点播满员时直播仍立即启动；取消尚未启动的排队任务只改本地队列", async () => {
+    const calls = mockQueueOffscreen();
+
+    const vod = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 23,
+      url: `${BASE}/queue-vod.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const queued = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 23,
+      url: `${BASE}/queue-wait.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const live = (await send({
+      type: "START_LIVE_RECORDING",
+      tabId: 23,
+      url: `${BASE}/queue-live.m3u8`,
+    })) as { ok?: boolean; task?: LiveRecordingTask };
+
+    expect(vod.ok).toBe(true);
+    expect(queued.task?.status).toBe("queued");
+    expect(live.ok).toBe(true);
+    expect(live.task?.status).toBe("starting");
+    expect(getDefaultTaskQueue().isRunning(live.task!.id)).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_START_LIVE" &&
+          call.taskId === live.task?.id
+      )
+    ).toBe(true);
+
+    const canceled = (await send({
+      type: "CANCEL_HLS_DOWNLOAD",
+      taskId: queued.task!.id,
+      tabId: 23,
+    })) as { ok?: boolean };
+
+    expect(canceled.ok).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_CANCEL_TASK" &&
+          call.taskId === queued.task?.id
+      )
+    ).toBe(false);
+
+    const listed = await getDownloadTasks(23);
+    expect(
+      listed.find((task) => task.id === queued.task?.id)?.status
+    ).toBe("canceled");
+    expect(getDefaultTaskQueue().isWaiting(queued.task!.id)).toBe(
+      false
+    );
+    expect(getDefaultTaskQueue().isRunning(vod.task!.id)).toBe(true);
+  });
+
+  it("继续已暂停任务时若点播池已满则重新入队，不发 resume", async () => {
+    const calls = mockQueueOffscreen();
+
+    const first = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 24,
+      url: `${BASE}/queue-resume-a.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const paused = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 24,
+      url: `${BASE}/queue-resume-b.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    const pauseQueued = (await send({
+      type: "PAUSE_HLS_DOWNLOAD",
+      taskId: paused.task!.id,
+      tabId: 24,
+    })) as { ok?: boolean };
+
+    expect(pauseQueued.ok).toBe(true);
+    expect(getDefaultTaskQueue().isWaiting(paused.task!.id)).toBe(
+      false
+    );
+
+    const resume = (await send({
+      type: "RESUME_HLS_DOWNLOAD",
+      taskId: paused.task!.id,
+      tabId: 24,
+    })) as { ok?: boolean };
+
+    expect(resume.ok).toBe(true);
+    expect(getDefaultTaskQueue().isWaiting(paused.task!.id)).toBe(true);
+    expect(getDefaultTaskQueue().isRunning(paused.task!.id)).toBe(
+      false
+    );
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_RESUME_TASK" &&
+          call.taskId === paused.task?.id
+      )
+    ).toBe(false);
+
+    const still = (await getDownloadTasks(24)).find(
+      (task) => task.id === paused.task?.id
+    );
+    expect(still?.status).toBe("paused");
+
+    listener()(
+      {
+        type: "HLS_DOWNLOAD_UPDATED",
+        task: {
+          ...first.task,
+          status: "paused",
+          updatedAt: Date.now(),
+        },
+      },
+      {},
+      () => {}
+    );
+
+    await vi.waitFor(() => {
+      // 这个任务在排队时被暂停，从未发给 Offscreen，因此提升后应是 start
+      expect(
+        calls.some(
+          (call) =>
+            call.type === "OFFSCREEN_START_TASK" &&
+            call.taskId === paused.task?.id
+        )
+      ).toBe(true);
+    });
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_RESUME_TASK" &&
+          call.taskId === paused.task?.id
+      )
+    ).toBe(false);
+  });
+
+  it("排队中的 DASH 会出现在统一任务列表，状态为 queued", async () => {
+    mockQueueOffscreen();
+
+    await send({
+      type: "START_DASH_DOWNLOAD",
+      tabId: 25,
+      url: `${BASE}/queue-1.mpd`,
+    });
+
+    const second = (await send({
+      type: "START_DASH_DOWNLOAD",
+      tabId: 25,
+      url: `${BASE}/queue-2.mpd`,
+    })) as { ok?: boolean; taskId?: string };
+
+    expect(second.ok).toBe(true);
+    expect(second.taskId).toBeDefined();
+
+    const unified = await getAllUnifiedTasks({ tabId: 25 });
+    const queued = unified.find(
+      (item) => item.kind === "dash" && item.task.id === second.taskId
+    );
+
+    expect(queued).toBeDefined();
+    expect(queued?.task.status).toBe("queued");
+    expect(getDefaultTaskQueue().isWaiting(second.taskId!)).toBe(true);
   });
 });

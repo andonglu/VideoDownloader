@@ -3,6 +3,8 @@
  *
  * 与 HlsDownloadTask 分开：直播没有固定分片总数，也不会在 ENDLIST 前
  * 进入 completed；它按刷新节奏持续追加，直到用户停止或列表结束。
+ * `queued` 仅为内存排队状态，不得写入 liveTasks 存储，以免恢复时
+ * 把从未启动的录制自动续上。
  */
 import type { HlsPlaylistKind } from "../services/hlsLive";
 import type {
@@ -11,6 +13,7 @@ import type {
 } from "./download";
 
 export type LiveRecordingStatus =
+  | "queued"
   | "starting"
   | "observing"
   | "recording"

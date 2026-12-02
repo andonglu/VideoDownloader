@@ -1125,6 +1125,8 @@ export function LiveRecordingStatus({
 }) {
   const text = (() => {
     switch (task.status) {
+      case "queued":
+        return "等待录制空位…";
       case "starting":
         return "正在启动录制…";
       case "observing":
@@ -1165,7 +1167,9 @@ export function LiveRecordingStatus({
 
   const actions: LiveRecordingAction[] = [];
 
-  if (task.status === "paused") {
+  if (task.status === "queued") {
+    actions.push("stop");
+  } else if (task.status === "paused") {
     actions.push("resume", "stop");
   } else if (
     task.status === "starting" ||
@@ -1528,6 +1532,7 @@ export function VideoCard({
     : undefined;
 
   const liveActive =
+    liveTask?.status === "queued" ||
     liveTask?.status === "starting" ||
     liveTask?.status === "observing" ||
     liveTask?.status === "recording" ||

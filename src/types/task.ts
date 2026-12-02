@@ -183,6 +183,7 @@ export function toTaskListPhase(
 
     if (merge === "merging") return "merging";
     if (exp === "saving") return "exporting";
+    if (item.task.status === "queued") return "queued";
     if (item.task.status === "paused") return "paused";
     if (item.task.status === "failed") return "failed";
     if (item.task.status === "stopped") return "completed";

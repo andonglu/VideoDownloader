@@ -158,7 +158,7 @@ const HEADLINE: Record<
     exporting: "正在保存",
   },
   "hls-live": {
-    queued: "正在启动录制",
+    queued: "等待录制",
     running: "录制中",
     paused: "已暂停",
     completed: "录制已停止",
