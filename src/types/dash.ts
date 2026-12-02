@@ -283,4 +283,5 @@ export type DashDownloadAction =
   /** 重新合并（V0.3.1-D） */
   | "merge"
   /** 重试保存合并产物（V0.3.1-D） */
-  | "retry-save";
+  | "retry-save"
+  | "delete";

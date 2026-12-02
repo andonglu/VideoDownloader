@@ -847,3 +847,107 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
     expect(getDefaultTaskQueue().isWaiting(second.taskId!)).toBe(true);
   });
 });
+
+describe("V0.3.3-E 终态删除保护", () => {
+  beforeEach(() => {
+    resetDefaultTaskQueue({
+      vodConcurrency: 1,
+      liveConcurrency: 1,
+    });
+  });
+
+  afterEach(() => {
+    resetDefaultTaskQueue();
+  });
+
+  it("拒绝删除进行中的 HLS 任务，且不转发 Offscreen 删除", async () => {
+    const calls = mockQueueOffscreen();
+
+    const started = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 31,
+      url: `${BASE}/e-running.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    expect(started.ok).toBe(true);
+    expect(started.task?.id).toBeTruthy();
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId: started.task?.id,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("进行中");
+    expect(
+      calls.filter((call) => call.type === "OFFSCREEN_DELETE_TASK")
+    ).toEqual([]);
+  });
+
+  it("拒绝删除排队中的 HLS 任务，且不转发 Offscreen 删除", async () => {
+    const calls = mockQueueOffscreen();
+
+    await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 32,
+      url: `${BASE}/e-queue-a.m3u8`,
+    });
+
+    const queued = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 32,
+      url: `${BASE}/e-queue-b.m3u8`,
+    })) as { ok?: boolean; task?: HlsDownloadTask };
+
+    expect(queued.task?.status).toBe("queued");
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId: queued.task?.id,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("进行中");
+    expect(
+      calls.filter((call) => call.type === "OFFSCREEN_DELETE_TASK")
+    ).toEqual([]);
+  });
+
+  it("终态 HLS 任务删除时转发 Offscreen 并广播 UNIFIED_TASK_DELETED", async () => {
+    const calls = mockQueueOffscreen();
+    const taskId = "e-hls-done";
+
+    await putTask(
+      record(taskId, {
+        tabId: 3,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/e-done-0.ts`]),
+      })
+    );
+    await saveSegments([segment(taskId, 0, `${BASE}/e-done-0.ts`)]);
+    await getDownloadTasks(3);
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_DELETE_TASK" &&
+          call.taskId === taskId
+      )
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "UNIFIED_TASK_DELETED" &&
+          call.taskId === taskId
+      )
+    ).toBe(true);
+  });
+});

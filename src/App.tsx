@@ -53,7 +53,7 @@ import type {
   LiveRecordingUpdatedMessage,
 } from "./types/live";
 
-import type { UnifiedDownloadTask } from "./types/task";
+import { unifiedTaskId, type UnifiedDownloadTask } from "./types/task";
 
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
@@ -616,6 +616,43 @@ export default function App() {
     };
   }, [upsertLiveTask, upsertGlobalTask]);
 
+  useEffect(() => {
+    const listener = (
+      message: { type?: string; kind?: string; taskId?: string; sourceUrl?: string }
+    ) => {
+      if (message.type !== "UNIFIED_TASK_DELETED") return;
+      const sourceUrl = message.sourceUrl;
+      if (!sourceUrl) return;
+      if (message.kind === "live") {
+        setLiveTasks((prev) => {
+          const next = new Map(prev);
+          next.delete(sourceUrl);
+          return next;
+        });
+      } else if (message.kind === "hls") {
+        setDownloadTasks((prev) => {
+          const next = new Map(prev);
+          next.delete(sourceUrl);
+          return next;
+        });
+      } else if (message.kind === "dash") {
+        setDashTasks((prev) => {
+          const next = new Map(prev);
+          next.delete(sourceUrl);
+          return next;
+        });
+      }
+      setGlobalTasks((prev) =>
+        prev.filter((item) => unifiedTaskId(item) !== message.taskId)
+      );
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, []);
+
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
     const onActivated = () => {
@@ -791,7 +828,9 @@ export default function App() {
               ? "MERGE_LIVE_RECORDING"
               : action === "retry-save"
                 ? "EXPORT_LIVE_RECORDING"
-                : "STOP_LIVE_RECORDING";
+                : action === "delete"
+                  ? "DELETE_LIVE_RECORDING"
+                  : "STOP_LIVE_RECORDING";
 
       setStatus(null);
 
@@ -824,7 +863,9 @@ export default function App() {
               ? "MERGE_HLS_DOWNLOAD"
               : action === "export"
                 ? "EXPORT_HLS_DOWNLOAD"
-                : "CANCEL_HLS_DOWNLOAD";
+                : action === "delete"
+                  ? "DELETE_HLS_DOWNLOAD"
+                  : "CANCEL_HLS_DOWNLOAD";
 
       setStatus(null);
 
@@ -857,7 +898,9 @@ export default function App() {
               ? "MERGE_DASH_DOWNLOAD"
               : action === "retry-save"
                 ? "EXPORT_DASH_DOWNLOAD"
-                : "CANCEL_DASH_DOWNLOAD";
+                : action === "delete"
+                  ? "DELETE_DASH_DOWNLOAD"
+                  : "CANCEL_DASH_DOWNLOAD";
 
       setStatus(null);
 

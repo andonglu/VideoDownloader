@@ -810,6 +810,15 @@ body {
   background: #fff5f5;
 }
 
+.hls-download-delete {
+  color: #b42318;
+  border-color: #f0b8b8;
+}
+
+.hls-download-delete:hover {
+  background: #fff5f5;
+}
+
 .hls-download-merge {
   color: #0b6bcb;
   border-color: #a9cbef;

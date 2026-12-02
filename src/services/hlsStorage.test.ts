@@ -12,15 +12,19 @@ import type {
   StoredHlsSegment,
   StoredHlsSegmentType,
 } from "../types/download";
+import type { StoredLiveTask } from "../types/liveStorage";
 
 import {
   closeHlsStorage,
   countSegments,
+  deleteLiveTask,
   deleteTaskData,
+  getLiveTask,
   getSegments,
   getStoredBytes,
   getTask,
   listTasks,
+  putLiveTask,
   putTask,
   saveSegments,
 } from "./hlsStorage";
@@ -55,6 +59,42 @@ function task(
     totalBytes: 0,
     createdAt: Date.now(),
     updatedAt: Date.now(),
+    ...patch,
+  };
+}
+
+
+function liveRecord(
+  taskId: string,
+  patch: Partial<StoredLiveTask> = {}
+): StoredLiveTask {
+  return {
+    taskId,
+    sourceUrl: "https://cdn.test/live.m3u8",
+    playlistUrl: "https://cdn.test/live.m3u8",
+    variantUri: null,
+    status: "stopped",
+    kind: "live",
+    recording: {} as StoredLiveTask["recording"],
+    video: {
+      label: "video",
+      playlistUrl: "https://cdn.test/live.m3u8",
+      trackKey: "v",
+      initType: "init",
+      mediaType: "media",
+      index: {} as StoredLiveTask["video"]["index"],
+      segments: 2,
+      bytes: 20,
+    },
+    segments: 2,
+    audioSegments: 0,
+    bytes: 20,
+    lastMediaSequence: 0,
+    refreshes: 0,
+    retries: 0,
+    hasAudio: false,
+    startedAt: 1,
+    updatedAt: 2,
     ...patch,
   };
 }
@@ -232,5 +272,23 @@ describe("hlsStorage", () => {
 
     expect(actual).toBe(600);
     expect((await getTask(taskId))?.totalBytes).toBe(600);
+  });
+
+  it("E2 删除直播任务时同时清理其分片与 liveTasks 记录", async () => {
+    const taskId = "e2-live";
+    const otherId = "e2-other";
+
+    await saveSegments([
+      segment(taskId, "media", 0, "live-0.ts", 10),
+      segment(taskId, "media", 1, "live-1.ts", 10),
+      segment(otherId, "media", 0, "other-0.ts", 10),
+    ]);
+    await putLiveTask(liveRecord(taskId));
+
+    await deleteLiveTask(taskId);
+
+    expect(await countSegments(taskId)).toBe(0);
+    expect(await getLiveTask(taskId)).toBeUndefined();
+    expect(await countSegments(otherId)).toBe(1);
   });
 });

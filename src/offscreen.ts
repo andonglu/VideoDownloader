@@ -48,6 +48,7 @@ import {
 } from "./services/dashPlan";
 import {
   deleteSegmentsByTaskPrefix,
+  deleteLiveTask,
   deleteTaskData,
   getLiveTask,
   getSegments,
@@ -3518,6 +3519,82 @@ async function exportLiveTask(
 // DASH 仍是无任务记录的临时分片，启动时清掉。
 void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
 
+/**
+ * 删除终态历史任务：清内存、合并缓存，并调用已有存储删除。
+ * 进行中任务的拒绝由 Background 先做；这里不再走 cancel/stop 以免误触发合并。
+ */
+async function deleteHlsHistory(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  await restoreTasks().catch(() => {});
+
+  const runtime = runtimes.get(taskId);
+
+  if (runtime) {
+    runtime.gen += 1;
+    runtime.controller?.abort();
+    runtime.controller = null;
+    runtimes.delete(taskId);
+  }
+
+  merged.delete(taskId);
+  mergedAudio.delete(taskId);
+  tasks.delete(taskId);
+
+  try {
+    await deleteTaskData(taskId);
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  }
+
+  return { ok: true };
+}
+
+async function deleteLiveHistory(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  await restoreLiveTasks().catch(() => {});
+
+  const runtime = liveRuntimes.get(taskId);
+
+  if (runtime) {
+    runtime.controller.abort();
+    liveRuntimes.delete(taskId);
+  }
+
+  liveTasks.delete(taskId);
+
+  try {
+    await deleteLiveTask(taskId);
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  }
+
+  return { ok: true };
+}
+
+async function deleteDashHistory(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  const runtime = dashRuntimes.get(taskId);
+
+  if (runtime) {
+    runtime.controller.abort();
+    await runtime.writeChain.catch(() => {});
+    dashRuntimes.delete(taskId);
+  }
+
+  dashTasks.delete(taskId);
+
+  try {
+    await deleteTaskData(taskId);
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  }
+
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
     // Background 在创建本文档后用它确认监听已就绪：
@@ -3708,6 +3785,32 @@ chrome.runtime.onMessage.addListener(
         .catch(() => {})
         .then(() => exportTask(String(message.taskId)))
         .then(sendResponse);
+
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_DELETE_TASK") {
+      void restoreTasks()
+        .catch(() => {})
+        .then(() => deleteHlsHistory(String(message.taskId)))
+        .then(sendResponse);
+
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_DELETE_LIVE_TASK") {
+      void restoreLiveTasks()
+        .catch(() => {})
+        .then(() => deleteLiveHistory(String(message.taskId)))
+        .then(sendResponse);
+
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_DELETE_DASH_TASK") {
+      void deleteDashHistory(String(message.taskId)).then(
+        sendResponse
+      );
 
       return true;
     }

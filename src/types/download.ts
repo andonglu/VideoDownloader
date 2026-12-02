@@ -185,7 +185,8 @@ export type HlsDownloadAction =
   | "resume"
   | "cancel"
   | "merge"
-  | "export";
+  | "export"
+  | "delete";
 
 /** Popup 请求控制某个下载任务 */
 export interface HlsDownloadControlMessage {
@@ -194,7 +195,8 @@ export interface HlsDownloadControlMessage {
     | "RESUME_HLS_DOWNLOAD"
     | "CANCEL_HLS_DOWNLOAD"
     | "MERGE_HLS_DOWNLOAD"
-    | "EXPORT_HLS_DOWNLOAD";
+    | "EXPORT_HLS_DOWNLOAD"
+    | "DELETE_HLS_DOWNLOAD";
   taskId: string;
   tabId: number;
 }

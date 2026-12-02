@@ -22,11 +22,15 @@ import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 import type { HlsDownloadTask } from "./types/download";
 import type { LiveRecordingTask } from "./types/live";
 import { collectUnifiedTasks } from "./services/taskRegistry";
+import { canDeleteUnifiedTask } from "./services/taskHistory";
 import {
   getDefaultTaskQueue,
   type TaskQueueItem,
 } from "./services/taskQueue";
-import type { DownloadEngineKind } from "./types/task";
+import type {
+  DownloadEngineKind,
+  UnifiedDownloadTask,
+} from "./types/task";
 
 // 每个 Tab 独立保存检测结果
 const tabVideos = new Map<number, VideoQueryResponse>();
@@ -1695,6 +1699,114 @@ async function getDashTasks(): Promise<DashDownloadTask[]> {
   return [...dashTasks.values()];
 }
 
+
+type HistoryDeleteKind = "hls" | "dash" | "live";
+
+const DELETE_OFFSCREEN: Record<HistoryDeleteKind, string> = {
+  hls: "OFFSCREEN_DELETE_TASK",
+  live: "OFFSCREEN_DELETE_LIVE_TASK",
+  dash: "OFFSCREEN_DELETE_DASH_TASK",
+};
+
+function broadcastTaskDeleted(
+  kind: HistoryDeleteKind,
+  taskId: string,
+  sourceUrl: string
+): void {
+  void chrome.runtime
+    .sendMessage({
+      type: "UNIFIED_TASK_DELETED",
+      kind,
+      taskId,
+      sourceUrl,
+    })
+    .catch(() => {});
+}
+
+async function lookupUnifiedForDelete(
+  kind: HistoryDeleteKind,
+  taskId: string
+): Promise<UnifiedDownloadTask | undefined> {
+  if (kind === "hls") {
+    await hydrateDownloadTasks().catch(() => {});
+    const task = downloadTasks.get(taskId);
+    if (!task) return undefined;
+    return collectUnifiedTasks({
+      hls: [task],
+      live: [],
+      dash: [],
+    })[0];
+  }
+
+  if (kind === "live") {
+    let task = liveTasks.get(taskId);
+    if (!task) {
+      const tasks = await getLiveRecordings().catch(() => [
+        ...liveTasks.values(),
+      ]);
+      task = tasks.find((item) => item.id === taskId);
+    }
+    if (!task) return undefined;
+    return collectUnifiedTasks({
+      hls: [],
+      live: [task],
+      dash: [],
+    })[0];
+  }
+
+  let task = dashTasks.get(taskId);
+  if (!task) {
+    const tasks = await getDashTasks().catch(() => [
+      ...dashTasks.values(),
+    ]);
+    task = tasks.find((item) => item.id === taskId);
+  }
+  if (!task) return undefined;
+  return collectUnifiedTasks({
+    hls: [],
+    live: [],
+    dash: [task],
+  })[0];
+}
+
+async function deleteHistoryTask(
+  kind: HistoryDeleteKind,
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!taskId) return { ok: false, error: "缺少任务 ID" };
+
+  const item = await lookupUnifiedForDelete(kind, taskId);
+
+  if (!item) {
+    return { ok: false, error: "任务不存在" };
+  }
+
+  if (!canDeleteUnifiedTask(item)) {
+    return { ok: false, error: "进行中的任务不能删除" };
+  }
+
+  await ensureOffscreenDocument();
+
+  const response = (await chrome.runtime.sendMessage({
+    type: DELETE_OFFSCREEN[kind],
+    taskId,
+  })) as { ok?: boolean; error?: string } | undefined;
+
+  if (response && response.ok === false) {
+    return { ok: false, error: response.error ?? "删除失败" };
+  }
+
+  getDefaultTaskQueue().release(taskId, { promote: false });
+  downloadTasks.delete(taskId);
+  liveTasks.delete(taskId);
+  dashTasks.delete(taskId);
+  dispatchedTaskIds.delete(taskId);
+  taskStartPayloads.delete(taskId);
+
+  broadcastTaskDeleted(kind, taskId, item.task.sourceUrl);
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
 
@@ -1954,6 +2066,27 @@ chrome.runtime.onMessage.addListener(
       }
 
       return false;
+    }
+
+    if (
+      message?.type === "DELETE_HLS_DOWNLOAD" ||
+      message?.type === "DELETE_LIVE_RECORDING" ||
+      message?.type === "DELETE_DASH_DOWNLOAD"
+    ) {
+      const kind =
+        message.type === "DELETE_LIVE_RECORDING"
+          ? "live"
+          : message.type === "DELETE_DASH_DOWNLOAD"
+            ? "dash"
+            : "hls";
+
+      deleteHistoryTask(kind, String(message.taskId ?? ""))
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse({ ok: false, error: String(error) })
+        );
+
+      return true;
     }
 
     // 启动 HLS 分片下载

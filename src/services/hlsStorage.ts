@@ -322,11 +322,29 @@ export async function deleteLiveTask(
 ): Promise<void> {
   const db = await openDatabase();
   const transaction = db.transaction(
-    LIVE_TASK_STORE,
+    [LIVE_TASK_STORE, SEGMENT_STORE],
     "readwrite"
   );
 
   transaction.objectStore(LIVE_TASK_STORE).delete(taskId);
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  const request = index.openKeyCursor(taskId);
+
+  request.onsuccess = () => {
+    const cursor = request.result;
+
+    if (!cursor) return;
+
+    transaction
+      .objectStore(SEGMENT_STORE)
+      .delete(cursor.primaryKey);
+
+    cursor.continue();
+  };
 
   await transactionDone(transaction);
 }

@@ -140,9 +140,10 @@ describe("TaskQueue 直播独立槽", () => {
     expect(queue.waiting("live").map((item) => item.id)).toEqual([
       "live-2",
     ]);
-    expect(queue.waiting("vod").map((item) => item.id)).toEqual([
-      "hls-2",
+    // 同一毫秒入队时 compareItems 用 id 排序，不能依赖 FIFO 顺序。
+    expect(queue.waiting("vod").map((item) => item.id).sort()).toEqual([
       "dash-3",
+      "hls-2",
     ]);
 
     const nextLive = queue.release("live-1");

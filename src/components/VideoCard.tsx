@@ -33,6 +33,11 @@ import {
   TaskProgressMeta,
   taskProgressDataAttrs,
 } from "./TaskProgressMeta";
+import {
+  canDeleteUnifiedTask,
+  canReexportUnifiedTask,
+  reexportActionLabel,
+} from "../services/taskHistory";
 
 import { pickAutoVariant } from "../services/hlsSelection";
 import {
@@ -882,15 +887,28 @@ function actionsFor(task: HlsDownloadTask): {
     ];
   }
 
-  if (task.status === "failed") {
-    return [
-      { key: "resume", label: "重试" },
-      { key: "cancel", label: "取消" },
-    ];
+  if (task.status === "failed" || task.status === "canceled") {
+    const actions: {
+      key: HlsDownloadAction;
+      label: string;
+    }[] =
+      task.status === "failed"
+        ? [
+            { key: "resume", label: "重试" },
+            { key: "cancel", label: "取消" },
+          ]
+        : [];
+
+    if (canDeleteUnifiedTask(wrapHlsTask(task))) {
+      actions.push({ key: "delete", label: "删除" });
+    }
+
+    return actions;
   }
 
   if (task.status !== "completed") return [];
 
+  const item = wrapHlsTask(task);
   const actions: {
     key: HlsDownloadAction;
     label: string;
@@ -907,12 +925,13 @@ function actionsFor(task: HlsDownloadTask): {
     });
   }
 
-  if (
-    task.merge?.status === "merged" &&
-    (task.export?.status === "failed" ||
-      task.audioExport?.status === "failed")
-  ) {
-    actions.push({ key: "export", label: "重试保存" });
+  const reexport = reexportActionLabel(item);
+  if (reexport) {
+    actions.push({ key: "export", label: reexport });
+  }
+
+  if (canDeleteUnifiedTask(item)) {
+    actions.push({ key: "delete", label: "删除" });
   }
 
   return actions;
@@ -1177,14 +1196,14 @@ export function LiveRecordingStatus({
     task.status === "recording"
   ) {
     actions.push("pause", "stop");
-  } else if (task.status === "stopped") {
-    if (task.merge?.status === "failed") actions.push("merge");
-    if (
-      task.export?.status === "failed" ||
-      task.audioExport?.status === "failed"
-    ) {
-      actions.push("retry-save");
+  } else if (task.status === "stopped" || task.status === "failed") {
+    const item = wrapLiveTask(task);
+    if (task.status === "stopped" && task.merge?.status === "failed") {
+      actions.push("merge");
     }
+    const reexport = reexportActionLabel(item);
+    if (reexport) actions.push("retry-save");
+    if (canDeleteUnifiedTask(item)) actions.push("delete");
   }
 
   const labels: Record<LiveRecordingAction, string> = {
@@ -1192,7 +1211,8 @@ export function LiveRecordingStatus({
     resume: "继续",
     stop: "停止录制",
     merge: "重新合并",
-    "retry-save": "重试保存",
+    "retry-save": reexportActionLabel(wrapLiveTask(task)) ?? "重试保存",
+    delete: "删除",
   };
 
   return (
@@ -1225,7 +1245,9 @@ export function LiveRecordingStatus({
                       ? "hls-download-resume"
                       : action === "merge"
                         ? "hls-download-merge"
-                        : "hls-download-retry-save"
+                        : action === "delete"
+                          ? "hls-download-delete"
+                          : "hls-download-retry-save"
               }`}
               onClick={() => onAction(task, action)}
             >
@@ -1336,26 +1358,31 @@ export function DashDownloadStatus({
       text = `下载失败：${normalizeErrorMessage(task.error)}`;
   }
 
-  const actions: DashDownloadAction[] =
-    task.status === "downloading"
-      ? ["pause", "cancel"]
-      : task.status === "paused"
-        ? ["resume", "cancel"]
-        : task.status === "completed" &&
-            task.merge?.status === "merged" &&
-            task.export?.status === "failed"
-          ? ["retry-save"]
-          : task.status === "completed" &&
-              task.merge?.status === "failed"
-            ? ["merge"]
-            : [];
+  const dashItem = wrapDashTask(task);
+  const actions: DashDownloadAction[] = [];
+
+  if (task.status === "downloading" || task.status === "queued") {
+    actions.push("pause", "cancel");
+  } else if (task.status === "paused") {
+    actions.push("resume", "cancel");
+  } else if (task.status === "completed") {
+    if (task.merge?.status === "failed") actions.push("merge");
+    if (canReexportUnifiedTask(dashItem)) actions.push("retry-save");
+    if (canDeleteUnifiedTask(dashItem)) actions.push("delete");
+  } else if (
+    task.status === "failed" ||
+    task.status === "canceled"
+  ) {
+    if (canDeleteUnifiedTask(dashItem)) actions.push("delete");
+  }
 
   const labels: Record<DashDownloadAction, string> = {
     pause: "暂停",
     resume: "继续",
     cancel: "取消",
     merge: "重新合并",
-    "retry-save": "重试保存",
+    "retry-save": reexportActionLabel(dashItem) ?? "重试保存",
+    delete: "删除",
   };
 
   const percent =

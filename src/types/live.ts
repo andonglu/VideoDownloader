@@ -101,7 +101,8 @@ export type LiveRecordingAction =
   | "resume"
   | "stop"
   | "merge"
-  | "retry-save";
+  | "retry-save"
+  | "delete";
 
 /** Popup 请求控制录制任务 */
 export interface LiveRecordingControlMessage {
