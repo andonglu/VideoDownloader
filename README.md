@@ -121,7 +121,9 @@ currentTime 实际推进判定、CI / 素材生成器 / 归档完善。
       暂停继续 / 分片落库；CENC 清单直接拒绝
 - [x] 合并导出（D）：分片按序合并、音视频 remux 为单个 MP4、
       完整性校验后落盘；合并失败明确报错并给「重新合并」入口
-- [ ] 真实样本端到端（E）：GPAC / ffmpeg 样本 + ffprobe + 多播放器验收
+- [x] 真实样本端到端（E）：ffmpeg 9.0.2 生成 3 组真实 DASH 样本
+      （SegmentTemplate / SegmentTimeline / 纯视频轨），扩展下载合并导出后
+      经 ffprobe + 完整解码 + Chrome/Edge 播放验收（3 样本 × 2 浏览器全通过）
 
 ### 下载引擎可靠性（V0.3.1-D 附带修复）
 
@@ -234,7 +236,9 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
     C 为双轨分片下载（`src/services/dashPlan.ts` + Offscreen 运行时，
     复用 `downloadSegments` 的并发 / 重试，`node e2e/v031c.mjs` 4/4）；
     D 为合并导出（`src/services/dashMerge.ts`，复用 `mp4Remux` 做音视频复用，
-    `node e2e/v031d.mjs` 5/5）。E 待做
+    `node e2e/v031d.mjs` 5/5）；E 为真实样本端到端
+    （`e2e/media/dash-*.mjs`，ffprobe + 双浏览器播放，全部通过）。
+    **V0.3.1 全部完成**
 - **V0.3.2 HLS 直播录制**
 
   直播 playlist 无 ENDLIST、滚动窗口，需新增增量枚举能力。三个设计要点：

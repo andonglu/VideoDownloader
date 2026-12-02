@@ -14,11 +14,13 @@
  * 运行：
  *   node e2e/media/playback-browser.mjs                  # Chrome + Edge
  *   node e2e/media/playback-browser.mjs --browser chrome
- *   node e2e/media/playback-browser.mjs --write          # 结果写回 reports/playback.json
+ *   node e2e/media/playback-browser.mjs --write          # 结果写回输入 records
+ *   node e2e/media/playback-browser.mjs --json e2e/media/reports/dash-playback.json \
+ *        --report dash-playback-browser                   # V0.3.1-E 真实 DASH 产物
  *
  * 产物：
- *   e2e/media/reports/playback-browser.json              机器可读结果
- *   e2e/media/reports/playback-browser.md                可读结果（按样本 × 浏览器）
+ *   e2e/media/reports/<report>.json                      机器可读结果
+ *   e2e/media/reports/<report>.md                        可读结果（按样本 × 浏览器）
  *
  * 前置：`node e2e/media/playback.mjs`（生成另存产物与 records）。
  * 说明：Playwright 仅作开发 / 测试工具，不进扩展运行时依赖。
@@ -32,7 +34,6 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..");
 const REPORTS = path.join(HERE, "reports");
-const PLAYBACK_JSON = path.join(REPORTS, "playback.json");
 const PLAYBACK_DIR = path.join(ROOT, "e2e", "artifacts", "playback");
 
 const PORT = 8097;
@@ -50,11 +51,15 @@ const argv = process.argv.slice(2);
 const browsers = [];
 let write = false;
 let only = null;
+let playbackJson = path.join(REPORTS, "playback.json");
+let reportName = "playback-browser";
 
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--browser") browsers.push(argv[++i]);
   else if (a === "--write") write = true;
+  else if (a === "--json") playbackJson = path.resolve(argv[++i]);
+  else if (a === "--report") reportName = argv[++i];
   else if (a === "--only") {
     only = (argv[++i] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   } else {
@@ -67,14 +72,15 @@ if (browsers.length === 0) browsers.push(...DEFAULT_BROWSERS);
 
 // ---------- 前置检查 ----------
 
-if (!fs.existsSync(PLAYBACK_JSON)) {
+if (!fs.existsSync(playbackJson)) {
   console.error(
-    "未找到 e2e/media/reports/playback.json，请先执行：node e2e/media/playback.mjs"
+    `未找到 ${path.relative(process.cwd(), playbackJson)}，` +
+      "请先生成对应的 records（HLS: playback.mjs / DASH: dash-e2e.mjs）"
   );
   process.exit(2);
 }
 
-const playback = JSON.parse(fs.readFileSync(PLAYBACK_JSON, "utf8"));
+const playback = JSON.parse(fs.readFileSync(playbackJson, "utf8"));
 const records = (playback.records ?? []).filter(
   (r) => !only || only.includes(r.id)
 );
@@ -311,7 +317,7 @@ const report = {
 
 fs.mkdirSync(REPORTS, { recursive: true });
 fs.writeFileSync(
-  path.join(REPORTS, "playback-browser.json"),
+  path.join(REPORTS, reportName + ".json"),
   JSON.stringify({ ...report, detail: results }, null, 2) + "\n"
 );
 
@@ -358,10 +364,10 @@ const md = [
   }),
 ].join("\n");
 
-fs.writeFileSync(path.join(REPORTS, "playback-browser.md"), md + "\n");
+fs.writeFileSync(path.join(REPORTS, reportName + ".md"), md + "\n");
 
-console.log("\n结果：" + path.join(REPORTS, "playback-browser.json"));
-console.log("报告：" + path.join(REPORTS, "playback-browser.md"));
+console.log("\n结果：" + path.join(REPORTS, reportName + ".json"));
+console.log("报告：" + path.join(REPORTS, reportName + ".md"));
 
 // ---------- 可选：写回 playback.json ----------
 
@@ -383,7 +389,7 @@ if (write) {
   }
 
   fs.writeFileSync(
-    PLAYBACK_JSON,
+    playbackJson,
     JSON.stringify(playback, null, 2) + "\n"
   );
   console.log("已写回：" + PLAYBACK_JSON);

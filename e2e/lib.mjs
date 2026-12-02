@@ -16,7 +16,9 @@ import os from "node:os";
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".m3u8": "application/vnd.apple.mpegurl",
+  ".mpd": "application/dash+xml",
   ".ts": "video/mp2t",
+  ".m4s": "video/iso.segment",
   ".mp4": "video/mp4",
 };
 

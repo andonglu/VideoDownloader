@@ -88,14 +88,19 @@ const d3b = read("d3b.json");
 const d3d = read("d3d.json");
 const playback = read("playback.json");
 const playbackBrowser = read("playback-browser.json");
+// V0.3.1-E 真实 DASH 样本（无报告时只标注「未生成」，不影响 HLS 归档）
+const dashE2e = read("dash-e2e.json");
+const dashVerify = read("dash-verify.json");
+const dashPlaybackBrowser = read("dash-playback-browser.json");
 
 const generatedAt = new Date().toISOString();
 
 push(
-  `# ${VERSION}-D3 真实 HLS 媒体兼容性验收报告（归档）`,
+  `# ${VERSION} 真实媒体兼容性验收报告（归档）`,
   "",
   `- 归档时间：${generatedAt}`,
   `- 扩展版本：${VERSION}`,
+  "- 覆盖范围：HLS（D3-A～E）+ DASH（V0.3.1-E 真实样本）",
   `- 数据来源：\`e2e/media/reports/\`（原始报告与产物不入库，本汇总入库）`,
   `- 生成方式：\`node e2e/media/archive.mjs\``,
   "",
@@ -109,6 +114,9 @@ push(
   `| D3-D | 异常与恢复 | ${d3d ? summarizeChecks(d3d.checks) : "未生成"} | ${stamp(d3d)} |`,
   `| D3-E | 人工播放（VLC / Chrome / Edge / PotPlayer） | ${playback ? summarizePlayback(playback) : "未生成"} | ${stamp(playback)} |`,
   `| V0.2.6.1-C | 浏览器播放自检（Chrome / Edge，自动实测） | ${playbackBrowser ? summarizeBrowserPlayback(playbackBrowser) : "未生成"} | ${stamp(playbackBrowser)} |`,
+  `| V0.3.1-E | DASH 真实样本下载 / 合并 / 导出 | ${dashE2e ? summarizeChecks(dashE2e.results) : "未生成"} | ${stamp(dashE2e)} |`,
+  `| V0.3.1-E | DASH 产物 ffprobe + 解码 | ${dashVerify ? summarizeChecks(dashVerify.results) : "未生成"} | ${stamp(dashVerify)} |`,
+  `| V0.3.1-E | DASH 产物浏览器播放（Chrome / Edge） | ${dashPlaybackBrowser ? summarizeBrowserPlayback(dashPlaybackBrowser) : "未生成"} | ${stamp(dashPlaybackBrowser)} |`,
   ""
 );
 
@@ -297,6 +305,69 @@ push(
     : ["- 无（自动化检查全部通过；人工播放结论见第五节）", ""])
 );
 
+// ---------- V0.3.1-E：DASH 真实样本 ----------
+
+push("## 七、V0.3.1-E DASH 真实样本端到端", "");
+
+if (!dashE2e && !dashVerify && !dashPlaybackBrowser) {
+  push("- 三份报告均未生成（运行 `node e2e/media/dash-e2e.mjs` 等）。", "");
+} else {
+  push(
+    "- 素材：ffmpeg 9.0.2 生成的真实 fMP4 DASH（SegmentTemplate / " +
+      "SegmentTimeline / 纯视频轨），清单 `dash-manifest.json`。",
+    "- 判定：扩展下载 → 自动合并导出 → ffprobe 流属性比对 + 完整解码 → " +
+      "Chrome / Edge 播放（`playing` 且 `currentTime` 实际推进）。",
+    "",
+    "| 样本 | 下载 / 导出 | ffprobe + 解码 | Chrome | Edge |",
+    "| --- | --- | --- | --- | --- |"
+  );
+
+  const ids = (dashPlaybackBrowser?.records ?? []).map((r) => r.id);
+
+  for (const id of ids) {
+    const e2eResult = (dashE2e?.results ?? []).find((r) => r.id === id);
+    const verifyResult = (dashVerify?.results ?? []).find(
+      (r) => r.id === id
+    );
+    const play = dashPlaybackBrowser?.records?.find(
+      (r) => r.id === id
+    );
+
+    push(
+      `| ${id} | ${e2eResult ? (e2eResult.pass ? "通过" : "**失败**") : "未测"} | ` +
+        `${verifyResult ? (verifyResult.pass ? "通过" : "**失败**") : "未测"} | ` +
+        `${play?.browsers?.chrome ?? "未测"} | ` +
+        `${play?.browsers?.edge ?? "未测"} |`
+    );
+  }
+
+  const dashFailures = [
+    ...(dashE2e?.results ?? []).filter((r) => !r.pass).map(
+      (r) => `下载 / 导出 ${r.id}`
+    ),
+    ...(dashVerify?.results ?? []).filter((r) => !r.pass).map(
+      (r) => `ffprobe / 解码 ${r.id}`
+    ),
+    ...ids.flatMap((id) =>
+      ["chrome", "edge"]
+        .filter(
+          (b) =>
+            dashPlaybackBrowser?.records?.find((r) => r.id === id)
+              ?.browsers?.[b] === "失败"
+        )
+        .map((b) => `${b} 播放 ${id}`)
+    ),
+  ];
+
+  push(
+    "",
+    dashFailures.length
+      ? `失败项：${dashFailures.join("、")}`
+      : "- 无失败项。",
+    ""
+  );
+}
+
 // ---------- 写出 ----------
 
 fs.writeFileSync(
@@ -317,7 +388,13 @@ console.log(
     " playback=" +
     (playback ? "有" : "无") +
     " playback-browser=" +
-    (playbackBrowser ? "有" : "无")
+    (playbackBrowser ? "有" : "无") +
+    " dash-e2e=" +
+    (dashE2e ? "有" : "无") +
+    " dash-verify=" +
+    (dashVerify ? "有" : "无") +
+    " dash-playback-browser=" +
+    (dashPlaybackBrowser ? "有" : "无")
 );
 
 // ---------- 工具函数 ----------

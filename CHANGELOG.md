@@ -45,13 +45,22 @@
   「提示已开始下载，实际没有任务」。现改为创建后用 `OFFSCREEN_PING` 轮询确认
   监听就绪（25ms 间隔、3s 上限），超时明确报错。HLS 与 DASH 共用此路径。
 - DASH 清单地址导出时去掉 `.mpd` 扩展名，不再产生 `manifest.mpd.mp4`。
+- **DASH 真实样本端到端（V0.3.1-E）**：新增 `dash-generate.mjs` /
+  `dash-e2e.mjs` / `dash-verify.mjs`，并用 ffmpeg 9.0.2 生成 3 组真实
+  fMP4 DASH 样本（SegmentTemplate / SegmentTimeline / 纯视频轨）。
+  素材自带 AAC 预卷命名不一致（ffmpeg 写 `seg-1--1024.m4s`，MPD 写 `t=0`），
+  生成器按 MPD 改名并记录到清单 `renamedForMpd`。
+- `playback-browser.mjs` 支持 `--json` / `--report`，可复用同一套
+  `currentTime` 推进判定验收 DASH 产物；`archive.mjs` 纳入三份 DASH 报告。
 
 ### 说明
 
 - 单测 209 例；`node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
-- 真实样本的播放器验收（ffprobe + 多播放器）归 V0.3.1-E。
+- 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
+  `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
+  三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。
 
 ## [0.2.6.1] - 2026-12-01
 
