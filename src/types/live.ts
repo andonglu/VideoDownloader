@@ -1,0 +1,86 @@
+/**
+ * HLS 直播录制任务模型。
+ *
+ * 与 HlsDownloadTask 分开：直播没有固定分片总数，也不会在 ENDLIST 前
+ * 进入 completed；它按刷新节奏持续追加，直到用户停止或列表结束。
+ */
+import type { HlsPlaylistKind } from "../services/hlsLive";
+
+export type LiveRecordingStatus =
+  | "starting"
+  | "observing"
+  | "recording"
+  | "stopped"
+  | "failed";
+
+/** 停止原因，便于 UI 区分「自己停的」和「直播结束了」 */
+export type LiveRecordingStopReason =
+  | "user"
+  | "endlist"
+  | "vod";
+
+export interface LiveRecordingTask {
+  /** 任务 ID，统一以 live- 开头 */
+  id: string;
+
+  tabId: number;
+
+  /** 卡片上展示的原始播放列表地址 */
+  sourceUrl: string;
+
+  /** 实际用于刷新的媒体播放列表地址 */
+  url: string;
+
+  status: LiveRecordingStatus;
+
+  /** A 阶段识别出的播放列表类型 */
+  kind: HlsPlaylistKind;
+
+  /** 已录制视频分片数 */
+  segments: number;
+
+  /** 已录制音轨分片数（没有独立音轨时为 0） */
+  audioSegments: number;
+
+  /** 已落库字节数 */
+  bytes: number;
+
+  /** 最近一次看到的 MEDIA-SEQUENCE */
+  lastMediaSequence: number;
+
+  /** 录制次数刷新计数 */
+  refreshes: number;
+
+  /** 是否存在独立音轨 */
+  hasAudio: boolean;
+
+  error?: string;
+  stopReason?: LiveRecordingStopReason;
+
+  startedAt: number;
+  updatedAt: number;
+}
+
+/** Offscreen → Background → Popup 的进度上报 */
+export interface LiveRecordingUpdatedMessage {
+  type: "LIVE_RECORDING_UPDATED";
+  task: LiveRecordingTask;
+}
+
+/** Popup 请求开始录制 */
+export interface StartLiveRecordingMessage {
+  type: "START_LIVE_RECORDING";
+  tabId: number;
+  url: string;
+  variantUri?: string | null;
+}
+
+/** Popup 对录制任务可执行的操作（D 阶段再扩展暂停 / 继续） */
+export type LiveRecordingAction = "stop";
+
+/** Popup 请求控制录制任务 */
+export interface LiveRecordingControlMessage {
+  type: "STOP_LIVE_RECORDING";
+  taskId: string;
+  tabId: number;
+}

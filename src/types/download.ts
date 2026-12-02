@@ -223,8 +223,17 @@ export interface StoredHlsSegment {
   /** 分片类型 */
   type: StoredHlsSegmentType;
 
-  /** 分片序号：媒体分片为播放顺序下标，初始化段固定为 0 */
-  index: number;
+  /**
+   * 分片序号。
+   *
+   * 普通 HLS / DASH 任务用播放顺序下标（数字）；
+   * 直播录制用 B 阶段生成的身份字符串，避免窗口滚动后同一数字下标
+   * 指向不同分片。
+   */
+  index: number | string;
+
+  /** 直播分片的身份键，便于排查与后续合并按身份排序 */
+  identityKey?: string;
 
   /** 分片地址 */
   uri: string;

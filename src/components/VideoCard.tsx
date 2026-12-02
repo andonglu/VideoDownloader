@@ -14,6 +14,15 @@ import type {
   DashRepresentation,
 } from "../types/dash";
 import type { HlsDownloadTask, HlsDownloadAction } from "../types/download";
+import type {
+  LiveRecordingAction,
+  LiveRecordingTask,
+} from "../types/live";
+import {
+  classifySnapshot,
+  describeKind,
+  snapshotOf,
+} from "../services/hlsLive";
 
 import { pickAutoVariant } from "../services/hlsSelection";
 import {
@@ -45,6 +54,15 @@ interface Props {
   ) => void;
   downloadTask?: HlsDownloadTask;
   onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
+  liveTask?: LiveRecordingTask;
+  onLiveRecord: (
+    video: DetectedVideo,
+    variantUri: string | null
+  ) => void;
+  onLiveAction: (
+    task: LiveRecordingTask,
+    action: LiveRecordingAction
+  ) => void;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -1082,6 +1100,65 @@ export function HlsDownloadStatus({
   );
 }
 
+/** HLS 直播录制状态（C 阶段：录制中 / 已停止 / 失败 + 停止按钮） */
+export function LiveRecordingStatus({
+  task,
+  onAction,
+}: {
+  task: LiveRecordingTask;
+  onAction: (
+    task: LiveRecordingTask,
+    action: LiveRecordingAction
+  ) => void;
+}) {
+  const text = (() => {
+    switch (task.status) {
+      case "starting":
+        return "正在启动录制…";
+      case "observing":
+        return `识别中 · ${describeKind(task.kind)}`;
+      case "recording":
+        return `录制中 · ${task.segments} 个分片${
+          task.audioSegments
+            ? `（视频 ${task.segments} · 音轨 ${task.audioSegments}）`
+            : ""
+        } · ${formatBytes(task.bytes)}`;
+      case "stopped":
+        return `录制已停止 · 共 ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
+      default:
+        return `录制失败：${task.error ?? "未知错误"}`;
+    }
+  })();
+
+  const active =
+    task.status === "starting" ||
+    task.status === "observing" ||
+    task.status === "recording";
+
+  return (
+    <div
+      className="hls-download"
+      data-live-status={task.status}
+      data-live-task={task.id}
+      data-live-segments={task.segments}
+      data-live-audio-segments={task.audioSegments}
+      data-live-bytes={task.bytes}
+    >
+      <div className="hls-download-text">{text}</div>
+      {active && (
+        <div className="hls-download-actions">
+          <button
+            className="hls-download-action hls-download-cancel"
+            onClick={() => onAction(task, "stop")}
+          >
+            停止录制
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
  * DASH 分片下载进度：视频轨 / 音轨分别计数。
  *
@@ -1262,6 +1339,9 @@ export function VideoCard({
   onSelectRepresentation,
   downloadTask,
   onTaskAction,
+  liveTask,
+  onLiveRecord,
+  onLiveAction,
 }: Props) {
   const hlsResult =
     video.kind === "hls"
@@ -1358,6 +1438,29 @@ export function VideoCard({
     downloadTask?.status === "paused" ||
     dashTask?.status === "paused";
 
+  // 只对已解析出的 Media Playlist 开放录制；VOD 走普通下载即可
+  const livePlaylist =
+    variantResult?.playlist?.type === "media"
+      ? variantResult.playlist
+      : hlsResult?.playlist?.type === "media"
+        ? hlsResult.playlist
+        : undefined;
+
+  const liveKind = livePlaylist
+    ? classifySnapshot(snapshotOf(livePlaylist))
+    : undefined;
+
+  const liveActive =
+    liveTask?.status === "starting" ||
+    liveTask?.status === "observing" ||
+    liveTask?.status === "recording";
+
+  const canRecord =
+    video.kind === "hls" &&
+    !!liveKind &&
+    liveKind !== "vod" &&
+    !liveActive;
+
   return (
     <div className="video-card">
       <div className="video-card-main">
@@ -1425,6 +1528,25 @@ export function VideoCard({
                 ? "下载中…"
                 : "下载"}
       </button>
+
+      {canRecord && (
+        <button
+          className="download-btn live-record-btn"
+          data-live-record={video.url}
+          onClick={() =>
+            onLiveRecord(video, effectiveVariantUri)
+          }
+        >
+          录制直播
+        </button>
+      )}
+
+      {video.kind === "hls" && liveTask && (
+        <LiveRecordingStatus
+          task={liveTask}
+          onAction={onLiveAction}
+        />
+      )}
 
       {video.kind === "hls" && downloadTask && (
         <HlsDownloadStatus

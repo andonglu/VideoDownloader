@@ -176,7 +176,7 @@ function assessTrack(
 
   if (expected === 0) return undefined;
 
-  const stored = new Map<number, StoredHlsSegment>();
+  const stored = new Map<number | string, StoredHlsSegment>();
 
   for (const segment of segments) {
     if (segment.type === mediaType) {
@@ -278,7 +278,7 @@ function rebuildResults(
   mediaType: StoredHlsSegmentType,
   plan: HlsFragmentPlan
 ): SegmentDownloadResult[] {
-  const stored = new Map<number, StoredHlsSegment>();
+  const stored = new Map<number | string, StoredHlsSegment>();
 
   for (const segment of segments) {
     if (segment.type === mediaType) {

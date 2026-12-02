@@ -10,6 +10,10 @@ import type {
   HlsDownloadAction,
   HlsDownloadTask,
 } from "../types/download";
+import type {
+  LiveRecordingAction,
+  LiveRecordingTask,
+} from "../types/live";
 
 interface Props {
   videos: DetectedVideo[];
@@ -33,6 +37,15 @@ interface Props {
   downloadingId: string | null;
   onDownload: (video: DetectedVideo) => void;
   onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
+  liveTasks: Map<string, LiveRecordingTask>;
+  onLiveRecord: (
+    video: DetectedVideo,
+    variantUri: string | null
+  ) => void;
+  onLiveAction: (
+    task: LiveRecordingTask,
+    action: LiveRecordingAction
+  ) => void;
 }
 
 export function VideoList({
@@ -50,6 +63,9 @@ export function VideoList({
   downloadingId,
   onDownload,
   onTaskAction,
+  liveTasks,
+  onLiveRecord,
+  onLiveAction,
 }: Props) {
   if (videos.length === 0) {
     return (
@@ -86,6 +102,9 @@ export function VideoList({
           downloading={downloadingId === video.id}
           onDownload={onDownload}
           onTaskAction={onTaskAction}
+          liveTask={liveTasks.get(video.url)}
+          onLiveRecord={onLiveRecord}
+          onLiveAction={onLiveAction}
         />
       ))}
     </div>

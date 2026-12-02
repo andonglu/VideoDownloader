@@ -50,9 +50,21 @@
   滑动窗口里离开列表的分片只通知 `removed`、不从索引删除；同身份载荷变化
   记入 `conflicts` 并保留首次记录，不静默覆盖。索引可序列化 / 恢复，
   为崩溃续录留接口。本阶段不改下载运行时与 UI。
+- **HLS 直播连续下载与分片持久化（V0.3.2-C）**：新增独立录制任务模型与
+  `START / STOP / GET_LIVE_RECORDINGS` 消息链路。Offscreen 按
+  `EXT-X-TARGETDURATION` 定时刷新，复用 A 状态机与 B 增量枚举，
+  把新分片交给既有 `downloadSegments`（并发 / 重试 / 解密）并落 IndexedDB；
+  视频轨与独立音轨各自维护索引，`ENDLIST` 自动停止，用户也可主动停止。
+  Popup 对 LIVE / 未明确列表显示「录制直播」按钮与录制进度。
+  直播分片用 B 阶段的身份字符串作为主键 —— `StoredHlsSegment.index`
+  兼容数字与字符串，**无需升库版本**，旧任务与合并 / 恢复逻辑均适配。
 
 ### 修复
 
+- **直播录制漏掉开头分片**：从页面检测到点击录制、再到 `resolveMediaPlaylist()`
+  与首轮刷新之间，M3U8 窗口可能已经滑走；开头几个分片从未进入去重索引。
+  现在点击录制那一刻就先把首份快照喂入 B 索引，待下载记录留给首轮刷新一起处理。
+  下载失败的分片也从索引移除（新增 `forgetSegment()`），下一轮刷新会重试。
 - **首条任务消息可能被静默丢弃**：`chrome.offscreen.createDocument()` 只保证文档
   创建完成，脚本未必已注册消息监听；此时发过去的任务消息被丢弃，而
   `chrome.runtime.sendMessage()` 因 Popup 同为接收方仍正常 resolve，表现为
@@ -69,11 +81,13 @@
 
 ### 说明
 
-- 单测 242 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
-  V0.3.2-B 新增 14 例：hlsLiveSegments）；
+- 单测 243 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+  V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
+  `node e2e/v032c.mjs` 4/4：滚动窗口 6 片各下一次、`ENDLIST` 自动停止、
+  落库键为身份字符串、主动停止生效。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
   `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
   三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。

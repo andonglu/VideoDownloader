@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>V0.3.2-C 直播录制测试</title>
+</head>
+<body>
+  <h2>HLS 直播录制测试</h2>
+  <pre id="result">加载中…</pre>
+  <script>
+    Promise.all([
+      fetch("http://localhost:8091/v032c/auto.m3u8").then((r) => r.text()),
+      fetch("http://localhost:8091/v032c/manual.m3u8").then((r) => r.text()),
+    ]).then((texts) => {
+      document.getElementById("result").textContent = texts.join("\n---\n");
+    });
+  </script>
+</body>
+</html>

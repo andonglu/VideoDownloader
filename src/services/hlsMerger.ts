@@ -16,7 +16,11 @@
  * 合并前会校验分片是否连续完整，缺片时明确报错，避免导出
  * 「看起来完整、实际不可播放」的文件。
  */
-import { getSegments, getTask } from "./hlsStorage";
+import {
+  compareSegmentIndex,
+  getSegments,
+  getTask,
+} from "./hlsStorage";
 import { remuxFmp4 } from "./mp4Remux";
 import { stripCencFromInit } from "./cencDecrypt";
 import type {
@@ -90,7 +94,7 @@ function mediaSegments(
 ): StoredHlsSegment[] {
   return segments
     .filter((segment) => segment.type === type)
-    .sort((a, b) => a.index - b.index);
+    .sort((a, b) => compareSegmentIndex(a.index, b.index));
 }
 
 /** 找出 0..total-1 中缺失的分片序号 */

@@ -278,6 +278,23 @@ function ingestMedia(
   return { added, conflicts, removed, all: recordsOf(index) };
 }
 
+/**
+ * 把一个分片从索引里移除。
+ *
+ * 供 C 阶段下载失败时使用：没下成功的分片不该留在索引里，
+ * 否则下一轮刷新会被当作已见过而永远不再重试。
+ */
+export function forgetSegment(
+  index: HlsLiveSegmentIndex,
+  identity: HlsLiveSegmentIdentity
+): void {
+  const key = identityKey(identity);
+
+  if (!index.byKey.delete(key)) return;
+
+  index.order = index.order.filter((item) => item !== key);
+}
+
 export function serializeHlsLiveSegmentIndex(
   index: HlsLiveSegmentIndex
 ): SerializedHlsLiveSegmentIndex {

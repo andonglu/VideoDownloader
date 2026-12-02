@@ -484,6 +484,8 @@ describe("V0.2.5-D1 分片持久化状态", () => {
         onDashTaskAction: () => {},
         downloadTask: task,
         onTaskAction: () => {},
+        onLiveRecord: () => {},
+        onLiveAction: () => {},
       })
     );
 

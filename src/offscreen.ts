@@ -10,6 +10,21 @@
  * 因此大文件不会把全部分片常驻内存；合并与文件落盘由后续版本处理。
  */
 import { parseHlsPlaylist } from "./services/hlsParser";
+import {
+  classifySnapshot,
+  createRecordingState,
+  reduceRecordingState,
+  snapshotOf,
+  type HlsRecordingState,
+} from "./services/hlsLive";
+import {
+  createHlsLiveSegmentIndex,
+  identityKey,
+  ingestSnapshot,
+  forgetSegment,
+  type HlsLiveSegmentIndex,
+  type HlsLiveSegmentRecord,
+} from "./services/hlsLiveSegments";
 import { pickAutoVariant } from "./services/hlsSelection";
 import { pickAudioRendition } from "./services/hlsAudio";
 import {
@@ -57,7 +72,10 @@ import {
   verifyMergedBlob,
   type HlsExportKind,
 } from "./services/hlsExporter";
-import type { HlsRendition } from "./types/hls";
+import type {
+  HlsMediaPlaylist,
+  HlsRendition,
+} from "./types/hls";
 import type {
   HlsAudioTrackState,
   HlsDownloadStatus,
@@ -73,6 +91,7 @@ import type {
   DashMergeState,
   DashTrackProgress,
 } from "./types/dash";
+import type { LiveRecordingTask } from "./types/live";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -97,7 +116,8 @@ type RuntimeState =
  */
 interface PendingSegment {
   type: StoredHlsSegmentType;
-  index: number;
+  index: number | string;
+  identityKey?: string;
   uri: string;
   result: SegmentDownloadResult;
 }
@@ -503,6 +523,7 @@ async function drainPending(runtime: TaskRuntime): Promise<void> {
           taskId: runtime.taskId,
           type: item.type,
           index: item.index,
+          identityKey: item.identityKey,
           uri: item.uri,
           blob: item.result.blob as Blob,
           size: item.result.bytes,
@@ -2306,7 +2327,558 @@ async function exportDashTask(taskId: string): Promise<{
   }
 }
 
-// C 阶段没有跨重启恢复：上一轮遗留的 dash-* 分片已无人引用，启动时清掉
+// ---------- HLS 直播录制（V0.3.2-C） ----------
+
+interface StartLiveMessage {
+  type: "OFFSCREEN_START_LIVE";
+  taskId: string;
+  tabId: number;
+  sourceUrl: string;
+  variantUri: string | null;
+}
+
+/** 一条轨道（主视频轨或独立音轨）的录制运行期状态 */
+interface LiveTrackRuntime {
+  label: string;
+  playlistUrl: string;
+  trackKey: string;
+  initType: StoredHlsSegmentType;
+  mediaType: StoredHlsSegmentType;
+  index: HlsLiveSegmentIndex;
+
+  /** 点击录制那一刻就看到的、还没下载的分片 */
+  pending: HlsLiveSegmentRecord[];
+
+  init?: SegmentDownloadResult;
+  initDone: boolean;
+  segments: number;
+  bytes: number;
+}
+
+interface LiveRuntime {
+  taskId: string;
+  state: HlsRecordingState;
+  controller: AbortController;
+  gen: number;
+  refreshes: number;
+  video: LiveTrackRuntime;
+  audio?: LiveTrackRuntime;
+}
+
+const liveTasks = new Map<string, LiveRecordingTask>();
+const liveRuntimes = new Map<string, LiveRuntime>();
+
+const LIVE_MIN_REFRESH_MS = 500;
+const LIVE_MAX_REFRESH_MS = 5_000;
+
+function broadcastLive(task: LiveRecordingTask): void {
+  void chrome.runtime
+    .sendMessage({
+      type: "LIVE_RECORDING_UPDATED",
+      task,
+    })
+    .catch(() => {});
+}
+
+function updateLive(
+  taskId: string,
+  patch: Partial<LiveRecordingTask>
+): void {
+  const task = liveTasks.get(taskId);
+  if (!task) return;
+
+  const next: LiveRecordingTask = {
+    ...task,
+    ...patch,
+    updatedAt: Date.now(),
+  };
+
+  liveTasks.set(taskId, next);
+  broadcastLive(next);
+}
+
+/** 可被停止信号中断的等待 */
+function liveSleep(
+  ms: number,
+  signal: AbortSignal
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      cleanup();
+      resolve();
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    signal.addEventListener("abort", onAbort, {
+      once: true,
+    });
+  });
+}
+
+function liveRefreshMs(targetDuration?: number): number {
+  const seconds =
+    targetDuration && targetDuration > 0
+      ? targetDuration
+      : 2;
+
+  return Math.min(
+    LIVE_MAX_REFRESH_MS,
+    Math.max(LIVE_MIN_REFRESH_MS, seconds * 1000)
+  );
+}
+
+/** 直播分片落库：index 是 B 阶段生成的稳定身份键 */
+async function persistLiveSegment(
+  taskId: string,
+  type: StoredHlsSegmentType,
+  index: string,
+  uri: string,
+  result: SegmentDownloadResult,
+  keepBlob = false
+): Promise<void> {
+  if (!result.ok || !result.blob) return;
+
+  await saveSegments([
+    {
+      taskId,
+      type,
+      index,
+      identityKey: index,
+      uri,
+      blob: result.blob,
+      size: result.bytes,
+      downloadedAt: Date.now(),
+    },
+  ]);
+
+  // 初始化段要留着解析 SAMPLE-AES-CTR 参数，媒体分片写完即释放
+  if (!keepBlob) result.blob = undefined;
+}
+
+async function downloadLiveInit(
+  runtime: LiveRuntime,
+  track: LiveTrackRuntime,
+  playlist: HlsMediaPlaylist,
+  signal: AbortSignal,
+  alive: () => boolean
+): Promise<void> {
+  if (track.initDone) return;
+
+  const plan = planHlsFragments(playlist);
+
+  if (!plan.init) {
+    track.initDone = true;
+    return;
+  }
+
+  const [result] = await downloadSegments(
+    [plan.init],
+    {
+      concurrency: 1,
+      maxRetries: MAX_RETRIES,
+      signal,
+    }
+  );
+
+  if (!alive()) return;
+
+  if (!result.ok) {
+    throw new Error(
+      `${track.label}初始化段下载失败：${
+        result.error ?? "未知错误"
+      }`
+    );
+  }
+
+  track.init = result;
+  await persistLiveSegment(
+    runtime.taskId,
+    track.initType,
+    "init",
+    plan.init.uri,
+    result,
+    true
+  );
+  track.bytes += result.bytes;
+  track.initDone = true;
+}
+
+function liveTrackSpec(
+  track: LiveTrackRuntime,
+  records: HlsLiveSegmentRecord[]
+): TrackSpec {
+  return {
+    label: track.label,
+    playlistUrl: track.playlistUrl,
+    plan: {
+      segments: records.map((record) => record.fragment),
+    },
+    initType: track.initType,
+    mediaType: track.mediaType,
+    previous: [],
+    onProgress: () => {},
+  };
+}
+
+/** 下载本轮新增分片；失败的分片从索引移除，下一轮会重试 */
+async function runLiveTrack(
+  runtime: LiveRuntime,
+  track: LiveTrackRuntime,
+  playlist: HlsMediaPlaylist,
+  signal: AbortSignal,
+  alive: () => boolean
+): Promise<{ failed: number }> {
+  await downloadLiveInit(
+    runtime,
+    track,
+    playlist,
+    signal,
+    alive
+  );
+
+  if (!alive()) return { failed: 0 };
+
+  const { added: refreshed } = ingestSnapshot(
+    track.index,
+    playlist,
+    Date.now()
+  );
+
+  // 启动那一刻捕获的分片优先，随后才是本轮新滑入的分片
+  const added = [...track.pending, ...refreshed];
+  track.pending = [];
+
+  if (added.length === 0) return { failed: 0 };
+
+  const cenc = await cencTrackEncryption(
+    liveTrackSpec(track, added),
+    track.init
+  );
+
+  if (!alive()) return { failed: 0 };
+
+  const results = await downloadSegments(
+    added.map((record) => record.fragment),
+    {
+      concurrency: CONCURRENCY,
+      maxRetries: MAX_RETRIES,
+      signal,
+      cenc,
+    }
+  );
+
+  let failed = 0;
+
+  for (let i = 0; i < added.length; i += 1) {
+    const record = added[i];
+    const result = results[i];
+
+    if (result?.ok && result.blob) {
+      const key = identityKey(record.identity);
+      await persistLiveSegment(
+        runtime.taskId,
+        track.mediaType,
+        key,
+        record.uri,
+        result
+      );
+      track.segments += 1;
+      track.bytes += result.bytes;
+    } else {
+      forgetSegment(track.index, record.identity);
+      failed += 1;
+    }
+  }
+
+  return { failed };
+}
+
+/** 一轮刷新：抓播放列表 → A 状态机 → B 枚举 → 下载 → 上报 */
+async function refreshLive(
+  runtime: LiveRuntime,
+  alive: () => boolean
+): Promise<{ stopped: boolean; refreshMs: number }> {
+  const text = await fetchPlaylistText(
+    runtime.video.playlistUrl
+  );
+  const playlist = parseHlsPlaylist(
+    text,
+    runtime.video.playlistUrl
+  );
+
+  if (playlist.type !== "media") {
+    throw new Error("录制目标的播放列表不是 Media Playlist");
+  }
+
+  runtime.state = reduceRecordingState(runtime.state, {
+    type: "SNAPSHOT",
+    snapshot: snapshotOf(playlist),
+  });
+  runtime.refreshes += 1;
+
+  const signal = runtime.controller.signal;
+
+  const video = await runLiveTrack(
+    runtime,
+    runtime.video,
+    playlist,
+    signal,
+    alive
+  );
+
+  let audioFailed = 0;
+
+  if (runtime.audio) {
+    const audioText = await fetchPlaylistText(
+      runtime.audio.playlistUrl
+    );
+    const audioPlaylist = parseHlsPlaylist(
+      audioText,
+      runtime.audio.playlistUrl
+    );
+
+    if (audioPlaylist.type !== "media") {
+      throw new Error("独立音轨的播放列表不是 Media Playlist");
+    }
+
+    const audio = await runLiveTrack(
+      runtime,
+      runtime.audio,
+      audioPlaylist,
+      signal,
+      alive
+    );
+    audioFailed = audio.failed;
+  }
+
+  const stopped = runtime.state.phase === "stopped";
+
+  updateLive(runtime.taskId, {
+    status: stopped ? "stopped" : "recording",
+    kind: runtime.state.kind,
+    segments: runtime.video.segments,
+    audioSegments: runtime.audio?.segments ?? 0,
+    bytes:
+      runtime.video.bytes + (runtime.audio?.bytes ?? 0),
+    lastMediaSequence: playlist.mediaSequence,
+    refreshes: runtime.refreshes,
+    stopReason: runtime.state.stopReason,
+    error:
+      video.failed + audioFailed > 0
+        ? `${video.failed + audioFailed} 个分片下载失败，将在下一轮重试`
+        : undefined,
+  });
+
+  return {
+    stopped,
+    refreshMs: liveRefreshMs(playlist.targetDuration),
+  };
+}
+
+async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
+  const gen = ++runtime.gen;
+  const alive = () =>
+    runtime.gen === gen &&
+    !runtime.controller.signal.aborted;
+
+  try {
+    while (alive()) {
+      const { stopped, refreshMs } = await refreshLive(
+        runtime,
+        alive
+      );
+
+      if (!alive()) return;
+      if (stopped) break;
+
+      await liveSleep(refreshMs, runtime.controller.signal);
+    }
+
+    if (!alive()) return;
+
+    updateLive(runtime.taskId, {
+      status: "stopped",
+      stopReason: runtime.state.stopReason ?? "user",
+      error: undefined,
+    });
+  } catch (error) {
+    if (!alive()) return;
+
+    updateLive(runtime.taskId, {
+      status: "failed",
+      error: errorText(error),
+    });
+  } finally {
+    if (liveRuntimes.get(runtime.taskId) === runtime) {
+      liveRuntimes.delete(runtime.taskId);
+    }
+  }
+}
+
+async function startLiveTask(
+  message: StartLiveMessage
+): Promise<void> {
+  const now = Date.now();
+
+  const task: LiveRecordingTask = {
+    id: message.taskId,
+    tabId: message.tabId,
+    sourceUrl: message.sourceUrl,
+    url: message.sourceUrl,
+    status: "starting",
+    kind: "undetermined",
+    segments: 0,
+    audioSegments: 0,
+    bytes: 0,
+    lastMediaSequence: 0,
+    refreshes: 0,
+    hasAudio: false,
+    startedAt: now,
+    updatedAt: now,
+  };
+
+  liveTasks.set(task.id, task);
+  broadcastLive(task);
+
+  try {
+    const { playlistUrl, audio } =
+      await resolveMediaPlaylist(
+        message.sourceUrl,
+        message.variantUri
+      );
+
+    const playlist = parseHlsPlaylist(
+      await fetchPlaylistText(playlistUrl),
+      playlistUrl
+    );
+
+    if (playlist.type !== "media") {
+      throw new Error("录制目标的播放列表不是 Media Playlist");
+    }
+
+    const snapshot = snapshotOf(playlist);
+
+    if (classifySnapshot(snapshot) === "vod") {
+      updateLive(task.id, {
+        url: playlistUrl,
+        status: "stopped",
+        kind: "vod",
+        stopReason: "vod",
+      });
+
+      return;
+    }
+
+    const state = reduceRecordingState(
+      createRecordingState(),
+      { type: "START", snapshot }
+    );
+
+    const runtime: LiveRuntime = {
+      taskId: task.id,
+      state,
+      controller: new AbortController(),
+      gen: 0,
+      refreshes: 0,
+      video: {
+        label: "视频",
+        playlistUrl,
+        trackKey: "",
+        initType: "init",
+        mediaType: "media",
+        index: createHlsLiveSegmentIndex(""),
+        pending: [],
+        initDone: false,
+        segments: 0,
+        bytes: 0,
+      },
+      ...(audio
+        ? {
+            audio: {
+              label: "音轨",
+              playlistUrl: audio.url,
+              trackKey: audio.url,
+              initType: "audio-init" as const,
+              mediaType: "audio" as const,
+              index: createHlsLiveSegmentIndex(audio.url),
+              pending: [],
+              initDone: false,
+              segments: 0,
+              bytes: 0,
+            },
+          }
+        : {}),
+    };
+
+    // 点击录制那一刻窗口里的分片也要录：从首次快照先建索引，
+    // 把待下载记录留给第一轮 refresh 一起处理。否则若列表在启动过程中
+    // 已经滑走，开头几个分片会被永久跳过。
+    runtime.video.pending = ingestSnapshot(
+      runtime.video.index,
+      playlist,
+      Date.now()
+    ).added;
+
+    liveRuntimes.set(task.id, runtime);
+
+    updateLive(task.id, {
+      url: playlistUrl,
+      status:
+        state.phase === "observing"
+          ? "observing"
+          : "recording",
+      kind: state.kind,
+      hasAudio: Boolean(audio),
+      lastMediaSequence: playlist.mediaSequence,
+    });
+
+    void runLiveLoop(runtime);
+  } catch (error) {
+    updateLive(task.id, {
+      status: "failed",
+      error: errorText(error),
+    });
+  }
+}
+
+function stopLiveTask(taskId: string): {
+  ok: boolean;
+  error?: string;
+} {
+  const runtime = liveRuntimes.get(taskId);
+
+  if (runtime) {
+    runtime.controller.abort();
+  }
+
+  if (!runtime && !liveTasks.has(taskId)) {
+    return { ok: false, error: "任务不存在" };
+  }
+
+  updateLive(taskId, {
+    status: "stopped",
+    stopReason: "user",
+  });
+
+  return { ok: true };
+}
+
+// C 阶段没有跨重启恢复：上一轮遗留的 live-* / dash-* 分片已无人引用
+void deleteSegmentsByTaskPrefix("live-").catch(() => {});
 void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
 
 chrome.runtime.onMessage.addListener(
@@ -2339,6 +2911,26 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: true });
 
       return true;
+    }
+
+    if (message?.type === "OFFSCREEN_START_LIVE") {
+      void startLiveTask(message as StartLiveMessage);
+
+      sendResponse({ ok: true });
+
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_STOP_LIVE") {
+      sendResponse(stopLiveTask(String(message.taskId)));
+
+      return true;
+    }
+
+    if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") {
+      sendResponse({ tasks: [...liveTasks.values()] });
+
+      return false;
     }
 
     if (message?.type === "OFFSCREEN_START_DASH_TASK") {

@@ -95,6 +95,24 @@ function transactionDone(
   });
 }
 
+/**
+ * 分片序号比较：兼容旧任务的数字下标与直播录制的字符串身份键。
+ * 同一任务内不会混用两种类型，这里给出确定顺序即可。
+ */
+export function compareSegmentIndex(
+  a: number | string,
+  b: number | string
+): number {
+  if (typeof a === "number" && typeof b === "number") {
+    return a - b;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return a.localeCompare(b);
+  }
+
+  return typeof a === "number" ? -1 : 1;
+}
+
 /** 初始化段排在最前，其余按序号升序 */
 function sortSegments(
   segments: StoredHlsSegment[]
@@ -104,7 +122,7 @@ function sortSegments(
       return a.type === "init" ? -1 : 1;
     }
 
-    return a.index - b.index;
+    return compareSegmentIndex(a.index, b.index);
   });
 }
 

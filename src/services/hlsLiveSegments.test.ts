@@ -5,6 +5,7 @@ import type { HlsMediaPlaylist } from "../types/hls";
 import { parseHlsPlaylist } from "./hlsParser";
 import {
   createHlsLiveSegmentIndex,
+  forgetSegment,
   identityKey,
   identityOf,
   ingestSnapshot,
@@ -371,5 +372,24 @@ describe("序列化与恢复", () => {
     expect(() =>
       ingestSnapshot(createHlsLiveSegmentIndex(), master)
     ).toThrow("Master 播放列表");
+  });
+});
+
+describe("失败分片回退", () => {
+  it("移除后下一轮刷新会重新枚举该分片", () => {
+    const index = createHlsLiveSegmentIndex();
+    const first = ingestSnapshot(index, media([seg("a.ts")]), 100);
+    const record = first.added[0];
+
+    forgetSegment(index, record.identity);
+
+    const next = ingestSnapshot(
+      index,
+      media([seg("a.ts")]),
+      200
+    );
+
+    expect(next.added).toHaveLength(1);
+    expect(next.added[0].firstSeenAt).toBe(200);
   });
 });

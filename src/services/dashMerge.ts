@@ -10,7 +10,7 @@
  *
  * 不负责：解密（CENC 在计划阶段已拒绝）、落盘、任务状态。
  */
-import { getSegments } from "./hlsStorage";
+import { compareSegmentIndex, getSegments } from "./hlsStorage";
 import { remuxFmp4 } from "./mp4Remux";
 import { plainInitBlob } from "./hlsMerger";
 import type {
@@ -72,7 +72,7 @@ function mediaSegments(
 ): StoredHlsSegment[] {
   return segments
     .filter((segment) => segment.type === type)
-    .sort((a, b) => a.index - b.index);
+    .sort((a, b) => compareSegmentIndex(a.index, b.index));
 }
 
 /** 找出 0..total-1 中缺失的分片序号 */

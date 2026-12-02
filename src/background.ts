@@ -20,12 +20,16 @@ import type {
 import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 
 import type { HlsDownloadTask } from "./types/download";
+import type { LiveRecordingTask } from "./types/live";
 
 // 每个 Tab 独立保存检测结果
 const tabVideos = new Map<number, VideoQueryResponse>();
 
 // HLS 分片下载任务（按任务 ID）
 const downloadTasks = new Map<string, HlsDownloadTask>();
+
+// HLS 直播录制任务（按任务 ID，与 HLS VOD 任务分开）
+const liveTasks = new Map<string, LiveRecordingTask>();
 
 // Offscreen Document 路径
 const OFFSCREEN_PATH = "offscreen.html";
@@ -823,6 +827,83 @@ async function startHlsDownload(
   return task;
 }
 
+/**
+ * 启动 HLS 直播录制任务，并转交给 Offscreen Document 持续刷新。
+ */
+async function startLiveRecording(
+  tabId: number,
+  sourceUrl: string,
+  variantUri: string | null
+): Promise<LiveRecordingTask> {
+  await ensureOffscreenDocument();
+
+  const now = Date.now();
+
+  const task: LiveRecordingTask = {
+    id: `live-${now.toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`,
+    tabId,
+    sourceUrl,
+    url: sourceUrl,
+    status: "starting",
+    kind: "undetermined",
+    segments: 0,
+    audioSegments: 0,
+    bytes: 0,
+    lastMediaSequence: 0,
+    refreshes: 0,
+    hasAudio: false,
+    startedAt: now,
+    updatedAt: now,
+  };
+
+  liveTasks.set(task.id, task);
+
+  await chrome.runtime
+    .sendMessage({
+      type: "OFFSCREEN_START_LIVE",
+      taskId: task.id,
+      tabId,
+      sourceUrl,
+      variantUri,
+    })
+    .catch((error: unknown) => {
+      liveTasks.delete(task.id);
+
+      throw new Error(
+        `无法启动直播录制：${
+          error instanceof Error
+            ? error.message
+            : String(error)
+        }`
+      );
+    });
+
+  return task;
+}
+
+async function stopLiveRecording(
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const result = (await chrome.runtime.sendMessage({
+      type: "OFFSCREEN_STOP_LIVE",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    return {
+      ok: result?.ok === true,
+      error: result?.error,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: String(error),
+    };
+  }
+}
+
 /** Popup 控制消息 → Offscreen 控制消息的映射 */
 const CONTROL_MESSAGES: Record<string, string> = {
   PAUSE_HLS_DOWNLOAD: "OFFSCREEN_PAUSE_TASK",
@@ -1167,6 +1248,65 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 启动 HLS 直播录制
+    if (message?.type === "START_LIVE_RECORDING") {
+      const tabId = Number(message.tabId);
+      const sourceUrl = String(message.url ?? "");
+      const variantUri = message.variantUri
+        ? String(message.variantUri)
+        : null;
+
+      if (!Number.isInteger(tabId) || !validHttpUrl(sourceUrl)) {
+        sendResponse({
+          ok: false,
+          error: "无效的录制地址",
+        });
+
+        return false;
+      }
+
+      startLiveRecording(tabId, sourceUrl, variantUri)
+        .then((task) => sendResponse({ ok: true, task }))
+        .catch((error) =>
+          sendResponse({ ok: false, error: String(error) })
+        );
+
+      return true;
+    }
+
+    // 停止 HLS 直播录制
+    if (message?.type === "STOP_LIVE_RECORDING") {
+      stopLiveRecording(String(message.taskId ?? "")).then(
+        sendResponse
+      );
+
+      return true;
+    }
+
+    // 查询直播录制任务
+    if (message?.type === "GET_LIVE_RECORDINGS") {
+      const tabId = Number(message.tabId);
+
+      sendResponse({
+        tasks: Number.isInteger(tabId)
+          ? [...liveTasks.values()].filter(
+              (task) => task.tabId === tabId
+            )
+          : [...liveTasks.values()],
+      });
+
+      return false;
+    }
+
+    // Offscreen 上报直播录制进度
+    if (message?.type === "LIVE_RECORDING_UPDATED") {
+      const task = message.task as LiveRecordingTask | undefined;
+
+      if (task?.id) liveTasks.set(task.id, task);
+
+      return false;
+    }
+
     // 启动 HLS 分片下载
     if (message?.type === "START_HLS_DOWNLOAD") {
       const tabId = Number(message.tabId);
@@ -1416,6 +1556,19 @@ chrome.runtime.onMessage.addListener(
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabVideos.delete(tabId);
   tabHls.delete(tabId);
+
+  // C 阶段直播任务没有跨重启恢复，标签页关闭即停止录制
+  for (const [id, task] of liveTasks) {
+    if (task.tabId !== tabId) continue;
+
+    liveTasks.delete(id);
+    void chrome.runtime
+      .sendMessage({
+        type: "OFFSCREEN_STOP_LIVE",
+        taskId: id,
+      })
+      .catch(() => {});
+  }
 
   for (const [id, task] of downloadTasks) {
     if (task.tabId !== tabId) continue;

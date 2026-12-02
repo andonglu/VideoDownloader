@@ -226,6 +226,15 @@ body {
   cursor: not-allowed;
 }
 
+.live-record-btn {
+  margin-top: 6px;
+  background: #8250df;
+}
+
+.live-record-btn:hover {
+  background: #7041c4;
+}
+
 .empty-hint {
   color: #57606a;
   font-size: 13px;

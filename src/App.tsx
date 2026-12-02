@@ -33,6 +33,12 @@ import type {
   HlsDownloadUpdatedMessage,
 } from "./types/download";
 
+import type {
+  LiveRecordingAction,
+  LiveRecordingTask,
+  LiveRecordingUpdatedMessage,
+} from "./types/live";
+
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
   unknown: 1,
@@ -80,6 +86,11 @@ export default function App() {
   // HLS 分片下载任务（Key 为卡片/M3U8 的 URL）
   const [downloadTasks, setDownloadTasks] = useState<
     Map<string, HlsDownloadTask>
+  >(() => new Map());
+
+  // HLS 直播录制任务（Key 为卡片/M3U8 的 URL）
+  const [liveTasks, setLiveTasks] = useState<
+    Map<string, LiveRecordingTask>
   >(() => new Map());
 
   // 全部下载任务（不依赖当前 tabId）
@@ -217,6 +228,30 @@ export default function App() {
       }
 
       setDownloadTasks(next);
+    },
+    []
+  );
+
+  const applyLiveTasks = useCallback(
+    (tasks: LiveRecordingTask[]) => {
+      const next = new Map<string, LiveRecordingTask>();
+
+      for (const task of tasks) {
+        next.set(task.sourceUrl, task);
+      }
+
+      setLiveTasks(next);
+    },
+    []
+  );
+
+  const upsertLiveTask = useCallback(
+    (task: LiveRecordingTask) => {
+      setLiveTasks((old) => {
+        const next = new Map(old);
+        next.set(task.sourceUrl, task);
+        return next;
+      });
     },
     []
   );
@@ -380,6 +415,18 @@ export default function App() {
         if (Array.isArray(taskResponse?.tasks)) {
           applyTasks(taskResponse.tasks);
         }
+
+        // 恢复当前 Tab 的直播录制任务
+        const liveResponse = await chrome.runtime.sendMessage({
+          type: "GET_LIVE_RECORDINGS",
+          tabId: tab.id,
+        }) as {
+          tasks?: LiveRecordingTask[];
+        };
+
+        if (Array.isArray(liveResponse?.tasks)) {
+          applyLiveTasks(liveResponse.tasks);
+        }
       } else {
         setStatus("当前页面暂未返回检测结果");
       }
@@ -393,6 +440,7 @@ export default function App() {
     applyDashResults,
     applyDashTasks,
     applyTasks,
+    applyLiveTasks,
     refreshGlobalTasks,
     currentTabId,
   ]);
@@ -533,6 +581,27 @@ export default function App() {
     };
   }, [currentTabId, upsertGlobalTask]);
 
+  // 监听 HLS 直播录制进度
+  useEffect(() => {
+    const listener = (
+      message: LiveRecordingUpdatedMessage
+    ) => {
+      if (message?.type !== "LIVE_RECORDING_UPDATED") {
+        return;
+      }
+
+      if (message.task.tabId === currentTabId) {
+        upsertLiveTask(message.task);
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [currentTabId, upsertLiveTask]);
+
   // Popup 打开期间切换浏览器标签页
   useEffect(() => {
     const onActivated = () => {
@@ -660,6 +729,66 @@ export default function App() {
     [currentTabId, selectedVariants, selectedRepresentations]
   );
 
+  // 启动 HLS 直播录制
+  const handleLiveRecord = useCallback(
+    async (
+      video: DetectedVideo,
+      variantUri: string | null
+    ) => {
+      if (currentTabId === null) {
+        setStatus("找不到当前标签页");
+        return;
+      }
+
+      setStatus(null);
+
+      try {
+        const result = (await chrome.runtime.sendMessage({
+          type: "START_LIVE_RECORDING",
+          tabId: currentTabId,
+          url: video.url,
+          variantUri,
+        })) as { ok?: boolean; error?: string };
+
+        if (!result?.ok) {
+          setStatus(result?.error ?? "启动直播录制失败");
+        } else {
+          setStatus("已开始录制直播…");
+        }
+      } catch (err) {
+        setStatus(`启动直播录制失败：${String(err)}`);
+      }
+    },
+    [currentTabId]
+  );
+
+  // 控制 HLS 直播录制任务（C 阶段只有停止）
+  const controlLiveTask = useCallback(
+    async (
+      task: LiveRecordingTask,
+      action: LiveRecordingAction
+    ) => {
+      if (action !== "stop") return;
+
+      setStatus(null);
+
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type: "STOP_LIVE_RECORDING",
+          taskId: task.id,
+          tabId: task.tabId,
+        })) as { ok?: boolean; error?: string };
+
+        if (!res?.ok) {
+          setStatus(res?.error ?? "停止录制失败");
+        }
+      } catch (err) {
+        setStatus(`停止录制失败：${String(err)}`);
+      }
+    },
+    []
+  );
+
   // 控制 HLS 下载任务：暂停 / 继续 / 取消 / 合并 / 重试保存
   const controlTask = useCallback(
     async (task: HlsDownloadTask, action: HlsDownloadAction) => {
@@ -779,6 +908,9 @@ export default function App() {
         downloadingId={downloadingId}
         onDownload={handleDownload}
         onTaskAction={controlTask}
+        liveTasks={liveTasks}
+        onLiveRecord={handleLiveRecord}
+        onLiveAction={controlLiveTask}
       />
 
       {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
