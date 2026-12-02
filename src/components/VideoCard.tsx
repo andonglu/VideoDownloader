@@ -1127,26 +1127,56 @@ export function LiveRecordingStatus({
         }`;
       case "paused":
         return `已暂停 · ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
-      case "stopped":
-        return `录制已停止 · 共 ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
+      case "stopped": {
+        const base = `录制已停止 · 共 ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
+        const merge = task.merge
+          ? task.merge.status === "merged"
+            ? ` · 已合并（${task.merge.segmentCount ?? task.segments} 片，${task.merge.format?.toUpperCase() ?? ""}${task.merge.remuxed ? "，音视频复用" : ""}）`
+            : task.merge.status === "failed"
+              ? ` · 合并失败：${task.merge.error ?? "未知错误"}`
+              : " · 合并中…"
+          : "";
+        const exp = task.export
+          ? task.export.status === "saved"
+            ? " · 已保存"
+            : task.export.status === "failed"
+              ? ` · 保存失败：${task.export.error ?? "未知错误"}`
+              : " · 保存中…"
+          : "";
+
+        return base + merge + exp;
+      }
       default:
         return `录制失败：${task.error ?? "未知错误"}`;
     }
   })();
 
-  const actions: LiveRecordingAction[] =
-    task.status === "paused"
-      ? ["resume", "stop"]
-      : task.status === "starting" ||
-          task.status === "observing" ||
-          task.status === "recording"
-        ? ["pause", "stop"]
-        : [];
+  const actions: LiveRecordingAction[] = [];
+
+  if (task.status === "paused") {
+    actions.push("resume", "stop");
+  } else if (
+    task.status === "starting" ||
+    task.status === "observing" ||
+    task.status === "recording"
+  ) {
+    actions.push("pause", "stop");
+  } else if (task.status === "stopped") {
+    if (task.merge?.status === "failed") actions.push("merge");
+    if (
+      task.export?.status === "failed" ||
+      task.audioExport?.status === "failed"
+    ) {
+      actions.push("retry-save");
+    }
+  }
 
   const labels: Record<LiveRecordingAction, string> = {
     pause: "暂停",
     resume: "继续",
     stop: "停止录制",
+    merge: "重新合并",
+    "retry-save": "重试保存",
   };
 
   return (
@@ -1158,6 +1188,9 @@ export function LiveRecordingStatus({
       data-live-audio-segments={task.audioSegments}
       data-live-bytes={task.bytes}
       data-live-retries={task.retries}
+      data-live-merge={task.merge?.status ?? null}
+      data-live-export={task.export?.status ?? null}
+      data-live-export-filename={task.export?.filename ?? null}
     >
       <div className="hls-download-text">{text}</div>
       {actions.length > 0 && (
@@ -1170,7 +1203,11 @@ export function LiveRecordingStatus({
                   ? "hls-download-cancel"
                   : action === "pause"
                     ? "hls-download-pause"
-                    : "hls-download-resume"
+                    : action === "resume"
+                      ? "hls-download-resume"
+                      : action === "merge"
+                        ? "hls-download-merge"
+                        : "hls-download-retry-save"
               }`}
               onClick={() => onAction(task, action)}
             >

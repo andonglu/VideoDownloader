@@ -901,7 +901,7 @@ async function getLiveRecordings(): Promise<LiveRecordingTask[]> {
 }
 
 async function controlLiveRecording(
-  action: "pause" | "resume" | "stop",
+  action: "pause" | "resume" | "stop" | "merge" | "retry-save",
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
   try {
@@ -910,7 +910,11 @@ async function controlLiveRecording(
         ? "OFFSCREEN_PAUSE_LIVE"
         : action === "resume"
           ? "OFFSCREEN_RESUME_LIVE"
-          : "OFFSCREEN_STOP_LIVE";
+          : action === "merge"
+            ? "OFFSCREEN_MERGE_LIVE_TASK"
+            : action === "retry-save"
+              ? "OFFSCREEN_EXPORT_LIVE_TASK"
+              : "OFFSCREEN_STOP_LIVE";
 
     const result = (await chrome.runtime.sendMessage({
       type,
@@ -1303,14 +1307,20 @@ chrome.runtime.onMessage.addListener(
     if (
       message?.type === "PAUSE_LIVE_RECORDING" ||
       message?.type === "RESUME_LIVE_RECORDING" ||
-      message?.type === "STOP_LIVE_RECORDING"
+      message?.type === "STOP_LIVE_RECORDING" ||
+      message?.type === "MERGE_LIVE_RECORDING" ||
+      message?.type === "EXPORT_LIVE_RECORDING"
     ) {
       const action =
         message.type === "PAUSE_LIVE_RECORDING"
           ? "pause"
           : message.type === "RESUME_LIVE_RECORDING"
             ? "resume"
-            : "stop";
+            : message.type === "MERGE_LIVE_RECORDING"
+              ? "merge"
+              : message.type === "EXPORT_LIVE_RECORDING"
+                ? "retry-save"
+                : "stop";
 
       controlLiveRecording(
         action,

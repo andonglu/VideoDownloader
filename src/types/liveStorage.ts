@@ -10,7 +10,11 @@ import type {
   HlsRecordingState,
 } from "../services/hlsLive";
 import type { SerializedHlsLiveSegmentIndex } from "../services/hlsLiveSegments";
-import type { StoredHlsSegmentType } from "./download";
+import type {
+  HlsExportState,
+  HlsMergeState,
+  StoredHlsSegmentType,
+} from "./download";
 import type {
   LiveRecordingStatus,
   LiveRecordingStopReason,
@@ -46,6 +50,9 @@ export interface StoredLiveTask {
   refreshes: number;
   retries: number;
   hasAudio: boolean;
+  merge?: HlsMergeState;
+  export?: HlsExportState;
+  audioExport?: HlsExportState;
   error?: string;
   stopReason?: LiveRecordingStopReason;
   startedAt: number;

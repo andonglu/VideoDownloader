@@ -65,6 +65,13 @@
   非终态自动续录、暂停态保持暂停；已落库分片不重复下载。
   标签页关闭不再把录制任务标记为停止（浏览器重启后标签页 ID 会变化，
   任务查询与进度监听也不再按 tabId 过滤）。
+- **HLS 直播录制产物合并导出（V0.3.2-E）**：新增 `src/services/liveMerge.ts`，
+  按 B 索引的首次出现顺序合并 live 分片（身份主键是 JSON 字符串，
+  不能按字典序排序）。TS 直接拼接，fMP4 还原 CENC 初始化段后拼接，
+  双 fMP4 轨复用为单个 MP4；缺片 / 缺初始化段明确报错。
+  录制停止后自动合并并导出，合并 / 保存状态写回 `liveTasks` store；
+  失败可「重新合并 / 重试保存」。Playwright 下载验收按产物字节定位文件，
+  不依赖其 GUID 文件名。
 
 ### 修复
 
@@ -88,15 +95,17 @@
 
 ### 说明
 
-- 单测 246 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+- 单测 250 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
   V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment；
-  D 新增 3 例：PAUSE / RESUME / 终态免疫）；
+  D 新增 3 例：PAUSE / RESUME / 终态免疫；E 新增 4 例：liveMerge）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
   `node e2e/v032c.mjs` 4/4：滚动窗口 6 片各下一次、`ENDLIST` 自动停止、
   落库键为身份字符串、主动停止生效；`node e2e/v032d.mjs` 3/3：
   暂停期间零请求、两次 503 后仍续录、浏览器重启后自动继续且旧片不重下。
+  `node e2e/v032e.mjs` 3/3：停止后自动合并保存、落盘 84 B 与分片拼接一致、
+  liveTasks store 中 merge / export 状态完整。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
   `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
   三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。

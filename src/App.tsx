@@ -772,7 +772,11 @@ export default function App() {
           ? "PAUSE_LIVE_RECORDING"
           : action === "resume"
             ? "RESUME_LIVE_RECORDING"
-            : "STOP_LIVE_RECORDING";
+            : action === "merge"
+              ? "MERGE_LIVE_RECORDING"
+              : action === "retry-save"
+                ? "EXPORT_LIVE_RECORDING"
+                : "STOP_LIVE_RECORDING";
 
       setStatus(null);
 

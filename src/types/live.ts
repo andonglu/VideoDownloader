@@ -5,6 +5,10 @@
  * 进入 completed；它按刷新节奏持续追加，直到用户停止或列表结束。
  */
 import type { HlsPlaylistKind } from "../services/hlsLive";
+import type {
+  HlsExportState,
+  HlsMergeState,
+} from "./download";
 
 export type LiveRecordingStatus =
   | "starting"
@@ -58,6 +62,15 @@ export interface LiveRecordingTask {
   /** 是否存在独立音轨 */
   hasAudio: boolean;
 
+  /** 录制产物的合并状态 */
+  merge?: HlsMergeState;
+
+  /** 视频产物保存状态 */
+  export?: HlsExportState;
+
+  /** 独立音轨保存状态（未复用为单个 MP4 时存在） */
+  audioExport?: HlsExportState;
+
   error?: string;
   stopReason?: LiveRecordingStopReason;
 
@@ -80,7 +93,12 @@ export interface StartLiveRecordingMessage {
 }
 
 /** Popup 对录制任务可执行的操作 */
-export type LiveRecordingAction = "pause" | "resume" | "stop";
+export type LiveRecordingAction =
+  | "pause"
+  | "resume"
+  | "stop"
+  | "merge"
+  | "retry-save";
 
 /** Popup 请求控制录制任务 */
 export interface LiveRecordingControlMessage {

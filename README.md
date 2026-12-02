@@ -252,7 +252,7 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
   - 阶段拆分：A 动态播放列表识别与状态机 → B 分片增量枚举与去重 →
     C 连续下载与分片持久化 → D 暂停 / 停止 / 断流重试 / 崩溃恢复
     （核心能力，非附加）→ E 模拟直播端到端 → F 真实直播样本
-  - 进度：**A / B / C / D 已完成**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
+  - 进度：**A / B / C / D / E 已完成**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
     `EXT-X-DISCONTINUITY-SEQUENCE` 并标注分片级不连续序号；新增
     `src/services/hlsLive.ts`（16 用例）以 `vod / event / live / undetermined`
     四类与 `idle / observing / recording / stopped / failed` 状态机表达录制意图。
@@ -266,7 +266,10 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
     `ENDLIST` 自动停止（`node e2e/v032c.mjs` 4/4）。
     D 完成暂停 / 继续、断流重试（3 次指数退避）与崩溃续录：新增 `liveTasks` store，
     任务状态与 B 索引落库，浏览器重启后自动继续且旧分片不重下
-    （`node e2e/v032d.mjs` 3/3）。核心录制能力就绪，E/F 待做
+    （`node e2e/v032d.mjs` 3/3）。
+    E 完成录制产物合并导出：按 B 索引顺序合并 live 分片，TS 直接拼接、
+    fMP4 音视频复用为 MP4；停止后自动合并并保存
+    （`node e2e/v032e.mjs` 3/3）。F 真实直播样本待做
 - **V0.3.3 下载管理器完善**
 
   DASH 与直播加入后任务种类明显增多：多任务队列与优先级、
