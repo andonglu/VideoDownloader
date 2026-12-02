@@ -54,7 +54,11 @@ export function parseRange(header, size) {
   if (rawStart === "") {
     const length = Number(rawEnd);
     if (length === 0) return "invalid";
-    return { start: Math.max(0, size - length), end: size - 1 };
+    const start = Math.max(0, size - length);
+    const end = size - 1;
+    // 空文件后缀范围会得到 {start:0,end:-1}，必须视为非法
+    if (start >= size || start > end) return "invalid";
+    return { start, end };
   }
 
   const start = Number(rawStart);

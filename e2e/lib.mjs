@@ -12,6 +12,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { createHash } from "node:crypto";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -22,7 +23,62 @@ const MIME = {
   ".mp4": "video/mp4",
 };
 
-export function startStaticServer({ root, port, routes = {}, onRequest } = {}) {
+function chunkToBuffer(chunk, encoding) {
+  if (chunk == null || typeof chunk === "function") return Buffer.alloc(0);
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") {
+    return Buffer.from(chunk, typeof encoding === "string" ? encoding : "utf8");
+  }
+  return Buffer.from(chunk);
+}
+
+/**
+ * 在 res.end / finish 后回调 onResponse，不改变现有 onRequest 签名。
+ * onResponse({ req, url, method, status, bytes, sha256 })
+ */
+function attachResponseObserver(req, res, url, onResponse) {
+  const chunks = [];
+  const originalWrite = res.write.bind(res);
+  const originalEnd = res.end.bind(res);
+
+  res.write = (chunk, encoding, cb) => {
+    if (chunk != null && typeof chunk !== "function") {
+      chunks.push(chunkToBuffer(chunk, encoding));
+    }
+    return originalWrite(chunk, encoding, cb);
+  };
+
+  res.end = (chunk, encoding, cb) => {
+    if (chunk != null && typeof chunk !== "function") {
+      chunks.push(chunkToBuffer(chunk, encoding));
+    }
+    return originalEnd(chunk, encoding, cb);
+  };
+
+  res.on("finish", () => {
+    try {
+      const body = Buffer.concat(chunks);
+      onResponse({
+        req,
+        url,
+        method: req.method,
+        status: res.statusCode,
+        bytes: body.length,
+        sha256: createHash("sha256").update(body).digest("hex"),
+      });
+    } catch {
+      // 采集失败不得影响服务本身
+    }
+  });
+}
+
+export function startStaticServer({
+  root,
+  port,
+  routes = {},
+  onRequest,
+  onResponse,
+} = {}) {
   const server = http.createServer((req, res) => {
     const clean = decodeURIComponent((req.url ?? "/").split("?")[0]);
 
@@ -32,6 +88,10 @@ export function startStaticServer({ root, port, routes = {}, onRequest } = {}) {
       } catch {
         // 命中采集失败不得影响服务本身
       }
+    }
+
+    if (typeof onResponse === "function") {
+      attachResponseObserver(req, res, clean, onResponse);
     }
 
     const route = routes[clean];

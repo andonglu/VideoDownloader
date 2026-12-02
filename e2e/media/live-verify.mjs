@@ -1,8 +1,9 @@
 /**
- * V0.3.2-G：真实直播录制产物完整性校验
+ * V0.3.2-G / H：真实直播录制产物完整性校验
  *
  * 读取 live-e2e.json 中的 live-fmp4 / live-ts 样本：
- * - 校验实际录制分片数量与身份；
+ * - 校验实际录制分片数量、完整 URI 与内容 SHA-256；
+ * - 校验分片请求状态、HTTP 状态与实际下载字节；
  * - 比较 EXTINF 总时长与最终媒体时长（不只看 duration > 0）；
  * - 检查视频 / 音频轨道完整性与时间戳连续性；
  * - ffprobe 流属性 + ffmpeg 完整解码；
@@ -299,13 +300,29 @@ for (const sample of selected) {
       return found ?? { name, extinf: null, mediaSequence: null };
     });
 
+  function segmentFullUri(segment) {
+    if (segment?.fullUri) return segment.fullUri;
+    if (segment?.uri && /^https?:\/\//i.test(segment.uri)) return segment.uri;
+    if (sample.sourceUrl && segment?.uri) {
+      try {
+        return new URL(segment.uri, sample.sourceUrl).href;
+      } catch {
+        return segment.uri;
+      }
+    }
+    return segment?.uri ?? segment?.name ?? "";
+  }
+
   const sourceNames = sourceSegments.map((segment) => segment.name);
+  const sourceUris = sourceSegments.map((segment) => segmentFullUri(segment));
+  const recordedUris = recordedSegments.map((segment) => segmentFullUri(segment));
   const knownRecorded = recordedNames.filter((name) =>
     sourceNames.includes(name)
   );
   const unknownRecorded = recordedNames.filter(
     (name) => !sourceNames.includes(name)
   );
+  const unknownUris = recordedUris.filter((uri) => !sourceUris.includes(uri));
   const sequences = recordedSegments
     .map((segment) => segment.mediaSequence)
     .filter((value) => Number.isFinite(value))
@@ -320,29 +337,118 @@ for (const sample of selected) {
     !Number.isFinite(Number(sample.task.segments)) ||
     Number(sample.task.segments) === recordedNames.length;
 
+  const uriOk =
+    recordedUris.length > 0 &&
+    recordedUris.every((uri) => /^https?:\/\//i.test(uri)) &&
+    unknownUris.length === 0;
+
+  const hashMismatches = recordedSegments.filter((segment) => {
+    const fullUri = segmentFullUri(segment);
+    const found = sourceSegments.find(
+      (item) =>
+        segmentFullUri(item) === fullUri || item.name === segment.name
+    );
+    const archive = found?.sha256 ?? segment.sha256;
+    const download = segment.downloadSha256;
+    return !archive || !download || archive !== download;
+  });
+
   const identityOk =
     recordedNames.length > 0 &&
     unknownRecorded.length === 0 &&
     knownRecorded.length === recordedNames.length &&
     contiguous &&
     countMatchesTask &&
-    recordedNames.length <= sourceNames.length;
+    recordedNames.length <= sourceNames.length &&
+    uriOk &&
+    hashMismatches.length === 0;
 
   check(
     `${prefix}:V5`,
-    "录制分片数量与身份与源流一致",
+    "录制分片完整 URI 与内容 SHA-256 与源流一致",
     identityOk,
     JSON.stringify({
       taskSegments: sample.task?.segments ?? null,
       recordedCount: recordedNames.length,
       sourceCount: sourceNames.length,
       recordedNames,
+      recordedUris,
       sourceNames,
+      sourceUris,
       unknownRecorded,
+      unknownUris,
+      hashMismatches: hashMismatches.map((segment) => ({
+        name: segment.name,
+        fullUri: segmentFullUri(segment),
+        sha256: segment.sha256 ?? null,
+        downloadSha256: segment.downloadSha256 ?? null,
+      })),
       sequences,
       contiguous,
       countMatchesTask,
+      uriOk,
     })
+  );
+
+  const mediaHits = (Array.isArray(sample.hits) ? sample.hits : [])
+    .map((hit) =>
+      typeof hit === "string" ? { url: hit, fullUri: hit } : hit
+    )
+    .filter((hit) => {
+      const name = String(hit.fullUri || hit.url || "")
+        .split("?")[0]
+        .split("/")
+        .pop();
+      return /\.(ts|m4s)$/i.test(name);
+    });
+
+  const recordedByUri = new Map(
+    recordedSegments.map((segment) => [segmentFullUri(segment), segment])
+  );
+
+  const requestChecks = [];
+  for (const [fullUri, segment] of recordedByUri) {
+    const related = mediaHits.filter(
+      (hit) => (hit.fullUri || hit.url) === fullUri || hit.url === segment.name
+    );
+    const successes = related.filter((hit) =>
+      [200, 206].includes(Number(hit.httpStatus))
+    );
+    const primary = successes[0] ?? related[0];
+    const issued =
+      related.length > 0 &&
+      related.every((hit) =>
+        ["issued", "responded"].includes(hit.requestStatus ?? "issued")
+      );
+    const statusOk = successes.length > 0;
+    const archivedBytes = segment.bytes;
+    const downloaded =
+      primary?.downloadedBytes ?? segment.downloadedBytes ?? null;
+    const bytesOk =
+      Number.isFinite(Number(archivedBytes)) &&
+      Number(downloaded) === Number(archivedBytes);
+    requestChecks.push({
+      fullUri,
+      issued,
+      statusOk,
+      bytesOk,
+      httpStatus: primary?.httpStatus ?? segment.httpStatus ?? null,
+      downloadedBytes: downloaded,
+      archivedBytes,
+    });
+  }
+
+  const requestOk =
+    recordedByUri.size > 0 &&
+    requestChecks.every(
+      (item) => item.issued && item.statusOk && item.bytesOk
+    );
+
+  check(
+    `${prefix}:V8`,
+    "分片请求已发出，HTTP 状态为 200/206，下载字节与归档一致",
+    requestOk,
+    JSON.stringify({ requestChecks })
   );
 
   const extinfSum = recordedSegments.reduce(
@@ -429,6 +535,7 @@ for (const sample of selected) {
     { id: `${prefix}:V1`, pass: v1 },
     { id: `${prefix}:V2`, pass: v2 },
     { id: `${prefix}:V5`, pass: identityOk },
+    { id: `${prefix}:V8`, pass: requestOk },
     { id: `${prefix}:V3`, pass: v3 },
     { id: `${prefix}:V6`, pass: continuityOk },
     { id: `${prefix}:V4`, pass: v4 },
@@ -505,7 +612,7 @@ fs.writeFileSync(
   path.join(REPORTS, "live-playback.json"),
   JSON.stringify(
     {
-      stage: "V0.3.2-G",
+      stage: "V0.3.2-H",
       kind: "playback",
       generatedAt: new Date().toISOString(),
       browser: "chromium(playwright)",
@@ -520,7 +627,7 @@ fs.writeFileSync(
   path.join(REPORTS, "live-verify.json"),
   JSON.stringify(
     {
-      stage: "V0.3.2-G",
+      stage: "V0.3.2-H",
       generatedAt: new Date().toISOString(),
       samples: verified,
       results: verified.flatMap((sample) => sample.results),

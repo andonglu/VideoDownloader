@@ -1,14 +1,16 @@
 /**
- * V0.3.2-G 真实直播验收共享脚手架。
+ * V0.3.2-G / H 真实直播验收共享脚手架。
  *
  * 供 v032f.mjs / v032g.mjs 与 live-verify.mjs 复用：
  * ffmpeg 实时推流、播放列表累计、资源回收、报告 upsert。
+ * H 阶段补强进程树清理、完整 URI / SHA-256 与请求计量。
  * 不进入扩展运行时。
  */
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 
 import {
   startStaticServer,
@@ -107,6 +109,10 @@ export function spawnLiveFfmpeg(streamDir, args) {
   const child = spawn("ffmpeg", args, {
     cwd: streamDir,
     stdio: ["ignore", "ignore", "pipe"],
+    // Linux：独立进程组，便于 stopProcess 对整棵树发信号。
+    // Windows 仍走 taskkill /T，不要 detached，以免脱离控制台树。
+    // 不要 unref，以免测试进程提前丢掉生命周期。
+    ...(process.platform === "win32" ? {} : { detached: true }),
   });
 
   child.stderr.on("data", (chunk) => {
@@ -127,33 +133,124 @@ export function spawnLiveFfmpeg(streamDir, args) {
   };
 }
 
-/** 结束 ffmpeg，Windows 下用 taskkill /T 清理进程树 */
-export async function stopProcess(child, timeoutMs = 4000) {
-  if (!child || child.exitCode !== null || child.killed) return;
+/**
+ * 判断子进程是否已经退出。
+ * 不能使用 child.killed：它只表示 kill() 是否发出过信号，不表示进程已退出。
+ */
+export function processHasExited(child) {
+  if (!child) return true;
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  if (child.__exited) return true;
+  return false;
+}
 
-  const finished = new Promise((resolve) => {
-    child.once("close", resolve);
+function markExited(child) {
+  if (child) child.__exited = true;
+}
+
+function waitForClose(child) {
+  if (processHasExited(child)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      markExited(child);
+      resolve();
+    };
+    child.once("close", done);
+    child.once("exit", () => markExited(child));
   });
+}
 
-  try {
-    if (process.platform === "win32" && child.pid) {
-      spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+function runTaskkill(pid, spawnFn) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (code, error) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code: code ?? (error ? -1 : 0), error: error ?? null });
+    };
+
+    try {
+      const killer = spawnFn("taskkill", ["/pid", String(pid), "/t", "/f"], {
         stdio: "ignore",
         windowsHide: true,
       });
+      killer.once("close", (code) => finish(code));
+      killer.once("error", (error) => finish(-1, error));
+    } catch (error) {
+      finish(-1, error);
+    }
+
+    setTimeout(() => finish(-1, new Error("taskkill timeout")), 5000);
+  });
+}
+
+async function terminateWindowsTree(child, spawnFn) {
+  if (!child?.pid || processHasExited(child)) return;
+  const first = await runTaskkill(child.pid, spawnFn);
+  if (processHasExited(child)) return;
+  // 失败再重试一次（进程已消失时的非 0 也再试一次，代价很小）
+  if (first.code !== 0) {
+    await runTaskkill(child.pid, spawnFn);
+  }
+}
+
+function terminatePosixTree(child, signal, { killGroup, killProcess }) {
+  if (!child?.pid || processHasExited(child)) return;
+  try {
+    killGroup(child.pid, signal);
+  } catch {
+    try {
+      killProcess(child.pid, signal);
+    } catch {
+      try {
+        child.kill(signal);
+      } catch {
+        // 进程可能已经退出
+      }
+    }
+  }
+}
+
+/**
+ * 结束 ffmpeg 及其进程树。
+ * Windows 等待 taskkill /T /F 完成；Linux 向进程组发信号。
+ */
+export async function stopProcess(child, timeoutMs = 4000, options = {}) {
+  if (processHasExited(child)) return;
+
+  const platform = options.platform ?? process.platform;
+  const spawnFn = options.spawnFn ?? spawn;
+  const killGroup =
+    options.killGroup ?? ((pid, signal) => process.kill(-pid, signal));
+  const killProcess =
+    options.killProcess ?? ((pid, signal) => process.kill(pid, signal));
+
+  const finished = waitForClose(child);
+
+  try {
+    if (platform === "win32") {
+      await terminateWindowsTree(child, spawnFn);
     } else {
-      child.kill("SIGTERM");
+      terminatePosixTree(child, "SIGTERM", { killGroup, killProcess });
     }
   } catch {
     // 进程可能已经退出
   }
 
-  const timeout = new Promise((resolve) => setTimeout(resolve, timeoutMs));
-  await Promise.race([finished, timeout]);
+  if (!processHasExited(child)) {
+    await Promise.race([
+      finished,
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
 
-  if (child.exitCode === null && !child.killed) {
+  if (!processHasExited(child)) {
     try {
-      child.kill("SIGKILL");
+      if (platform === "win32") {
+        await terminateWindowsTree(child, spawnFn);
+      } else {
+        terminatePosixTree(child, "SIGKILL", { killGroup, killProcess });
+      }
     } catch {
       // ignore
     }
@@ -218,8 +315,42 @@ export async function waitForPlaylist(
   throw new Error(`ffmpeg 未在 ${timeoutMs}ms 内生成可用 M3U8`);
 }
 
-/** 解析 M3U8，收集 EXTINF / URI / MEDIA-SEQUENCE 身份 */
-export function parseM3u8Segments(text) {
+export function toFullUri(url, baseUrl) {
+  const raw = String(url ?? "").split("?")[0];
+  if (!raw) return raw;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (!baseUrl) return raw;
+  try {
+    return new URL(raw, baseUrl).href;
+  } catch {
+    return raw;
+  }
+}
+
+export function isMediaSegmentName(name) {
+  return /\.(ts|m4s)$/i.test(String(name ?? ""));
+}
+
+export function hashBuffer(data) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data ?? "");
+  return {
+    sha256: createHash("sha256").update(buf).digest("hex"),
+    bytes: buf.length,
+  };
+}
+
+export function hashFileIfExists(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const data = fs.readFileSync(filePath);
+    return { ...hashBuffer(data), source: "file" };
+  } catch {
+    return null;
+  }
+}
+
+/** 解析 M3U8，收集 EXTINF / URI / MEDIA-SEQUENCE 身份；可展开完整 URI */
+export function parseM3u8Segments(text, { baseUrl } = {}) {
   const lines = String(text ?? "").split(/\r?\n/);
   let mediaSequence = 0;
   let targetDuration = 0;
@@ -227,6 +358,7 @@ export function parseM3u8Segments(text) {
   let hasEndList = false;
   let hasMap = false;
   let mapUri = null;
+  let mapFullUri = null;
   const segments = [];
 
   for (const raw of lines) {
@@ -245,7 +377,10 @@ export function parseM3u8Segments(text) {
     if (line.startsWith("#EXT-X-MAP:")) {
       hasMap = true;
       const match = /URI="([^"]+)"/.exec(line);
-      if (match) mapUri = match[1];
+      if (match) {
+        mapUri = match[1].split("?")[0];
+        mapFullUri = toFullUri(mapUri, baseUrl);
+      }
       continue;
     }
 
@@ -263,6 +398,7 @@ export function parseM3u8Segments(text) {
       const uri = line.split("?")[0];
       segments.push({
         uri,
+        fullUri: toFullUri(uri, baseUrl),
         name: uri.split("/").pop(),
         extinf,
         mediaSequence,
@@ -272,22 +408,49 @@ export function parseM3u8Segments(text) {
     }
   }
 
-  return { segments, targetDuration, hasEndList, hasMap, mapUri };
+  return {
+    segments,
+    targetDuration,
+    hasEndList,
+    hasMap,
+    mapUri,
+    mapFullUri,
+  };
 }
 
-/** 轮询累计滚动窗口里出现过的全部分片（含已被 delete_segments 删掉的） */
-export function startPlaylistCollector(file) {
+function applyFileHash(segment, streamDir) {
+  if (!segment || segment.sha256 || !streamDir) return segment;
+  const relative = segment.uri || segment.name;
+  if (!relative) return segment;
+  const filePath = path.join(streamDir, relative);
+  const hashed = hashFileIfExists(filePath);
+  if (hashed) {
+    segment.sha256 = hashed.sha256;
+    segment.bytes = hashed.bytes;
+    segment.hashSource = hashed.source;
+  }
+  return segment;
+}
+
+/**
+ * 轮询累计滚动窗口里出现过的全部分片（含已被 delete_segments 删掉的）。
+ * 首次见到且文件仍在时归档 SHA-256；文件已被删则可由 HTTP 成功响应补档。
+ */
+export function startPlaylistCollector(file, { baseUrl, streamDir } = {}) {
   const seen = new Map();
   let lastText = "";
+  const dir = streamDir ?? (file ? path.dirname(file) : undefined);
 
   const tick = () => {
     if (!fs.existsSync(file)) return;
     lastText = fs.readFileSync(file, "utf8");
-    const parsed = parseM3u8Segments(lastText);
+    const parsed = parseM3u8Segments(lastText, { baseUrl });
 
     for (const segment of parsed.segments) {
       if (!seen.has(segment.mediaSequence)) {
-        seen.set(segment.mediaSequence, segment);
+        seen.set(segment.mediaSequence, applyFileHash({ ...segment }, dir));
+      } else {
+        applyFileHash(seen.get(segment.mediaSequence), dir);
       }
     }
   };
@@ -306,30 +469,64 @@ export function startPlaylistCollector(file) {
           (a, b) => a.mediaSequence - b.mediaSequence
         ),
         lastText,
-        parsed: parseM3u8Segments(lastText),
+        parsed: parseM3u8Segments(lastText, { baseUrl }),
       };
+    },
+    archiveFromHttp({ url, status, bytes, sha256 } = {}) {
+      if (![200, 206].includes(Number(status))) return null;
+      if (!sha256) return null;
+      const fullUri = toFullUri(url, baseUrl);
+      const name = String(fullUri || url || "")
+        .split("?")[0]
+        .split("/")
+        .pop();
+      if (!isMediaSegmentName(name)) return null;
+
+      const segment = [...seen.values()].find(
+        (item) => item.fullUri === fullUri || item.name === name
+      );
+      if (!segment || segment.sha256) return segment ?? null;
+      segment.sha256 = sha256;
+      segment.bytes = Number.isFinite(Number(bytes)) ? Number(bytes) : null;
+      segment.hashSource = "http";
+      return segment;
     },
   };
 }
 
-export function uniqueMediaHits(hits) {
-  const names = [];
+export function uniqueMediaSegmentHits(hits = []) {
+  const hasStatus = hits.some((hit) => hit && hit.httpStatus != null);
+  const selected = [];
   const seen = new Set();
 
+  const successful = (hit) =>
+    !hasStatus || [200, 206].includes(Number(hit.httpStatus));
+
   for (const hit of hits) {
-    const name = String(hit.url ?? "")
+    const url = hit?.fullUri || hit?.url || (typeof hit === "string" ? hit : "");
+    const name = String(url)
       .split("?")[0]
       .split("/")
       .pop();
 
-    if (!/\.(ts|m4s)$/i.test(name)) continue;
-    if (seen.has(name)) continue;
+    if (!isMediaSegmentName(name)) continue;
+    if (!successful(hit)) continue;
 
-    seen.add(name);
-    names.push(name);
+    const key = hit?.fullUri || toFullUri(url) || name;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    selected.push({
+      ...((hit && typeof hit === "object") ? hit : { url }),
+      name,
+      fullUri: hit?.fullUri || toFullUri(url),
+    });
   }
 
-  return names;
+  return selected;
+}
+
+export function uniqueMediaHits(hits) {
+  return uniqueMediaSegmentHits(hits).map((hit) => hit.name);
 }
 
 export function findFiles(dir) {
@@ -397,7 +594,7 @@ export function upsertLiveReport(reportPath, sample) {
   samples.push(sample);
 
   const out = {
-    stage: "V0.3.2-G",
+    stage: "V0.3.2-H",
     generatedAt: new Date().toISOString(),
     samples,
   };
@@ -471,8 +668,12 @@ export async function runLiveRecording({
   fs.mkdirSync(liveDir, { recursive: true });
   fs.mkdirSync(REPORTS, { recursive: true });
 
+  const sourceUrl = `http://localhost:${port}/stream.m3u8`;
   const ffmpeg = spawnLiveFfmpeg(streamDir, buildLiveHlsArgs(segmentType));
-  const collector = startPlaylistCollector(playlistFile);
+  const collector = startPlaylistCollector(playlistFile, {
+    baseUrl: sourceUrl,
+    streamDir,
+  });
   const hits = [];
 
   let server;
@@ -499,11 +700,28 @@ export async function runLiveRecording({
         },
       },
       onRequest(req, url) {
-        hits.push({
+        const hit = {
           method: req.method,
           url,
+          fullUri: toFullUri(url, sourceUrl),
           at: Date.now(),
-        });
+          requestStatus: "issued",
+          httpStatus: null,
+          downloadedBytes: null,
+          sha256: null,
+        };
+        req._liveHit = hit;
+        hits.push(hit);
+      },
+      onResponse(info) {
+        const hit = info.req?._liveHit;
+        if (hit) {
+          hit.requestStatus = "responded";
+          hit.httpStatus = info.status;
+          hit.downloadedBytes = info.bytes;
+          hit.sha256 = info.sha256;
+        }
+        collector.archiveFromHttp(info);
       },
     });
 
@@ -630,17 +848,34 @@ export async function runLiveRecording({
     }
 
     const snapshot = collector.snapshot();
-    const recordedNames = uniqueMediaHits(hits);
+    const recordedHits = uniqueMediaSegmentHits(hits);
+    const recordedNames = recordedHits.map((hit) => hit.name);
     const sourceSegments = snapshot.segments;
-    const recordedSegments = recordedNames.map((name) => {
-      const found = sourceSegments.find((segment) => segment.name === name);
-      return found ?? { name, uri: name, extinf: null, mediaSequence: null };
+    const recordedSegments = recordedHits.map((hit) => {
+      const found = sourceSegments.find(
+        (segment) =>
+          segment.fullUri === hit.fullUri || segment.name === hit.name
+      );
+      return {
+        name: hit.name,
+        uri: found?.uri ?? hit.url,
+        fullUri: found?.fullUri ?? hit.fullUri,
+        extinf: found?.extinf ?? null,
+        mediaSequence: found?.mediaSequence ?? null,
+        sha256: found?.sha256 ?? null,
+        bytes: found?.bytes ?? null,
+        hashSource: found?.hashSource ?? null,
+        downloadSha256: hit.sha256 ?? null,
+        downloadedBytes: hit.downloadedBytes ?? null,
+        httpStatus: hit.httpStatus ?? null,
+        requestStatus: hit.requestStatus ?? "issued",
+      };
     });
 
     upsertLiveReport(LIVE_E2E_JSON, {
       id,
       generatedAt: new Date().toISOString(),
-      sourceUrl: `http://localhost:${port}/stream.m3u8`,
+      sourceUrl,
       segmentType,
       product: productPath,
       task: saved,
@@ -659,7 +894,16 @@ export async function runLiveRecording({
         { id: checks.source.id, pass: sourceOk },
         { id: checks.exported.id, pass: exportOk },
       ],
-      hits: hits.map((hit) => hit.url),
+      hits: hits.map((hit) => ({
+        method: hit.method,
+        url: hit.url,
+        fullUri: hit.fullUri,
+        at: hit.at,
+        requestStatus: hit.requestStatus,
+        httpStatus: hit.httpStatus,
+        downloadedBytes: hit.downloadedBytes,
+        sha256: hit.sha256,
+      })),
     });
   } catch (error) {
     console.error(error);
@@ -671,7 +915,7 @@ export async function runLiveRecording({
     upsertLiveReport(LIVE_E2E_JSON, {
       id,
       generatedAt: new Date().toISOString(),
-      sourceUrl: `http://localhost:${port}/stream.m3u8`,
+      sourceUrl,
       segmentType,
       product: fs.existsSync(productPath) ? productPath : null,
       task: saved,
@@ -679,6 +923,17 @@ export async function runLiveRecording({
       error: String(error),
       sourceSegments: snapshot.segments,
       recordedNames: uniqueMediaHits(hits),
+      recordedSegments: uniqueMediaSegmentHits(hits),
+      hits: hits.map((hit) => ({
+        method: hit.method,
+        url: hit.url,
+        fullUri: hit.fullUri,
+        at: hit.at,
+        requestStatus: hit.requestStatus,
+        httpStatus: hit.httpStatus,
+        downloadedBytes: hit.downloadedBytes,
+        sha256: hit.sha256,
+      })),
       results: [{ id: "X0", pass: false }],
     });
   } finally {

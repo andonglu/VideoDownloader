@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * V0.3.2-G：测试媒体服务器 HTTP Range / HEAD 自动化。
+ * V0.3.2-G / H：测试媒体服务器 HTTP Range / HEAD 自动化。
+ *
+ * H 阶段补齐空文件、大后缀 Range、多重 Range，并回归既有 R1–R12。
  *
  * 独立运行：node e2e/media/server-range.mjs
  * 也可被 vitest 引用。不进入扩展运行时依赖。
@@ -221,6 +223,105 @@ export async function runRangeTests({ silent = false } = {}) {
       head416.status === 416 &&
         head416.headers["content-range"] === "bytes */16" &&
         head416.body.length === 0
+    );
+
+    // ----- V0.3.2-H：空文件 / 大后缀 / 多重 Range -----
+
+    const emptyPath = path.join(root, "empty.bin");
+    fs.writeFileSync(emptyPath, Buffer.alloc(0));
+
+    check(
+      "R13",
+      "parseRange 对空文件后缀范围返回 invalid，大后缀截成全文件",
+      parseRange("bytes=-3", 0) === "invalid" &&
+        parseRange("bytes=-1", 0) === "invalid" &&
+        parseRange("bytes=0-", 0) === "invalid" &&
+        parseRange("bytes=0-0", 0) === "invalid" &&
+        JSON.stringify(parseRange("bytes=-100", 16)) ===
+          JSON.stringify({ start: 0, end: 15 }) &&
+        parseRange("bytes=0-1,4-5", 16) === "invalid",
+      JSON.stringify({
+        emptySuffix: parseRange("bytes=-3", 0),
+        largeSuffix: parseRange("bytes=-100", 16),
+        multi: parseRange("bytes=0-1,4-5", 16),
+      })
+    );
+
+    const emptyGet = await request(PORT, `${PREFIX}/empty.bin`);
+    check(
+      "R14",
+      "空文件普通 GET 返回 200、Content-Length 0、无正文",
+      emptyGet.status === 200 &&
+        emptyGet.headers["accept-ranges"] === "bytes" &&
+        emptyGet.headers["content-length"] === "0" &&
+        emptyGet.body.length === 0
+    );
+
+    const emptyHead = await request(PORT, `${PREFIX}/empty.bin`, {
+      method: "HEAD",
+    });
+    check(
+      "R15",
+      "空文件普通 HEAD 返回 200、Content-Length 0、无正文",
+      emptyHead.status === 200 &&
+        emptyHead.headers["accept-ranges"] === "bytes" &&
+        emptyHead.headers["content-length"] === "0" &&
+        emptyHead.body.length === 0
+    );
+
+    const emptyRanges = [];
+    for (const value of ["bytes=0-", "bytes=-1", "bytes=-3", "bytes=0-0", "bytes=0-1"]) {
+      emptyRanges.push(
+        await request(PORT, `${PREFIX}/empty.bin`, {
+          headers: { Range: value },
+        })
+      );
+    }
+    check(
+      "R16",
+      "空文件各种 Range 均返回 416 且 Content-Range 为 bytes */0",
+      emptyRanges.every(
+        (item) =>
+          item.status === 416 &&
+          item.headers["content-range"] === "bytes */0" &&
+          item.headers["accept-ranges"] === "bytes"
+      ),
+      JSON.stringify(
+        emptyRanges.map((item) => ({
+          status: item.status,
+          range: item.headers["content-range"],
+        }))
+      )
+    );
+
+    const largeSuffix = await request(PORT, `${PREFIX}/media.bin`, {
+      headers: { Range: "bytes=-100" },
+    });
+    check(
+      "R17",
+      "大于文件的后缀 Range bytes=-100 截成全文件 206",
+      largeSuffix.status === 206 &&
+        largeSuffix.headers["content-range"] === "bytes 0-15/16" &&
+        largeSuffix.headers["content-length"] === "16" &&
+        largeSuffix.body.equals(bytes)
+    );
+
+    const multi = await request(PORT, `${PREFIX}/media.bin`, {
+      headers: { Range: "bytes=0-1,4-5" },
+    });
+    check(
+      "R18",
+      "多重 Range bytes=0-1,4-5 被拒绝并返回 416",
+      multi.status === 416 && multi.headers["content-range"] === "bytes */16"
+    );
+
+    const dual = await request(PORT, `${PREFIX}/media.bin`, {
+      headers: { Range: ["bytes=0-1", "bytes=4-5"] },
+    });
+    check(
+      "R19",
+      "两个 Range 头被拒绝并返回 416",
+      dual.status === 416 && dual.headers["content-range"] === "bytes */16"
     );
   } catch (error) {
     check("R0", "Range / HEAD 自动化执行", false, String(error));
