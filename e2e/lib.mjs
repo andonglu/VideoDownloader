@@ -22,9 +22,17 @@ const MIME = {
   ".mp4": "video/mp4",
 };
 
-export function startStaticServer({ root, port, routes = {} }) {
+export function startStaticServer({ root, port, routes = {}, onRequest } = {}) {
   const server = http.createServer((req, res) => {
-    const clean = decodeURIComponent(req.url.split("?")[0]);
+    const clean = decodeURIComponent((req.url ?? "/").split("?")[0]);
+
+    if (typeof onRequest === "function") {
+      try {
+        onRequest(req, clean);
+      } catch {
+        // 命中采集失败不得影响服务本身
+      }
+    }
 
     const route = routes[clean];
 

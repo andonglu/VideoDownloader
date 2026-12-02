@@ -5,6 +5,7 @@
  * 为 `e2e/media/samples/` 下的真实 HLS 素材提供 HTTP 访问，具备：
  * - 正确的 MIME 类型（.m3u8 / .ts / .m4s / .mp4 / .bin ...）；
  * - HTTP Range 请求（206 + Content-Range + Accept-Ranges）；
+ * - HEAD（与 GET 相同的响应头，不写正文）；
  * - 请求计数（便于断言「恢复/合并/导出不会重复下载分片」）；
  * - 故障注入（模拟失败、超时挂起、延迟）；
  * - AES-128 密钥文件（key.bin，application/octet-stream）服务。
@@ -41,7 +42,7 @@ const MIME = {
 };
 
 /** 解析 `Range: bytes=a-b` / `bytes=a-` / `bytes=-n`，返回闭区间；非法返回 "invalid" */
-function parseRange(header, size) {
+export function parseRange(header, size) {
   const match = /^bytes=(\d*)-(\d*)$/.exec((header ?? "").trim());
 
   if (!match) return "invalid";
@@ -188,6 +189,8 @@ export async function startMediaServer({
           return;
         }
 
+        const isHead = req.method === "HEAD";
+
         if (range) {
           const length = range.end - range.start + 1;
 
@@ -197,6 +200,10 @@ export async function startMediaServer({
             "content-range": `bytes ${range.start}-${range.end}/${stat.size}`,
             "accept-ranges": "bytes",
           });
+          if (isHead) {
+            res.end();
+            return;
+          }
           fs.createReadStream(file, {
             start: range.start,
             end: range.end,
@@ -209,6 +216,10 @@ export async function startMediaServer({
           "content-length": String(stat.size),
           "accept-ranges": "bytes",
         });
+        if (isHead) {
+          res.end();
+          return;
+        }
         fs.createReadStream(file).pipe(res);
       };
 

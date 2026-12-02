@@ -130,7 +130,10 @@ for (let i = 0; i < WINDOW + 4; i += 1) {
   };
 }
 
-const server = await startStaticServer({
+let server;
+let context;
+try {
+server = await startStaticServer({
   root: ROOT,
   port: PORT,
   routes,
@@ -138,10 +141,12 @@ const server = await startStaticServer({
 
 console.log(`static server: ${BASE}\n`);
 
-const { context, extensionId } = await launchExtension({
+const launched = await launchExtension({
   dist: DIST,
   browsersPath: path.join(ROOT, ".pw-browsers"),
 });
+context = launched.context;
+const extensionId = launched.extensionId;
 
 console.log("extension id:", extensionId, "\n");
 
@@ -397,9 +402,19 @@ await shoot(
   path.join(ARTIFACTS, "v032c-manual-stopped.png")
 );
 
+} catch (error) {
+  console.error(error);
+  check("C0", "验收执行", false, String(error));
+} finally {
+  if (server) await closeServer(server);
+  if (context) {
+    try {
+      await context.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 const failed = finish();
-
-await closeServer(server);
-await context.close();
-
 process.exit(failed ? 1 : 0);

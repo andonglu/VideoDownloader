@@ -104,7 +104,7 @@ push(
   "",
   `- 归档时间：${generatedAt}`,
   `- 扩展版本：${VERSION}`,
-  "- 覆盖范围：HLS 点播（D3-A～E）+ DASH（V0.3.1-E）+ HLS 直播（V0.3.2-F）",
+  "- 覆盖范围：HLS 点播（D3-A～E）+ DASH（V0.3.1-E）+ HLS 直播（V0.3.2-F / G）",
   `- 数据来源：\`e2e/media/reports/\`（原始报告与产物不入库，本汇总入库）`,
   `- 生成方式：\`node e2e/media/archive.mjs\``,
   "",
@@ -121,11 +121,25 @@ push(
   `| V0.3.1-E | DASH 真实样本下载 / 合并 / 导出 | ${dashE2e ? summarizeChecks(dashE2e.results) : "未生成"} | ${stamp(dashE2e)} |`,
   `| V0.3.1-E | DASH 产物 ffprobe + 解码 | ${dashVerify ? summarizeChecks(dashVerify.results) : "未生成"} | ${stamp(dashVerify)} |`,
   `| V0.3.1-E | DASH 产物浏览器播放（Chrome / Edge） | ${dashPlaybackBrowser ? summarizeBrowserPlayback(dashPlaybackBrowser) : "未生成"} | ${stamp(dashPlaybackBrowser)} |`,
-  `| V0.3.2-F | HLS 直播录制 / 合并 / 导出 | ${liveE2e ? summarizeChecks(liveE2e.results) : "未生成"} | ${stamp(liveE2e)} |`,
-  `| V0.3.2-F | 直播产物 ffprobe + 解码 | ${liveVerify ? summarizeChecks(liveVerify.results) : "未生成"} | ${stamp(liveVerify)} |`,
-  `| V0.3.2-F | 直播产物浏览器播放（Chrome / Edge） | ${livePlaybackBrowser ? summarizeBrowserPlayback(livePlaybackBrowser) : "未生成"} | ${stamp(livePlaybackBrowser)} |`,
+  `| V0.3.2-F/G | HLS 直播录制 / 合并 / 导出 | ${liveE2e ? summarizeChecks(flattenResults(liveE2e)) : "未生成"} | ${stamp(liveE2e)} |`,
+  `| V0.3.2-F/G | 直播产物完整性 / ffprobe / 解码 | ${liveVerify ? summarizeChecks(flattenResults(liveVerify)) : "未生成"} | ${stamp(liveVerify)} |`,
+  `| V0.3.2-F/G | 直播产物浏览器播放（Chrome / Edge） | ${livePlaybackBrowser ? summarizeBrowserPlayback(livePlaybackBrowser) : "未生成"} | ${stamp(livePlaybackBrowser)} |`,
+  "",
+  "### 失败与异常（突出显示）",
   ""
 );
+
+const archiveFailures = collectArchiveFailures();
+if (archiveFailures.length === 0) {
+  push("- 无失败项，无浏览器启动失败。", "");
+} else {
+  push(
+    "> **以下失败 / 启动失败必须优先处理，不得当成「未测」忽略。**",
+    "",
+    ...archiveFailures.map((item) => `- **${item}**`),
+    ""
+  );
+}
 
 // ---------- D3-A 自检 ----------
 
@@ -343,8 +357,8 @@ if (!dashE2e && !dashVerify && !dashPlaybackBrowser) {
     push(
       `| ${id} | ${e2eResult ? (e2eResult.pass ? "通过" : "**失败**") : "未测"} | ` +
         `${verifyResult ? (verifyResult.pass ? "通过" : "**失败**") : "未测"} | ` +
-        `${play?.browsers?.chrome ?? "未测"} | ` +
-        `${play?.browsers?.edge ?? "未测"} |`
+        `${statusCell(browserVerdict(dashPlaybackBrowser, id, "chrome"))} | ` +
+        `${statusCell(browserVerdict(dashPlaybackBrowser, id, "edge"))} |`
     );
   }
 
@@ -375,69 +389,77 @@ if (!dashE2e && !dashVerify && !dashPlaybackBrowser) {
   );
 }
 
-// ---------- V0.3.2-F：HLS 真实直播样本 ----------
+// ---------- V0.3.2-F / G：HLS 真实直播样本 ----------
 
-push("## 八、V0.3.2-F HLS 真实直播样本端到端", "");
+push("## 八、V0.3.2-F / G HLS 真实直播样本端到端", "");
 
 if (!liveE2e && !liveVerify && !livePlaybackBrowser) {
   push(
-    "- 三份报告均未生成（运行 `node e2e/v032f.mjs`、`live-verify.mjs`、`playback-browser.mjs`）。",
+    "- 三份报告均未生成（运行 `node e2e/v032f.mjs`、`node e2e/v032g.mjs`、`live-verify.mjs`、`playback-browser.mjs`）。",
     ""
   );
 } else {
   push(
-    "- 素材：ffmpeg 实时推送的 H.264 + AAC fMP4 HLS，滚动窗口 3 片，12 秒后 ENDLIST。",
-    "- 判定：扩展录制到 ENDLIST → 自动合并导出 → ffprobe 流属性 + 完整解码 → " +
-      "Chrome / Edge 播放（`playing` 且 `currentTime` 实际推进）。",
+    "- 素材：ffmpeg 实时推送的 H.264 + AAC HLS，滚动窗口 3 片，12 秒后 ENDLIST。" +
+      "G 阶段在 F 的 fMP4 路径之外补齐真实 MPEG-TS HLS。",
+    "- 判定：扩展录制到 ENDLIST → 自动合并导出 → 分片身份 / EXTINF 时长 / " +
+      "时间戳连续性 + ffprobe 流属性 + 完整解码 → Chrome / Edge 播放" +
+      "（`playing` 且 `currentTime` 实际推进）。",
+    "- TS 官方产物为扩展导出的 `.ts`；浏览器播放使用测试侧 stream-copy 复用的 MP4" +
+      "（Chromium 无 MPEG-TS 解复用器），不改扩展运行时。",
     "",
-    "| 样本 | 录制 / 导出 | ffprobe + 解码 | Chrome | Edge |",
+    "| 样本 | 录制 / 导出 | 完整性 / ffprobe / 解码 | Chrome | Edge |",
     "| --- | --- | --- | --- | --- |"
   );
 
-  const ids = (livePlaybackBrowser?.records ?? []).map((r) => r.id);
+  const ids = liveSampleIds();
 
   for (const id of ids) {
-    const e2eResult = (liveE2e?.results ?? []).find(
-      (r) => r.id === "F1"
-    );
-    const verifyResults = liveVerify?.results ?? [];
-    const play = livePlaybackBrowser?.records?.find(
-      (r) => r.id === id
-    );
-    const verifyOk =
-      verifyResults.length > 0 &&
-      verifyResults.every((r) => r.pass);
+    const e2eSample = liveE2eSample(id);
+    const e2eResults = e2eSample?.results ?? [];
+    const verifySample = liveVerifySample(id);
+    const verifyResults = verifySample?.results ?? [];
+    const e2eState = e2eResults.length
+      ? e2eResults.every((r) => r.pass)
+        ? "通过"
+        : "**失败**"
+      : "未测";
+    const verifyState = verifyResults.length
+      ? verifyResults.every((r) => r.pass)
+        ? "通过"
+        : "**失败**"
+      : "未测";
 
     push(
-      `| ${id} | ${e2eResult ? (e2eResult.pass ? "通过" : "**失败**") : "未测"} | ` +
-        `${verifyResults.length ? (verifyOk ? "通过" : "**失败**") : "未测"} | ` +
-        `${play?.browsers?.chrome ?? "未测"} | ` +
-        `${play?.browsers?.edge ?? "未测"} |`
+      `| ${id} | ${e2eState} | ${verifyState} | ` +
+        `${statusCell(browserVerdict(livePlaybackBrowser, id, "chrome"))} | ` +
+        `${statusCell(browserVerdict(livePlaybackBrowser, id, "edge"))} |`
     );
   }
 
   const liveFailures = [
-    ...(liveE2e?.results ?? [])
-      .filter((r) => !r.pass)
-      .map((r) => `录制 / 导出 ${r.id}`),
-    ...(liveVerify?.results ?? [])
-      .filter((r) => !r.pass)
-      .map((r) => `ffprobe / 解码 ${r.id}`),
+    ...ids.flatMap((id) =>
+      (liveE2eSample(id)?.results ?? [])
+        .filter((r) => !r.pass)
+        .map((r) => `录制 / 导出 ${id} ${r.id}`)
+    ),
+    ...ids.flatMap((id) =>
+      (liveVerifySample(id)?.results ?? [])
+        .filter((r) => !r.pass)
+        .map((r) => `完整性 / 解码 ${r.id}`)
+    ),
     ...ids.flatMap((id) =>
       ["chrome", "edge"]
-        .filter(
-          (b) =>
-            livePlaybackBrowser?.records?.find((r) => r.id === id)
-              ?.browsers?.[b] === "失败"
-        )
-        .map((b) => `${b} 播放 ${id}`)
+        .map((b) => [b, browserVerdict(livePlaybackBrowser, id, b)])
+        .filter((pair) => pair[1] === "失败" || pair[1] === "启动失败")
+        .map((pair) => `${pair[0]} 播放 ${id}（${pair[1]}）`)
     ),
   ];
 
   push(
     "",
     liveFailures.length
-      ? `失败项：${liveFailures.join("、")}`
+      ? `> **失败项：** ${liveFailures.join("、")}`
       : "- 无失败项。",
     ""
   );
@@ -469,7 +491,13 @@ console.log(
     " dash-verify=" +
     (dashVerify ? "有" : "无") +
     " dash-playback-browser=" +
-    (dashPlaybackBrowser ? "有" : "无")
+    (dashPlaybackBrowser ? "有" : "无") +
+    " live-e2e=" +
+    (liveE2e ? "有" : "无") +
+    " live-verify=" +
+    (liveVerify ? "有" : "无") +
+    " live-playback-browser=" +
+    (livePlaybackBrowser ? "有" : "无")
 );
 
 // ---------- 工具函数 ----------
@@ -493,18 +521,145 @@ function summarizePlayback(pb) {
   return `${judged.length}/${records.length} 已测`;
 }
 
-/** 浏览器自检摘要：按浏览器分别统计「通过 / 不适用」 */
+/** 浏览器自检摘要：分别统计通过 / 失败 / 不适用 / 未测 / 启动失败 */
 function summarizeBrowserPlayback(pb) {
   const records = pb?.records ?? [];
   if (records.length === 0) return "未生成";
   return (pb.browsers ?? ["chrome", "edge"])
     .map((b) => {
+      if (pb.detail?.[b]?.available === false) {
+        return `${browserName(b)} **启动失败**`;
+      }
       const verdicts = records.map((r) => r.browsers?.[b]);
       const passed = verdicts.filter((v) => v === "通过").length;
+      const failed = verdicts.filter((v) => v === "失败").length;
+      const launchFail = verdicts.filter((v) => v === "启动失败").length;
       const na = verdicts.filter((v) => v === "不适用").length;
-      return `${browserName(b)} ${passed} 通过${na ? ` / ${na} 不适用` : ""}`;
+      const untested = verdicts.filter((v) => !v || v === "未测").length;
+      const parts = [`${passed} 通过`];
+      if (failed) parts.push(`**${failed} 失败**`);
+      if (launchFail) parts.push(`**${launchFail} 启动失败**`);
+      if (na) parts.push(`${na} 不适用`);
+      if (untested) parts.push(`${untested} 未测`);
+      return `${browserName(b)} ${parts.join(" / ")}`;
     })
     .join(" · ");
+}
+
+function statusCell(value) {
+  if (!value || value === "未测") return "未测";
+  if (value === "通过") return "通过";
+  if (value === "不适用" || value === "未生成") return value;
+  if (value === "启动失败") return "**启动失败**";
+  if (value === "失败" || value === false) return "**失败**";
+  if (value === true) return "通过";
+  return value;
+}
+
+function flattenResults(report) {
+  if (!report) return null;
+  if (Array.isArray(report.samples) && report.samples.length) {
+    return report.samples.flatMap((sample) => sample.results ?? []);
+  }
+  return report.results ?? report.checks ?? null;
+}
+
+function liveSampleIds() {
+  const ids = [];
+  const add = (id) => {
+    if (id && !ids.includes(id)) ids.push(id);
+  };
+  for (const sample of liveE2e?.samples ?? []) add(sample.id);
+  for (const sample of liveVerify?.samples ?? []) add(sample.id);
+  for (const record of livePlaybackBrowser?.records ?? []) add(record.id);
+  if (ids.length === 0 && (liveE2e || liveVerify || livePlaybackBrowser)) {
+    add("live-fmp4");
+  }
+  return ids;
+}
+
+function liveE2eSample(id) {
+  if (Array.isArray(liveE2e?.samples)) {
+    return liveE2e.samples.find((sample) => sample.id === id) ?? null;
+  }
+  if (liveE2e && id === "live-fmp4") return liveE2e;
+  return null;
+}
+
+function liveVerifySample(id) {
+  if (Array.isArray(liveVerify?.samples)) {
+    return liveVerify.samples.find((sample) => sample.id === id) ?? null;
+  }
+  if (liveVerify && id === "live-fmp4") return liveVerify;
+  return null;
+}
+
+function browserVerdict(pb, id, browser) {
+  if (!pb) return "未测";
+  if (pb.detail?.[browser]?.available === false) return "启动失败";
+  const record = pb.records?.find((item) => item.id === id);
+  return record?.browsers?.[browser] || "未测";
+}
+
+function collectArchiveFailures() {
+  const items = [];
+  const add = (scope, text) => items.push(`${scope}：${text}`);
+
+  if (d3b?.checks) {
+    for (const check of d3b.checks.filter((item) => !item.pass)) {
+      add("D3-B/C", "`" + check.id + "` " + check.name);
+    }
+  }
+  if (d3d?.checks) {
+    for (const check of d3d.checks.filter((item) => !item.pass)) {
+      add("D3-D", "`" + check.id + "` " + check.name);
+    }
+  }
+
+  for (const pair of [
+    ["HLS 点播播放", playbackBrowser],
+    ["DASH 播放", dashPlaybackBrowser],
+    ["直播播放", livePlaybackBrowser],
+  ]) {
+    const name = pair[0];
+    const pb = pair[1];
+    if (!pb) continue;
+    for (const browser of pb.browsers ?? ["chrome", "edge"]) {
+      if (pb.detail?.[browser]?.available === false) {
+        const err = pb.detail[browser].launchError;
+        add(
+          name,
+          `${browserName(browser)} **启动失败**` + (err ? `（${err}）` : "")
+        );
+      }
+    }
+    for (const record of pb.records ?? []) {
+      for (const browser of pb.browsers ?? ["chrome", "edge"]) {
+        const verdict = record.browsers?.[browser];
+        if (verdict === "失败" || verdict === "启动失败") {
+          add(name, `${record.id} ${browserName(browser)} ${verdict}`);
+        }
+      }
+    }
+  }
+
+  for (const result of dashE2e?.results ?? []) {
+    if (!result.pass) add("DASH 下载 / 导出", result.id);
+  }
+  for (const result of dashVerify?.results ?? []) {
+    if (!result.pass) add("DASH ffprobe / 解码", result.id);
+  }
+  for (const sample of liveE2e?.samples ??
+    (liveE2e ? [{ id: "live-fmp4", results: liveE2e.results }] : [])) {
+    for (const result of sample.results ?? []) {
+      if (!result.pass) add("直播录制 / 导出", `${sample.id} ${result.id}`);
+    }
+  }
+  for (const result of flattenResults(liveVerify) ?? []) {
+    if (!result.pass) add("直播完整性 / 解码", result.id);
+  }
+
+  return items;
 }
 
 /** 浏览器键 → 显示名（与 playback-browser.mjs 的 channel 维度对应） */

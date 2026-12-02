@@ -22,6 +22,9 @@ e2e/media/
   e2e-recovery.mjs    异常与恢复闭环（故障注入 → 重试 / 超时 / 续传 / 重启恢复）
   playback.mjs        人工播放辅助（产物另存为真实文件名 + 待填播放记录）
   playback-browser.mjs 浏览器播放自检（Chrome / Edge 实测产物可播，可写回 playback.json）
+  live-harness.mjs    真实直播验收脚手架（ffmpeg 推流、分片采集、资源回收）
+  live-verify.mjs     直播产物完整性校验（分片身份 / EXTINF / 时间戳 / 解码）
+  server-range.mjs    测试服务器 Range / HEAD / 416 自动化
   archive.mjs         验收报告归档（汇总 reports/ 为 reports-summary.md，入库）
   manifest.json       样本清单：编码参数、媒体属性、每个文件 SHA256（入库）
   README.md           本文档
@@ -30,6 +33,23 @@ e2e/media/
   reports/            验证与测试报告（**不入库**）
   reports-summary.md  验收报告归档汇总（`archive.mjs` 生成，**入库**）
 ```
+
+## 1.1 真实 HLS 直播验收（V0.3.2-F / G）
+
+在 VOD 样本之外，直播验收用 ffmpeg 实时推送 H.264 + AAC HLS（滚动窗口 +
+`delete_segments`），经真实浏览器扩展录制到 `ENDLIST` 后自动合并导出：
+
+```powershell
+node e2e/v032f.mjs              # 真实 fMP4 HLS
+node e2e/v032g.mjs              # 真实 MPEG-TS HLS
+node e2e/media/live-verify.mjs  # 完整性 / ffprobe / 完整解码
+node e2e/media/playback-browser.mjs --json e2e/media/reports/live-playback.json --report live-playback-browser --write
+node e2e/media/server-range.mjs # 测试服务器 Range / HEAD / 416
+node e2e/media/archive.mjs
+```
+
+TS 官方产物是扩展导出的 `.ts`。Chrome / Edge 无 MPEG-TS 解复用器，浏览器播放
+验收使用 `live-verify.mjs` 测试侧 `stream-copy` 复用出的 MP4，不改扩展运行时。
 
 ## 2. 前置依赖
 

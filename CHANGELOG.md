@@ -78,6 +78,14 @@
   640×360 / 25fps / AAC 48kHz 双声道，完整解码无错误；
   Chrome / Edge 播放均通过（`currentTime` Δ≈0.96s）。
   `archive.mjs` 新增直播报告与第八节汇总。本阶段未修改扩展运行时。
+- **HLS 真实直播验收补强（V0.3.2-G）**：新增真实 MPEG-TS HLS 直播端到端
+  （`e2e/v032g.mjs`），fMP4 路径回归；`live-verify.mjs` 按分片数量 / 身份、
+  EXTINF 总时长与最终媒体时长、音视频轨道完整性、时间戳连续性验收，
+  不再只凭 `duration > 0` 判定通过。测试媒体服务器补齐 `HEAD`，
+  并增加 Range / 206 / Content-Range / 416 自动化
+  （`node e2e/media/server-range.mjs`）。归档汇总区分通过 / 失败 / 未测 /
+  不适用 / 启动失败，失败项在「失败与异常」中突出显示。
+  本阶段未修改扩展运行时。
 
 ### 修复
 
@@ -104,7 +112,7 @@
 
 ### 说明
 
-- 单测 250 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+- 单测 253 例（V0.3.2-G 新增 3 例：测试服务器 Range / HEAD；V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
   V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment；
   D 新增 3 例：PAUSE / RESUME / 终态免疫；E 新增 4 例：liveMerge）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
@@ -115,8 +123,11 @@
   暂停期间零请求、两次 503 后仍续录、浏览器重启后自动继续且旧片不重下。
   `node e2e/v032e.mjs` 3/3：停止后自动合并保存、落盘 84 B 与分片拼接一致、
   liveTasks store 中 merge / export 状态完整。
-  `node e2e/v032f.mjs` 3/3、`live-verify.mjs` 4/4、Chrome / Edge 播放 2/2；
-  真实直播产物 12.101s / 1,228,114 B，流属性与完整解码均通过。
+  `node e2e/v032f.mjs` 3/3、`node e2e/v032g.mjs` 3/3、`live-verify.mjs` 13/13、
+  Chrome / Edge 播放 4/4（fMP4 + TS remux 各 2）；
+  fMP4 产物 12.101s / 1,228,114 B，TS 产物 12.021s / 1,296,260 B，
+  分片身份、EXTINF 时长、时间戳连续性与完整解码均通过。
+  `node e2e/media/server-range.mjs` 12/12。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、
   `dash-verify`（ffprobe + 完整解码）3/3、Chrome/Edge 播放 6/6（Δ≈0.96s）。
   三组产物时长均与源一致（6.000s），双轨样本保留 H.264 + AAC 两流。

@@ -162,6 +162,10 @@ const server = http.createServer((req, res) => {
 });
 await new Promise((r) => server.listen(PORT, r));
 
+const results = {}; // { browser: { available, items: [...], records: { id: verdict } } }
+
+try {
+
 // ---------- 浏览器 ----------
 
 process.env.PLAYWRIGHT_BROWSERS_PATH ||= path.join(ROOT, ".pw-browsers");
@@ -244,8 +248,6 @@ async function testItem(page, item, index) {
   );
 }
 
-const results = {}; // { browser: { available, items: [...], records: { id: verdict } } }
-
 for (const name of browsers) {
   const channel = name === "edge" ? "msedge" : name;
   console.log(`\n--- 浏览器：${name} ---`);
@@ -254,45 +256,61 @@ for (const name of browsers) {
   try {
     browser = await chromium.launch({ headless: true, channel });
   } catch (error) {
-    console.log(`  不可用（跳过）：${String(error).split("\n")[0]}`);
-    results[name] = { available: false, channel, items: [], records: {} };
+    const launchError = String(error).split("\n")[0];
+    console.log(`  启动失败：${launchError}`);
+    results[name] = {
+      available: false,
+      channel,
+      launchError,
+      items: [],
+      records: {},
+    };
     continue;
   }
 
   const entry = { available: true, channel, items: [], records: {} };
-  const page = await browser.newPage();
 
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const r = await testItem(page, item, i);
-    const played = r.events.includes("playing");
-    const playable = played && r.advanced === true;
-    const verdict = verdictOf(item, playable);
-    entry.items.push({ ...item, played, playable, verdict, ...r });
-    console.log(
-      `  [${verdict}] ${item.id} ${item.name} ${
-        playable
-          ? `dur=${r.duration}s ${r.width}x${r.height} Δ=${r.advanceDelta}s`
-          : played
-            ? "playing 但 currentTime 未推进"
-            : r.errorMessage || r.playError || "无事件"
-      }`
-    );
+  try {
+    const page = await browser.newPage();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const r = await testItem(page, item, i);
+      const played = r.events.includes("playing");
+      const playable = played && r.advanced === true;
+      const verdict = verdictOf(item, playable);
+      entry.items.push({ ...item, played, playable, verdict, ...r });
+      console.log(
+        `  [${verdict}] ${item.id} ${item.name} ${
+          playable
+            ? `dur=${r.duration}s ${r.width}x${r.height} Δ=${r.advanceDelta}s`
+            : played
+              ? "playing 但 currentTime 未推进"
+              : r.errorMessage || r.playError || "无事件"
+        }`
+      );
+    }
+
+    await page.close();
+
+    // 按样本归并（以视频产物为准；音频与视频一致时同判）
+    for (const item of entry.items) {
+      const prev = entry.records[item.id];
+      if (!prev || item.role === "video") entry.records[item.id] = item.verdict;
+    }
+
+    results[name] = entry;
+  } finally {
+    try {
+      await browser.close();
+    } catch {
+      // ignore
+    }
   }
-
-  await page.close();
-
-  // 按样本归并（以视频产物为准；音频与视频一致时同判）
-  for (const item of entry.items) {
-    const prev = entry.records[item.id];
-    if (!prev || item.role === "video") entry.records[item.id] = item.verdict;
-  }
-
-  results[name] = entry;
-  await browser.close();
 }
-
-await new Promise((r) => server.close(r));
+} finally {
+  await new Promise((r) => server.close(r));
+}
 
 // ---------- 写出结果 ----------
 
@@ -310,7 +328,12 @@ const report = {
       audio: r.outputs?.audio?.name ?? null,
     },
     browsers: Object.fromEntries(
-      browsers.map((b) => [b, results[b]?.records?.[r.id] ?? "未测"])
+      browsers.map((b) => [
+        b,
+        results[b]?.available === false
+          ? "启动失败"
+          : results[b]?.records?.[r.id] ?? "未测",
+      ])
     ),
   })),
 };
@@ -327,7 +350,7 @@ const md = [
   `- 生成时间：${generatedAt}`,
   "- 方式：经本地 HTTP 逐个加载产物并调用 `play()`，以 `playing` 且 `currentTime` 在观测窗口内实际推进判定",
   "",
-  "> 取值：`通过` / `失败` / `不适用`（Chromium 内核不支持 MPEG-TS）。",
+  "> 取值：`通过` / `失败` / `不适用`（Chromium 内核不支持 MPEG-TS） / `未测` / `启动失败`。",
   "> 用 `--write` 可把结果合并进 `reports/playback.json` 的 `chrome` / `edge` 字段。",
   "",
   "| 样本 | 产物 | " + browsers.map((b) => b).join(" | ") + " |",
@@ -343,7 +366,7 @@ const md = [
   "",
   ...browsers.flatMap((b) => {
     const e = results[b];
-    if (!e.available) return [`### ${b}`, "", "- 不可用（未安装 / 无法启动）", ""];
+    if (!e.available) return [`### ${b}`, "", `- **启动失败**：${e.launchError || "未安装 / 无法启动"}`, ""];
     return [
       `### ${b}`,
       "",
@@ -378,7 +401,10 @@ if (write) {
   for (const r of playback.records ?? []) {
     for (const b of browsers) {
       const key = KEY[b];
-      const v = results[b]?.records?.[r.id];
+      const v =
+        results[b]?.available === false
+          ? "启动失败"
+          : results[b]?.records?.[r.id];
       if (!key || !v) continue;
       r.results[key] = v;
     }

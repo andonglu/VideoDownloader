@@ -121,15 +121,20 @@ function newestFile(dir) {
   return best;
 }
 
-const server = await startStaticServer({ root: MEDIA, port: PORT, routes });
 const { check, finish } = createChecker();
+let server;
+let context;
+try {
+server = await startStaticServer({ root: MEDIA, port: PORT, routes });
 
-const { context, extensionId } = await launchExtension({
+const launched = await launchExtension({
   dist: DIST,
   browsersPath: path.join(ROOT, ".pw-browsers"),
   channel: CHANNEL,
   downloadsPath: DOWNLOADS,
 });
+context = launched.context;
+const extensionId = launched.extensionId;
 
 const page = await context.newPage();
 await page.goto(`${BASE}${PAGE_PATH}`, { waitUntil: "load" });
@@ -308,8 +313,19 @@ fs.writeFileSync(
   "utf8"
 );
 
-await context.close();
-await closeServer(server);
+} catch (error) {
+  console.error(error);
+  check("D0", "DASH 真实样本验收执行", false, String(error));
+} finally {
+  if (context) {
+    try {
+      await context.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (server) await closeServer(server);
+}
 
 const failed = finish(path.join(REPORTS, "dash-e2e.json"));
 
