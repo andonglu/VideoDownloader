@@ -252,11 +252,15 @@ node e2e/v025d.mjs            # D2 恢复回归（D2-1 ~ D2-5）
   - 阶段拆分：A 动态播放列表识别与状态机 → B 分片增量枚举与去重 →
     C 连续下载与分片持久化 → D 暂停 / 停止 / 断流重试 / 崩溃恢复
     （核心能力，非附加）→ E 模拟直播端到端 → F 真实直播样本
-  - 进度：**A 已完成**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
+  - 进度：**A / B 已完成**。A 在解析器层接受 `PLAYLIST-TYPE:LIVE`、解析
     `EXT-X-DISCONTINUITY-SEQUENCE` 并标注分片级不连续序号；新增
     `src/services/hlsLive.ts`（16 用例）以 `vod / event / live / undetermined`
     四类与 `idle / observing / recording / stopped / failed` 状态机表达录制意图。
-    单份无标签快照诚实判为「识别中」，后续刷新再收敛。B–F 待做
+    单份无标签快照诚实判为「识别中」，后续刷新再收敛。
+    B 新增 `src/services/hlsLiveSegments.ts`（14 用例）：以
+    `(播放列表地址, 轨道键, 不连续序号, Media Sequence)` 为分片身份，
+    跨刷新只枚举新分片；同身份载荷变化记冲突、首次记录不被覆盖，
+    `removed` 只通知不删记录，索引可序列化供崩溃续录。C–F 待做
 - **V0.3.3 下载管理器完善**
 
   DASH 与直播加入后任务种类明显增多：多任务队列与优先级、

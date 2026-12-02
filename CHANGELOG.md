@@ -43,6 +43,13 @@
   四类，录制状态机为 `idle / observing / recording / stopped / failed`；
   无 ENDLIST 且无标签的单份快照诚实判为「识别中」，由后续刷新按序号前进 /
   窗口滑动收敛到 LIVE、按仅追加收敛到 EVENT。本阶段不改下载运行时与 UI。
+- **HLS 分片增量枚举与去重（V0.3.2-B）**：新增
+  `src/services/hlsLiveSegments.ts`，以
+  `(播放列表地址, 轨道键, 不连续序号, Media Sequence)` 为分片身份，
+  URI / 字节范围 / 密钥 / 初始化段只作载荷。跨刷新累计索引只返回新分片，
+  滑动窗口里离开列表的分片只通知 `removed`、不从索引删除；同身份载荷变化
+  记入 `conflicts` 并保留首次记录，不静默覆盖。索引可序列化 / 恢复，
+  为崩溃续录留接口。本阶段不改下载运行时与 UI。
 
 ### 修复
 
@@ -62,7 +69,8 @@
 
 ### 说明
 
-- 单测 228 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3）；
+- 单测 242 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+  V0.3.2-B 新增 14 例：hlsLiveSegments）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
