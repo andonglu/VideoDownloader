@@ -36,6 +36,13 @@
   缺初始化段、缺分片、remux 失败一律明确报错，不产出残缺文件。
 - DASH 合并 / 导出状态只挂内存任务，不写 IndexedDB 任务记录——避免 Offscreen
   启动时的 HLS 恢复流程把 MPD 当 M3U8 解析。
+- **HLS 动态播放列表识别与录制状态机（V0.3.2-A）**：解析器接受现实 CDN 常用的
+  `PLAYLIST-TYPE:LIVE`（其它未知值仍显式报错），新增
+  `EXT-X-DISCONTINUITY-SEQUENCE` 与分片级不连续序号——直播分片身份不能只看 URL。
+  新增 `src/services/hlsLive.ts`：播放列表分为 `vod / event / live / undetermined`
+  四类，录制状态机为 `idle / observing / recording / stopped / failed`；
+  无 ENDLIST 且无标签的单份快照诚实判为「识别中」，由后续刷新按序号前进 /
+  窗口滑动收敛到 LIVE、按仅追加收敛到 EVENT。本阶段不改下载运行时与 UI。
 
 ### 修复
 
@@ -55,7 +62,8 @@
 
 ### 说明
 
-- 单测 209 例；`node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
+- 单测 228 例（V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3）；
+  `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、
   重新合并入口、双轨复用），`node e2e/v031c.mjs` 4/4、`node e2e/v023a.mjs` 5/5、
   `node e2e/v031b.mjs` 6/6、`node e2e/v022c.mjs` 6/6 无回归。
 - 真实样本验收：`dash-generate --check` 25/25、`dash-e2e` 3/3、

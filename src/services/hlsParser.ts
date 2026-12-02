@@ -581,7 +581,9 @@ function parseMediaPlaylist(
   let version: number | undefined;
   let targetDuration: number | undefined;
   let mediaSequence = 0;
-  let playlistType: "EVENT" | "VOD" | undefined;
+  let discontinuitySequence = 0;
+  let nextDiscontinuitySequence = discontinuitySequence;
+  let playlistType: "EVENT" | "VOD" | "LIVE" | undefined;
   let endList = false;
   let independentSegments = false;
 
@@ -626,12 +628,28 @@ function parseMediaPlaylist(
       continue;
     }
 
+    if (line.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:")) {
+      discontinuitySequence = parseInteger(
+        line.slice("#EXT-X-DISCONTINUITY-SEQUENCE:".length),
+        "DISCONTINUITY-SEQUENCE",
+        0
+      );
+      nextDiscontinuitySequence = discontinuitySequence;
+      continue;
+    }
+
     if (line.startsWith("#EXT-X-PLAYLIST-TYPE:")) {
       const value = line
         .slice("#EXT-X-PLAYLIST-TYPE:".length)
         .trim();
 
-      if (value !== "EVENT" && value !== "VOD") {
+      // LIVE 不是 RFC 8216 的标准值，但现实 CDN 广泛这么写。
+      // 认它，其它未知值仍显式报错，避免把拼写错误悄悄当成直播。
+      if (
+        value !== "EVENT" &&
+        value !== "VOD" &&
+        value !== "LIVE"
+      ) {
         throw new HlsParseError(
           `无效的 PLAYLIST-TYPE：${value}`
         );
@@ -653,6 +671,7 @@ function parseMediaPlaylist(
 
     if (line === "#EXT-X-DISCONTINUITY") {
       nextDiscontinuity = true;
+      nextDiscontinuitySequence += 1;
       continue;
     }
 
@@ -768,6 +787,7 @@ function parseMediaPlaylist(
           }
         : undefined,
       discontinuity: nextDiscontinuity,
+      discontinuitySequence: nextDiscontinuitySequence,
       gap: nextGap,
       programDateTime: nextProgramDateTime,
     };
@@ -805,6 +825,7 @@ function parseMediaPlaylist(
     version,
     targetDuration,
     mediaSequence,
+    discontinuitySequence,
     playlistType,
     endList,
     independentSegments,

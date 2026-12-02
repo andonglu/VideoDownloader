@@ -321,3 +321,65 @@ describe("HLS Error Handling", () => {
     ).toThrow("播放列表 URL 必须使用 HTTP 或 HTTPS");
   });
 });
+
+describe("HLS 动态播放列表识别", () => {
+  it("解析 PLAYLIST-TYPE:LIVE 与 DISCONTINUITY-SEQUENCE", () => {
+    const content = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:12
+#EXT-X-DISCONTINUITY-SEQUENCE:7
+#EXT-X-PLAYLIST-TYPE:LIVE
+#EXTINF:4.0,
+seg12.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:4.0,
+seg13.ts
+#EXTINF:4.0,
+seg14.ts
+`;
+
+    const result = parseHlsPlaylist(
+      content,
+      "https://cdn.example.com/live/index.m3u8"
+    );
+
+    expect(result.type).toBe("media");
+    if (result.type !== "media") return;
+
+    expect(result.playlistType).toBe("LIVE");
+    expect(result.discontinuitySequence).toBe(7);
+    expect(result.endList).toBe(false);
+    expect(result.segments.map((s) => s.discontinuitySequence)).toEqual([
+      7, 8, 8,
+    ]);
+    expect(result.segments.map((s) => s.discontinuity)).toEqual([
+      false, true, false,
+    ]);
+    expect(result.segments.map((s) => s.sequence)).toEqual([
+      12, 13, 14,
+    ]);
+  });
+
+  it("缺省 DISCONTINUITY-SEQUENCE 时为 0", () => {
+    const result = parseHlsPlaylist(
+      "#EXTM3U\n#EXTINF:4,\na.ts\n",
+      "https://cdn.example.com/live/index.m3u8"
+    );
+
+    expect(result.type).toBe("media");
+    if (result.type !== "media") return;
+
+    expect(result.discontinuitySequence).toBe(0);
+    expect(result.segments[0].discontinuitySequence).toBe(0);
+  });
+
+  it("未知 PLAYLIST-TYPE 仍然报错", () => {
+    expect(() =>
+      parseHlsPlaylist(
+        "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:LIV\n#EXTINF:4,\na.ts\n",
+        "https://cdn.example.com/live/index.m3u8"
+      )
+    ).toThrow("无效的 PLAYLIST-TYPE：LIV");
+  });
+});

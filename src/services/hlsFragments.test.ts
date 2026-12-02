@@ -26,6 +26,7 @@ function segment(
     map,
     key,
     discontinuity: false,
+    discontinuitySequence: 0,
     gap: false,
   };
 }
@@ -35,6 +36,7 @@ function playlist(segments: HlsSegment[]): HlsMediaPlaylist {
     type: "media",
     url: "https://cdn.example.com/index.m3u8",
     mediaSequence: 0,
+    discontinuitySequence: 0,
     endList: true,
     independentSegments: false,
     segments,

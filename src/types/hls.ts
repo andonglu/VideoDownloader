@@ -69,6 +69,15 @@ export interface HlsSegment {
   /** 当前分片之前是否出现 DISCONTINUITY */
   discontinuity: boolean;
 
+  /**
+   * 分片所属的不连续区间序号。
+   *
+   * = EXT-X-DISCONTINUITY-SEQUENCE（窗口首分片） + 窗口内此前出现的
+   * EXT-X-DISCONTINUITY 次数。直播去重必须带上它：同一 MEDIA-SEQUENCE
+   * 在不同不连续区间里可能指向完全不同的内容。
+   */
+  discontinuitySequence: number;
+
   /** 是否为 GAP 分片 */
   gap: boolean;
 
@@ -144,7 +153,17 @@ export interface HlsMediaPlaylist {
   version?: number;
   targetDuration?: number;
   mediaSequence: number;
-  playlistType?: "EVENT" | "VOD";
+
+  /**
+   * 播放列表声明类型。
+   *
+   * RFC 8216 只定义 EVENT / VOD；LIVE 是现实 CDN 广泛使用的非标准值，
+   * 这里按原值保留，便于识别直播意图。
+   */
+  playlistType?: "EVENT" | "VOD" | "LIVE";
+
+  /** 窗口首分片的 EXT-X-DISCONTINUITY-SEQUENCE，缺省为 0 */
+  discontinuitySequence: number;
   endList: boolean;
   independentSegments: boolean;
   segments: HlsSegment[];
