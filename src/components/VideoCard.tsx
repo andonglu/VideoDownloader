@@ -23,6 +23,16 @@ import {
   describeKind,
   snapshotOf,
 } from "../services/hlsLive";
+import {
+  wrapDashTask,
+  wrapHlsTask,
+  wrapLiveTask,
+} from "../services/taskListView";
+import { normalizeErrorMessage } from "../services/taskProgress";
+import {
+  TaskProgressMeta,
+  taskProgressDataAttrs,
+} from "./TaskProgressMeta";
 
 import { pickAutoVariant } from "../services/hlsSelection";
 import {
@@ -142,7 +152,7 @@ function HlsDetails({
           HTTP 状态：{result.httpStatus ?? "未知"}
         </div>
         <div className="hls-error-text">
-          {result.error ?? "未知错误"}
+          {normalizeErrorMessage(result.error)}
         </div>
       </div>
     );
@@ -381,7 +391,7 @@ function DashDetails({
         <div className="dash-section-title">MPD 解析失败</div>
         <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
         <div className="dash-error-text">
-          {result.error ?? "未知错误"}
+          {normalizeErrorMessage(result.error)}
         </div>
       </div>
     );
@@ -671,7 +681,7 @@ function VariantPlaylist({
           <div>子播放列表获取失败</div>
           <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
           <div className="hls-error-text">
-            {result.error ?? "未知错误"}
+            {normalizeErrorMessage(result.error)}
           </div>
         </div>
       ) : result.playlist.type === "media" ? (
@@ -925,7 +935,7 @@ function audioText(task: HlsDownloadTask): string {
 
   if (audio.status === "failed") {
     return `${head} · 下载失败：${
-      audio.error ?? "未知错误"
+      normalizeErrorMessage(audio.error)
     }`;
   }
 
@@ -950,7 +960,7 @@ function audioText(task: HlsDownloadTask): string {
 
   if (exp?.status === "failed") {
     return `${head} · 保存失败：${
-      exp.error ?? "未知错误"
+      normalizeErrorMessage(exp.error)
     }`;
   }
 
@@ -1006,7 +1016,7 @@ export function HlsDownloadStatus({
         text = `${base} · 正在合并…`;
       } else if (merge?.status === "failed") {
         text = `${base} · 合并失败：${
-          merge.error ?? "未知错误"
+          normalizeErrorMessage(merge.error)
         }`;
       } else if (merge?.status !== "merged") {
         text = base;
@@ -1028,7 +1038,7 @@ export function HlsDownloadStatus({
             `${exp.integrity ? `，${exp.integrity}` : ""}）`;
         } else if (exp?.status === "failed") {
           text = `${merged} · 保存失败：${
-            exp.error ?? "未知错误"
+            normalizeErrorMessage(exp.error)
           }`;
         } else {
           text = merged;
@@ -1038,7 +1048,7 @@ export function HlsDownloadStatus({
     }
 
     default:
-      text = `下载失败：${task.error ?? "未知错误"}`;
+      text = `下载失败：${normalizeErrorMessage(task.error)}`;
   }
 
   const percent =
@@ -1061,8 +1071,10 @@ export function HlsDownloadStatus({
       data-audio-export-filename={
         task.audioExport?.filename ?? ""
       }
+      {...taskProgressDataAttrs(wrapHlsTask(task))}
     >
       <div className="hls-download-text">{text}</div>
+      <TaskProgressMeta item={wrapHlsTask(task)} />
 
       {task.audio && (
         <div className="hls-download-audio">
@@ -1133,21 +1145,21 @@ export function LiveRecordingStatus({
           ? task.merge.status === "merged"
             ? ` · 已合并（${task.merge.segmentCount ?? task.segments} 片，${task.merge.format?.toUpperCase() ?? ""}${task.merge.remuxed ? "，音视频复用" : ""}）`
             : task.merge.status === "failed"
-              ? ` · 合并失败：${task.merge.error ?? "未知错误"}`
+              ? ` · 合并失败：${normalizeErrorMessage(task.merge.error)}`
               : " · 合并中…"
           : "";
         const exp = task.export
           ? task.export.status === "saved"
             ? " · 已保存"
             : task.export.status === "failed"
-              ? ` · 保存失败：${task.export.error ?? "未知错误"}`
+              ? ` · 保存失败：${normalizeErrorMessage(task.export.error)}`
               : " · 保存中…"
           : "";
 
         return base + merge + exp;
       }
       default:
-        return `录制失败：${task.error ?? "未知错误"}`;
+        return `录制失败：${normalizeErrorMessage(task.error)}`;
     }
   })();
 
@@ -1191,8 +1203,10 @@ export function LiveRecordingStatus({
       data-live-merge={task.merge?.status ?? null}
       data-live-export={task.export?.status ?? null}
       data-live-export-filename={task.export?.filename ?? null}
+      {...taskProgressDataAttrs(wrapLiveTask(task))}
     >
       <div className="hls-download-text">{text}</div>
+      <TaskProgressMeta item={wrapLiveTask(task)} />
       {actions.length > 0 && (
         <div className="hls-download-actions">
           {actions.map((action) => (
@@ -1278,7 +1292,7 @@ export function DashDownloadStatus({
         text = `${base} · 正在合并…`;
       } else if (merge?.status === "failed") {
         text = `${base} · 合并失败：${
-          merge.error ?? "未知错误"
+          normalizeErrorMessage(merge.error)
         }`;
       } else if (merge?.status !== "merged") {
         text = base;
@@ -1301,7 +1315,7 @@ export function DashDownloadStatus({
             `${exp.integrity ? `，${exp.integrity}` : ""}）`;
         } else if (exp?.status === "failed") {
           text = `${merged} · 保存失败：${
-            exp.error ?? "未知错误"
+            normalizeErrorMessage(exp.error)
           }`;
         } else {
           text = merged;
@@ -1315,7 +1329,7 @@ export function DashDownloadStatus({
       break;
 
     default:
-      text = `下载失败：${task.error ?? "未知错误"}`;
+      text = `下载失败：${normalizeErrorMessage(task.error)}`;
   }
 
   const actions: DashDownloadAction[] =
@@ -1352,8 +1366,10 @@ export function DashDownloadStatus({
       data-dash-remuxed={task.merge?.remuxed ? "true" : ""}
       data-dash-export={task.export?.status ?? ""}
       data-dash-export-filename={task.export?.filename ?? ""}
+      {...taskProgressDataAttrs(wrapDashTask(task))}
     >
       <div className="hls-download-text">{text}</div>
+      <TaskProgressMeta item={wrapDashTask(task)} />
 
       {task.retries > 0 && (
         <div className="hls-download-retry">

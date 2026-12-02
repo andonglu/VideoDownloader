@@ -629,6 +629,8 @@ export function readGlobalListFn() {
           liveStatus: live?.getAttribute("data-live-status") ?? null,
           taskStatus: hls?.getAttribute("data-task-status") ?? null,
           dashStatus: dash?.getAttribute("data-dash-status") ?? null,
+          rate: (live ?? hls ?? dash)?.getAttribute("data-task-rate") ?? null,
+          eta: (live ?? hls ?? dash)?.getAttribute("data-task-eta") ?? null,
           kindLabel: (
             el.querySelector(".download-task-kind")?.textContent ?? ""
           ).trim(),
@@ -662,7 +664,11 @@ export function readCardFn() {
       merge: status?.getAttribute("data-live-merge") ?? null,
       export: status?.getAttribute("data-live-export") ?? null,
       segments: Number(status?.getAttribute("data-live-segments") ?? 0),
+      bytes: Number(status?.getAttribute("data-live-bytes") ?? 0),
+      rate: status?.getAttribute("data-task-rate") ?? null,
+      eta: status?.getAttribute("data-task-eta") ?? null,
       text: status?.querySelector(".hls-download-text")?.textContent ?? "",
+      meta: status?.querySelector(".task-progress-meta")?.textContent ?? "",
     };
   };
 }
@@ -798,6 +804,87 @@ export async function runLiveRecording({
       .then(() => true)
       .catch(() => false);
 
+    let liveRate = null;
+    if (checks.liveRate) {
+      const readRate = () => {
+        const cards = [...document.querySelectorAll(".video-card")];
+        const card = cards.find((item) =>
+          item
+            .querySelector(".video-url")
+            ?.textContent?.includes("/stream.m3u8")
+        );
+        const status = card?.querySelector("[data-live-status]");
+        const listRow = [...document.querySelectorAll(".download-task")].find(
+          (el) => el.getAttribute("data-task-kind") === "hls-live"
+        );
+        const listStatus = listRow?.querySelector("[data-live-status]");
+        const rateHost = status ?? listStatus;
+        return {
+          cardStatus: status?.getAttribute("data-live-status") ?? null,
+          listStatus: listStatus?.getAttribute("data-live-status") ?? null,
+          segments: Number(
+            (status ?? listStatus)?.getAttribute("data-live-segments") ?? 0
+          ),
+          bytes: Number(
+            (status ?? listStatus)?.getAttribute("data-live-bytes") ?? 0
+          ),
+          rate: rateHost?.getAttribute("data-task-rate") ?? null,
+          eta: rateHost?.getAttribute("data-task-eta") ?? null,
+          text: (rateHost?.textContent ?? "").replace(/\s+/g, " ").trim(),
+          meta:
+            rateHost?.querySelector(".task-progress-meta")?.textContent ?? "",
+        };
+      };
+
+      try {
+        await popup.waitForFunction(
+          () => {
+            const cards = [...document.querySelectorAll(".video-card")];
+            const card = cards.find((item) =>
+              item
+                .querySelector(".video-url")
+                ?.textContent?.includes("/stream.m3u8")
+            );
+            const status = card?.querySelector("[data-live-status]");
+            const listRow = [
+              ...document.querySelectorAll(".download-task"),
+            ].find((el) => el.getAttribute("data-task-kind") === "hls-live");
+            const listStatus = listRow?.querySelector("[data-live-status]");
+            const recording =
+              status?.getAttribute("data-live-status") === "recording" ||
+              listStatus?.getAttribute("data-live-status") === "recording";
+            const rate =
+              status?.getAttribute("data-task-rate") ||
+              listStatus?.getAttribute("data-task-rate");
+            const eta =
+              status?.getAttribute("data-task-eta") ||
+              listStatus?.getAttribute("data-task-eta");
+            return Boolean(recording && rate && Number(rate) > 0 && !eta);
+          },
+          { timeout: 30_000 }
+        );
+        liveRate = await popup.evaluate(readRate);
+      } catch {
+        liveRate = await popup.evaluate(readRate).catch(() => null);
+      }
+
+      const rateText = `${liveRate?.text ?? ""} ${liveRate?.meta ?? ""}`;
+      const rateOk = Boolean(
+        liveRate &&
+          (liveRate.cardStatus === "recording" ||
+            liveRate.listStatus === "recording") &&
+          Number(liveRate.rate) > 0 &&
+          !liveRate.eta &&
+          !rateText.includes("剩余")
+      );
+      check(
+        checks.liveRate.id,
+        checks.liveRate.name,
+        rateOk,
+        JSON.stringify(liveRate)
+      );
+    }
+
     saved = await popup
       .waitForFunction(
         () => {
@@ -862,7 +949,9 @@ export async function runLiveRecording({
           liveRow.id &&
           liveRow.liveStatus &&
           liveRow.kindLabel === "直播" &&
-          !String(liveRow.text).includes("下载中")
+          !String(liveRow.text).includes("下载中") &&
+          !String(liveRow.text).includes("剩余") &&
+          !liveRow.eta
       );
       check(
         checks.globalList.id,

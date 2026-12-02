@@ -30,6 +30,10 @@ const failed = await runLiveRecording({
       id: "F2",
       name: "源流是真实 fMP4 HLS 且以 ENDLIST 正常收尾",
     },
+    liveRate: {
+      id: "F5",
+      name: "录制中可见速率且不显示剩余时间",
+    },
     globalList: {
       id: "F4",
       name: "全局任务列表可见本次直播录制（含引擎标记与 data-live-status）",

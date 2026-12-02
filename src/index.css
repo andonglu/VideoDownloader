@@ -740,6 +740,13 @@ body {
   word-break: break-all;
 }
 
+.task-progress-meta {
+  margin-top: 3px;
+  color: #57606a;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .hls-download[data-task-status="failed"] .hls-download-text {
   color: #b42318;
 }
