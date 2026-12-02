@@ -1,0 +1,724 @@
+/**
+ * V0.3.3-F3：通过 Offscreen 真实合并 / 导出 / 删除入口验证任务锁。
+ *
+ * 直接向已注册的消息监听器发送 OFFSCREEN_* 消息（与 Background 相同入口），
+ * IndexedDB 使用真实 hlsStorage（fake-indexeddb），只 mock chrome.runtime
+ * 与 fetch / 下载回包，从而注入导出延迟或失败。
+ */
+import "fake-indexeddb/auto";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { DashDownloadTask } from "./types/dash";
+import type {
+  HlsDownloadTask,
+  StoredHlsSegment,
+  StoredHlsSegmentType,
+} from "./types/download";
+import type { LiveRecordingTask } from "./types/live";
+import type { StoredLiveTask } from "./types/liveStorage";
+import { canReexportUnifiedTask } from "./services/taskHistory";
+import {
+  wrapDashTask,
+  wrapHlsTask,
+  wrapLiveTask,
+} from "./services/taskListView";
+import { createRecordingState } from "./services/hlsLive";
+import {
+  identityKey,
+  type HlsLiveSegmentRecord,
+} from "./services/hlsLiveSegments";
+import type { HlsSegment } from "./types/hls";
+
+interface SentMessage {
+  type?: string;
+  task?: HlsDownloadTask | DashDownloadTask | LiveRecordingTask;
+}
+
+type MessageListener = (
+  message: unknown,
+  sender: unknown,
+  sendResponse: (response?: unknown) => void
+) => boolean | void;
+
+const env = vi.hoisted(() => {
+  const listeners: MessageListener[] = [];
+  const sent: SentMessage[] = [];
+  const gates = {
+    exportResult: { ok: true } as { ok: boolean; error?: string },
+    exportDelayMs: 0,
+    mergeDelayMs: 0,
+    deleteDelayMs: 0,
+    deleteRunThrow: false,
+  };
+
+  const sendMessage = vi.fn(async (message: unknown) => {
+    sent.push(message as SentMessage);
+    const type = (message as { type?: string }).type;
+    if (type === "EXPORT_MERGED_BLOB") {
+      if (gates.exportDelayMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, gates.exportDelayMs)
+        );
+      }
+      return { ...gates.exportResult };
+    }
+    return undefined;
+  });
+
+  const chromeMock = {
+    runtime: {
+      sendMessage,
+      onMessage: {
+        addListener: (listener: MessageListener) => {
+          listeners.push(listener);
+        },
+      },
+    },
+  };
+
+  (globalThis as unknown as { chrome: unknown }).chrome = chromeMock;
+
+  return { listeners, sent, sendMessage, gates };
+});
+
+vi.mock("./services/taskIoLock", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./services/taskIoLock")>();
+  const lock = actual.createTaskIoLock();
+  const originalRun = lock.run.bind(lock);
+
+  lock.run = (taskId, next, fn) => {
+    if (env.gates.deleteRunThrow && next === "delete") {
+      return originalRun(taskId, next, async () => {
+        throw new Error("simulated delete crash");
+      });
+    }
+
+    if (env.gates.mergeDelayMs > 0 && next === "merge-export") {
+      return originalRun(taskId, next, async () => {
+        await new Promise((resolve) =>
+          setTimeout(resolve, env.gates.mergeDelayMs)
+        );
+        return fn();
+      });
+    }
+
+    if (env.gates.deleteDelayMs > 0 && next === "delete") {
+      return originalRun(taskId, next, async () => {
+        await new Promise((resolve) =>
+          setTimeout(resolve, env.gates.deleteDelayMs)
+        );
+        return fn();
+      });
+    }
+
+    return originalRun(taskId, next, fn);
+  };
+
+  return { ...actual, defaultTaskIoLock: lock };
+});
+
+import "./offscreen";
+import {
+  closeHlsStorage,
+  putLiveTask,
+  putTask,
+  saveSegments,
+} from "./services/hlsStorage";
+
+const BASE = "https://cdn.test";
+const SEGMENT_BYTES = 64;
+
+function tsBytes(size: number) {
+  const bytes = new Uint8Array(size).fill(0x99);
+  bytes[0] = 0x47;
+  return bytes;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function listener(): MessageListener {
+  expect(env.listeners.length).toBeGreaterThan(0);
+  return env.listeners[0];
+}
+
+function send(message: unknown): Promise<unknown> {
+  return new Promise((resolve) => {
+    const handled = listener()(message, {}, (response) => resolve(response));
+    if (!handled) resolve(undefined);
+  });
+}
+
+function resetGates(): void {
+  env.gates.exportResult = { ok: true };
+  env.gates.exportDelayMs = 0;
+  env.gates.mergeDelayMs = 0;
+  env.gates.deleteDelayMs = 0;
+  env.gates.deleteRunThrow = false;
+}
+
+function hlsRecord(
+  taskId: string,
+  patch: Partial<Parameters<typeof putTask>[0]> = {}
+) {
+  return {
+    taskId,
+    tabId: 5,
+    sourceUrl: `${BASE}/video.m3u8`,
+    variantUri: null,
+    playlistUrl: `${BASE}/video.m3u8`,
+    status: "completed" as const,
+    format: "ts" as const,
+    totalSegments: 1,
+    completedSegments: 1,
+    totalBytes: SEGMENT_BYTES,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    plan: { segments: [{ uri: `${BASE}/s0.ts` }] },
+    ...patch,
+  };
+}
+
+function hlsSegment(
+  taskId: string,
+  type: StoredHlsSegmentType,
+  index: number,
+  uri: string,
+  size = SEGMENT_BYTES
+): StoredHlsSegment {
+  return {
+    taskId,
+    type,
+    index,
+    uri,
+    blob: new Blob([tsBytes(size)]),
+    size,
+    downloadedAt: Date.now(),
+  };
+}
+
+async function seedHls(taskId: string): Promise<void> {
+  await putTask(hlsRecord(taskId));
+  await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
+  await send({ type: "OFFSCREEN_SYNC_TASKS" });
+  env.sent.length = 0;
+}
+
+function lastHls(taskId: string): HlsDownloadTask | undefined {
+  return env.sent
+    .filter(
+      (message) =>
+        message.type === "HLS_DOWNLOAD_UPDATED" &&
+        message.task?.id === taskId
+    )
+    .map((message) => message.task as HlsDownloadTask)
+    .at(-1);
+}
+
+function lastDash(taskId: string): DashDownloadTask | undefined {
+  return env.sent
+    .filter(
+      (message) =>
+        message.type === "DASH_DOWNLOAD_UPDATED" &&
+        message.task?.id === taskId
+    )
+    .map((message) => message.task as DashDownloadTask)
+    .at(-1);
+}
+
+function lastLive(taskId: string): LiveRecordingTask | undefined {
+  return env.sent
+    .filter(
+      (message) =>
+        message.type === "LIVE_RECORDING_UPDATED" &&
+        message.task?.id === taskId
+    )
+    .map((message) => message.task as LiveRecordingTask)
+    .at(-1);
+}
+
+async function waitUntil(
+  predicate: () => boolean,
+  timeoutMs = 4_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  throw new Error(`条件在 ${timeoutMs} ms 内未满足`);
+}
+
+// ---------- DASH 最小夹具（与 dashMerge.test.ts 同类 ISO BMFF 结构） ----------
+
+function writeU32(bytes: Uint8Array, offset: number, value: number): void {
+  bytes[offset] = (value >>> 24) & 0xff;
+  bytes[offset + 1] = (value >>> 16) & 0xff;
+  bytes[offset + 2] = (value >>> 8) & 0xff;
+  bytes[offset + 3] = value & 0xff;
+}
+
+function u32(value: number): Uint8Array {
+  const out = new Uint8Array(4);
+  writeU32(out, 0, value);
+  return out;
+}
+
+function str(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+function concat(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function box(type: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + payload.length);
+  writeU32(out, 0, out.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(payload, 8);
+  return out;
+}
+
+function ftyp(): Uint8Array {
+  return box("ftyp", concat([str("iso5"), u32(512), str("iso5"), str("iso6")]));
+}
+
+function mvhd(nextTrackId: number): Uint8Array {
+  const payload = new Uint8Array(100);
+  writeU32(payload, 12, 1000);
+  writeU32(payload, 96, nextTrackId);
+  return box("mvhd", payload);
+}
+
+function trak(trackId: number, marker: string): Uint8Array {
+  const tkhd = new Uint8Array(84);
+  writeU32(tkhd, 12, trackId);
+  return box("trak", concat([box("tkhd", tkhd), box("mdia", str(marker))]));
+}
+
+function mvex(trackId: number): Uint8Array {
+  const trex = new Uint8Array(24);
+  writeU32(trex, 4, trackId);
+  return box("mvex", box("trex", trex));
+}
+
+function initSegment(marker: string): Uint8Array<ArrayBuffer> {
+  return concat([
+    ftyp(),
+    box("moov", concat([mvhd(2), trak(1, marker), mvex(1)])),
+  ]);
+}
+
+function mediaSegment(marker: string): Uint8Array<ArrayBuffer> {
+  const tfhd = new Uint8Array(8);
+  writeU32(tfhd, 4, 1);
+  const mfhd = new Uint8Array(8);
+  writeU32(mfhd, 4, 1);
+  return concat([
+    box(
+      "moof",
+      concat([
+        box("mfhd", mfhd),
+        box("traf", concat([box("tfhd", tfhd), box("trun", str("r"))])),
+      ])
+    ),
+    box("mdat", str(marker)),
+  ]);
+}
+
+const MINI_MPD = `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT1S" minBufferTime="PT1S">
+  <Period id="0" duration="PT1S">
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <Representation id="v" bandwidth="1000" width="16" height="16" codecs="avc1.42E01E">
+        <BaseURL>${BASE}/dash/</BaseURL>
+        <SegmentList timescale="1000" duration="1000">
+          <Initialization sourceURL="init.mp4"/>
+          <SegmentURL media="seg-0.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+function installDashFetch(): void {
+  const init = initSegment("v");
+  const media = mediaSegment("m0");
+  (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(
+    async (input: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.includes("manifest.mpd")) {
+        return new Response(MINI_MPD, { status: 200 });
+      }
+      if (url.includes("init.mp4")) {
+        return new Response(new Blob([init]), { status: 200 });
+      }
+      return new Response(new Blob([media]), { status: 200 });
+    }
+  );
+}
+
+async function seedDash(taskId: string): Promise<void> {
+  installDashFetch();
+  env.gates.exportResult = { ok: true };
+  env.gates.exportDelayMs = 0;
+  send({
+    type: "OFFSCREEN_START_DASH_TASK",
+    taskId,
+    tabId: 5,
+    sourceUrl: `${BASE}/dash/manifest.mpd`,
+  });
+  await waitUntil(() => lastDash(taskId)?.status === "completed");
+  await waitUntil(
+    () =>
+      lastDash(taskId)?.merge?.status === "merged" &&
+      (lastDash(taskId)?.export?.status === "saved" ||
+        lastDash(taskId)?.export?.status === "failed")
+  );
+  env.sent.length = 0;
+}
+
+function liveIdentity(sequence: number) {
+  return {
+    playlistUrl: `${BASE}/live.m3u8`,
+    trackKey: "",
+    discontinuitySequence: 0,
+    mediaSequence: sequence,
+  };
+}
+
+function liveRecordItem(sequence: number): HlsLiveSegmentRecord {
+  const identity = liveIdentity(sequence);
+  const segment: HlsSegment = {
+    sequence,
+    duration: 1,
+    title: "",
+    uri: `${BASE}/live-seg-${sequence}.ts`,
+    discontinuity: false,
+    discontinuitySequence: 0,
+    gap: false,
+  };
+  return {
+    identity,
+    segment,
+    fragment: { uri: segment.uri },
+    uri: segment.uri,
+    firstSeenAt: 0,
+  };
+}
+
+async function seedLive(taskId: string): Promise<void> {
+  const records = [liveRecordItem(0), liveRecordItem(1)];
+  await saveSegments(
+    records.map((item) => ({
+      taskId,
+      type: "media" as const,
+      index: identityKey(item.identity),
+      identityKey: identityKey(item.identity),
+      uri: item.uri,
+      blob: new Blob([tsBytes(SEGMENT_BYTES)]),
+      size: SEGMENT_BYTES,
+      downloadedAt: Date.now(),
+    }))
+  );
+
+  const stored: StoredLiveTask = {
+    taskId,
+    tabId: 5,
+    sourceUrl: `${BASE}/live.m3u8`,
+    playlistUrl: `${BASE}/live.m3u8`,
+    variantUri: null,
+    status: "stopped",
+    kind: "live",
+    recording: createRecordingState(),
+    video: {
+      label: "视频",
+      playlistUrl: `${BASE}/live.m3u8`,
+      trackKey: "",
+      initType: "init",
+      mediaType: "media",
+      index: {
+        version: 1,
+        trackKey: "",
+        updatedAt: 0,
+        records,
+      },
+      segments: records.length,
+      bytes: SEGMENT_BYTES * records.length,
+    },
+    segments: records.length,
+    audioSegments: 0,
+    bytes: SEGMENT_BYTES * records.length,
+    lastMediaSequence: 1,
+    refreshes: 1,
+    retries: 0,
+    hasAudio: false,
+    stopReason: "user",
+    startedAt: 1,
+    updatedAt: 2,
+  };
+
+  await putLiveTask(stored);
+  await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+  env.sent.length = 0;
+}
+
+beforeEach(async () => {
+  env.sent.length = 0;
+  env.sendMessage.mockClear();
+  resetGates();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  await send({ type: "OFFSCREEN_SYNC_TASKS" });
+  await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+  env.sent.length = 0;
+});
+
+afterEach(async () => {
+  resetGates();
+  vi.restoreAllMocks();
+  await closeHlsStorage();
+});
+
+describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
+  it("两个 HLS 合并请求同时到达时只执行一个", async () => {
+    const taskId = "f3-hls-merge";
+    await seedHls(taskId);
+    env.gates.exportDelayMs = 80;
+
+    const [first, second] = await Promise.all([
+      send({ type: "OFFSCREEN_MERGE_TASK", taskId }),
+      send({ type: "OFFSCREEN_MERGE_TASK", taskId }),
+    ]);
+
+    const results = [first, second] as { ok?: boolean; error?: string }[];
+    const ok = results.filter((item) => item?.ok === true);
+    const rejected = results.filter(
+      (item) => item?.ok === false && item?.error === "任务正在合并或导出"
+    );
+    expect(ok).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+  });
+
+  it("两个 DASH 合并请求同时到达时只执行一个", async () => {
+    const taskId = "f3-dash-merge";
+    await seedDash(taskId);
+    env.gates.exportDelayMs = 80;
+
+    const [first, second] = await Promise.all([
+      send({ type: "OFFSCREEN_MERGE_DASH_TASK", taskId }),
+      send({ type: "OFFSCREEN_MERGE_DASH_TASK", taskId }),
+    ]);
+
+    const results = [first, second] as { ok?: boolean; error?: string }[];
+    const ok = results.filter((item) => item?.ok === true);
+    const rejected = results.filter(
+      (item) => item?.ok === false && item?.error === "任务正在合并或导出"
+    );
+    expect(ok).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+  });
+
+  it("两个 Live 合并请求同时到达时只执行一个", async () => {
+    const taskId = "f3-live-merge";
+    await seedLive(taskId);
+    env.gates.exportDelayMs = 80;
+
+    const [first, second] = await Promise.all([
+      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId }),
+      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId }),
+    ]);
+
+    const results = [first, second] as { ok?: boolean; error?: string }[];
+    const ok = results.filter((item) => item?.ok === true);
+    const rejected = results.filter(
+      (item) => item?.ok === false && item?.error === "任务正在合并或导出"
+    );
+    expect(ok).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+  });
+
+  it("合并期间请求删除必须被拒绝", async () => {
+    const taskId = "f3-del-during-merge";
+    await seedHls(taskId);
+    env.gates.mergeDelayMs = 80;
+
+    const merging = send({ type: "OFFSCREEN_MERGE_TASK", taskId });
+    await delay(15);
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(deleted).toEqual({
+      ok: false,
+      error: "任务正在保存或合并，不能删除",
+    });
+    expect(await merging).toEqual({ ok: true });
+    expect(lastHls(taskId)?.merge?.status).toBe("merged");
+  });
+
+  it("导出期间请求删除必须被拒绝", async () => {
+    const taskId = "f3-del-during-export";
+    await seedHls(taskId);
+    env.gates.exportResult = { ok: true };
+    await send({ type: "OFFSCREEN_MERGE_TASK", taskId });
+    expect(lastHls(taskId)?.export?.status).toBe("saved");
+
+    env.gates.exportDelayMs = 80;
+    const exporting = send({ type: "OFFSCREEN_EXPORT_TASK", taskId });
+    await delay(15);
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(deleted).toEqual({
+      ok: false,
+      error: "任务正在保存或合并，不能删除",
+    });
+    expect(await exporting).toEqual({ ok: true });
+    expect(lastHls(taskId)?.id).toBe(taskId);
+  });
+
+  it("删除期间请求导出必须被拒绝", async () => {
+    const taskId = "f3-export-during-delete";
+    await seedHls(taskId);
+    await send({ type: "OFFSCREEN_MERGE_TASK", taskId });
+
+    env.gates.deleteDelayMs = 80;
+    const deleting = send({ type: "OFFSCREEN_DELETE_TASK", taskId });
+    await delay(15);
+    const exported = (await send({
+      type: "OFFSCREEN_EXPORT_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(exported).toEqual({
+      ok: false,
+      error: "任务正在删除，不能合并或导出",
+    });
+    expect(await deleting).toEqual({ ok: true });
+  });
+
+  it("HLS 自动导出失败时合并入口返回失败，保留产物且允许重新导出", async () => {
+    const taskId = "f3-hls-export-fail";
+    await seedHls(taskId);
+    env.gates.exportResult = {
+      ok: false,
+      error: "模拟浏览器下载失败",
+    };
+
+    const result = (await send({
+      type: "OFFSCREEN_MERGE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result).toEqual({
+      ok: false,
+      error: "模拟浏览器下载失败",
+    });
+
+    const task = lastHls(taskId);
+    expect(task?.merge?.status).toBe("merged");
+    expect(task?.export?.status).toBe("failed");
+    expect(canReexportUnifiedTask(wrapHlsTask(task!))).toBe(true);
+
+    env.gates.exportResult = { ok: true };
+    const retried = (await send({
+      type: "OFFSCREEN_EXPORT_TASK",
+      taskId,
+    })) as { ok?: boolean };
+    expect(retried?.ok).toBe(true);
+    expect(lastHls(taskId)?.export?.status).toBe("saved");
+  });
+
+  it("DASH 自动导出失败时合并入口返回失败，保留产物且允许重新导出", async () => {
+    const taskId = "f3-dash-export-fail";
+    await seedDash(taskId);
+    env.gates.exportResult = {
+      ok: false,
+      error: "模拟浏览器下载失败",
+    };
+
+    const result = (await send({
+      type: "OFFSCREEN_MERGE_DASH_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result).toEqual({
+      ok: false,
+      error: "模拟浏览器下载失败",
+    });
+
+    const task = lastDash(taskId);
+    expect(task?.merge?.status).toBe("merged");
+    expect(task?.export?.status).toBe("failed");
+    expect(canReexportUnifiedTask(wrapDashTask(task!))).toBe(true);
+
+    env.gates.exportResult = { ok: true };
+    const retried = (await send({
+      type: "OFFSCREEN_EXPORT_DASH_TASK",
+      taskId,
+    })) as { ok?: boolean };
+    expect(retried?.ok).toBe(true);
+    expect(lastDash(taskId)?.export?.status).toBe("saved");
+  });
+
+  it("Live 自动导出失败时合并入口返回失败，保留产物且允许重新导出", async () => {
+    const taskId = "f3-live-export-fail";
+    await seedLive(taskId);
+    env.gates.exportResult = {
+      ok: false,
+      error: "模拟浏览器下载失败",
+    };
+
+    const result = (await send({
+      type: "OFFSCREEN_MERGE_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result).toEqual({
+      ok: false,
+      error: "模拟浏览器下载失败",
+    });
+
+    const task = lastLive(taskId);
+    expect(task?.merge?.status).toBe("merged");
+    expect(task?.export?.status).toBe("failed");
+    expect(canReexportUnifiedTask(wrapLiveTask(task!))).toBe(true);
+
+    env.gates.exportResult = { ok: true };
+    const retried = (await send({
+      type: "OFFSCREEN_EXPORT_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean };
+    expect(retried?.ok).toBe(true);
+    expect(lastLive(taskId)?.export?.status).toBe("saved");
+  });
+
+  it("删除函数拒绝时仍通过 sendResponse 返回失败，不会挂起", async () => {
+    const taskId = "f3-delete-crash";
+    await seedHls(taskId);
+    env.gates.deleteRunThrow = true;
+
+    const result = (await Promise.race([
+      send({ type: "OFFSCREEN_DELETE_TASK", taskId }),
+      delay(1000).then(() => ({ timedOut: true })),
+    ])) as { ok?: boolean; error?: string; timedOut?: boolean };
+
+    expect(result.timedOut).toBeUndefined();
+    expect(result.ok).toBe(false);
+    expect(String(result.error)).toContain("simulated delete crash");
+  });
+});

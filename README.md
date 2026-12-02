@@ -89,3 +89,18 @@
 - 「重新导出」和「重试保存」都不会重新下载分片。
 - 本扩展不会绕过 DRM 或网站的访问控制。
 - HLS 支持常见的整段 AES-128 加密，以及 SAMPLE-AES-CTR（CENC）。Apple SAMPLE-AES（cbcs）暂不支持。
+
+
+## 开发与测试
+
+在项目目录执行：
+
+```
+npm install
+npm run build
+npm run typecheck
+npm test
+npm run verify
+```
+
+`npm run verify` 会依次执行类型检查、单元测试和构建。加载扩展请使用构建得到的 `dist` 目录，方法见上文「安装」。

@@ -1519,10 +1519,14 @@ async function mergeTask(taskId: string): Promise<{
 }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const result = await mergeTaskCore(taskId);
-    if (result.ok) {
-      await exportTaskCore(taskId);
+    if (!result.ok) {
+      return result;
     }
-    return result;
+    const exportResult = await exportTaskCore(taskId);
+    if (!exportResult.ok) {
+      return exportResult;
+    }
+    return { ok: true };
   });
 }
 
@@ -2275,10 +2279,14 @@ async function mergeDashTask(
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const result = await mergeDashTaskCore(taskId);
-    if (result.ok) {
-      await exportDashTaskCore(taskId);
+    if (!result.ok) {
+      return result;
     }
-    return result;
+    const exportResult = await exportDashTaskCore(taskId);
+    if (!exportResult.ok) {
+      return exportResult;
+    }
+    return { ok: true };
   });
 }
 
@@ -3415,10 +3423,14 @@ async function mergeLiveTask(
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const result = await mergeLiveTaskCore(taskId);
-    if (result.ok) {
-      await exportLiveTaskCore(taskId);
+    if (!result.ok) {
+      return result;
     }
-    return result;
+    const exportResult = await exportLiveTaskCore(taskId);
+    if (!exportResult.ok) {
+      return exportResult;
+    }
+    return { ok: true };
   });
 }
 
@@ -3850,7 +3862,13 @@ chrome.runtime.onMessage.addListener(
       void restoreTasks()
         .catch(() => {})
         .then(() => deleteHlsHistory(String(message.taskId)))
-        .then(sendResponse);
+        .then(sendResponse)
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
 
       return true;
     }
@@ -3859,15 +3877,26 @@ chrome.runtime.onMessage.addListener(
       void restoreLiveTasks()
         .catch(() => {})
         .then(() => deleteLiveHistory(String(message.taskId)))
-        .then(sendResponse);
+        .then(sendResponse)
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
 
       return true;
     }
 
     if (message?.type === "OFFSCREEN_DELETE_DASH_TASK") {
-      void deleteDashHistory(String(message.taskId)).then(
-        sendResponse
-      );
+      void deleteDashHistory(String(message.taskId))
+        .then(sendResponse)
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
 
       return true;
     }

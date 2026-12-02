@@ -161,6 +161,7 @@ async function installDownloadHook(context, delayMs) {
     }
     g.__vdDownloadCalls = 0;
     g.__vdDownloadFilenames = [];
+    g.__vdDownloadHookInstalled = true;
     chrome.downloads.download = (options, callback) => {
       g.__vdDownloadCalls += 1;
       g.__vdDownloadFilenames.push(options?.filename ?? "");
@@ -192,6 +193,14 @@ async function readDownloadHook(context) {
     calls: globalThis.__vdDownloadCalls ?? 0,
     filenames: [...(globalThis.__vdDownloadFilenames ?? [])],
   }));
+}
+
+async function isHookInstalled(context) {
+  const worker = context.serviceWorkers()[0];
+  if (!worker) return false;
+  return worker.evaluate(
+    () => globalThis.__vdDownloadHookInstalled === true
+  );
 }
 
 async function resetDownloadHook(context) {
@@ -283,6 +292,16 @@ try {
   );
 
   await installDownloadHook(session.context, DOWNLOAD_DELAY_MS);
+  const hookInstalled = await isHookInstalled(session.context);
+  if (!hookInstalled) {
+    check(
+      "F1",
+      "连续点击两次「重新导出」只产生 1 个新下载文件",
+      false,
+      "chrome.downloads 钩子未安装，并发结果无效"
+    );
+    throw new Error("download hook missing");
+  }
 
   const doubleClick = await popup.evaluate(doubleClickReexportFn, FRAG);
   const midHook = await readDownloadHook(session.context);
@@ -303,12 +322,15 @@ try {
   check(
     "F1",
     "连续点击两次「重新导出」只产生 1 个新下载文件",
-    doubleClick.first === "clicked" &&
+    hookInstalled &&
+      doubleClick.first === "clicked" &&
+      doubleClick.second === "clicked" &&
       reSaved &&
       newFromClick.length === 1 &&
       clickHook.calls === 1 &&
       midFiles.length === afterAuto.length,
     JSON.stringify({
+      hookInstalled,
       doubleClick,
       midHook,
       midCard,
@@ -357,7 +379,8 @@ try {
   check(
     "F2",
     "两个独立导出请求同时到达时只执行一次，第二次被拒绝",
-    Boolean(taskId) &&
+    hookInstalled &&
+      Boolean(taskId) &&
       okCount === 1 &&
       rejected.length === 1 &&
       msgSaved &&

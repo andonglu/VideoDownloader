@@ -47,7 +47,7 @@ const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const sent: SentMessage[] = [];
 
-  const sendMessage = vi.fn(async (message: unknown) => {
+  const sendMessage = vi.fn(async (message: unknown): Promise<unknown> => {
     sent.push(message as SentMessage);
     // 默认「无接收者」：导出会据此判定保存失败，正好用于覆盖重试路径
     return undefined;
@@ -212,6 +212,26 @@ async function flush(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+
+/** 合并入口在自动导出成功后才返回 ok；这两个用例只关心合并本身 */
+async function withSuccessfulExport<T>(fn: () => Promise<T>): Promise<T> {
+  env.sendMessage.mockImplementation(async (message: unknown) => {
+    env.sent.push(message as SentMessage);
+    if ((message as { type?: string }).type === "EXPORT_MERGED_BLOB") {
+      return { ok: true };
+    }
+    return undefined;
+  });
+  try {
+    return await fn();
+  } finally {
+    env.sendMessage.mockImplementation(async (message: unknown) => {
+      env.sent.push(message as SentMessage);
+      return undefined;
+    });
+  }
+}
+
 beforeEach(async () => {
   env.sent.length = 0;
   fetched = [];
@@ -284,10 +304,12 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
     // 任务误判为「任务不存在」。
     void syncTasks();
 
-    const response = (await send({
-      type: "OFFSCREEN_MERGE_TASK",
-      taskId,
-    })) as { ok?: boolean } | undefined;
+    const response = (await withSuccessfulExport(() =>
+      send({
+        type: "OFFSCREEN_MERGE_TASK",
+        taskId,
+      })
+    )) as { ok?: boolean } | undefined;
 
     expect(response?.ok).toBe(true);
     expect(fetched).toHaveLength(0);
@@ -347,10 +369,12 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
 
     await syncTasks();
 
-    const response = (await send({
-      type: "OFFSCREEN_MERGE_TASK",
-      taskId,
-    })) as { ok?: boolean } | undefined;
+    const response = (await withSuccessfulExport(() =>
+      send({
+        type: "OFFSCREEN_MERGE_TASK",
+        taskId,
+      })
+    )) as { ok?: boolean } | undefined;
 
     await flush();
 
