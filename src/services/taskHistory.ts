@@ -67,3 +67,20 @@ export function reexportActionLabel(
   if (exp === "failed" || audioExp === "failed") return "重试保存";
   return "重新导出";
 }
+
+/**
+ * 按任务 ID 从 Popup 的 sourceUrl Map 中移除条目。
+ * 不能按 URL 删，否则同地址的另一条任务会被误删。
+ */
+export function removeTaskById<T extends { id: string }>(
+  tasks: Map<string, T>,
+  taskId: string
+): Map<string, T> {
+  const next = new Map(tasks);
+
+  for (const [key, task] of next) {
+    if (task.id === taskId) next.delete(key);
+  }
+
+  return next;
+}

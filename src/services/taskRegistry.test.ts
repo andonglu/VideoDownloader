@@ -264,6 +264,31 @@ describe("统一访问器与展示态", () => {
     expect(exporting).toBe("exporting");
   });
 
+  it("独立音轨保存中映射为 exporting（HLS / Live）", () => {
+    expect(
+      toTaskListPhase({
+        kind: "hls",
+        task: hlsTask({
+          status: "completed",
+          merge: { status: "merged", updatedAt: 1 },
+          export: { status: "saved", updatedAt: 2 },
+          audioExport: { status: "saving", updatedAt: 3 },
+        }),
+      })
+    ).toBe("exporting");
+
+    expect(
+      toTaskListPhase({
+        kind: "hls-live",
+        task: liveTask({
+          status: "stopped",
+          export: { status: "saved", updatedAt: 2 },
+          audioExport: { status: "saving", updatedAt: 3 },
+        }),
+      })
+    ).toBe("exporting");
+  });
+
   it("Live starting/observing/recording 为 running，stopped 为 completed", () => {
     expect(
       toTaskListPhase({

@@ -30,6 +30,7 @@ import {
   type HlsLiveSegmentRecord,
 } from "./services/hlsLiveSegments";
 import { pickAutoVariant } from "./services/hlsSelection";
+import { defaultTaskIoLock } from "./services/taskIoLock";
 import { pickAudioRendition } from "./services/hlsAudio";
 import {
   planHlsFragments,
@@ -1438,7 +1439,8 @@ function cancelTask(taskId: string): {
 async function mergeTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}> {
+}>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const task = tasks.get(taskId);
 
   if (!task) {
@@ -1487,7 +1489,10 @@ async function mergeTask(taskId: string): Promise<{
     }
 
     // 合并成功后自动落盘；导出状态由 exportTask 另行上报
-    void exportTask(taskId);
+    const hold = defaultTaskIoLock.hold(taskId, "merge-export");
+    void exportTask(taskId).finally(() => {
+      if (hold.ok) defaultTaskIoLock.release(taskId);
+    });
 
     return { ok: true };
   } catch (error) {
@@ -1513,6 +1518,7 @@ async function mergeTask(taskId: string): Promise<{
 
     return { ok: false, error: message };
   }
+  });
 }
 
 /** 更新某个轨道的导出状态（视频用 export，音轨用 audioExport） */
@@ -1669,7 +1675,8 @@ async function exportTrack(
 async function exportTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}> {
+}>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const task = tasks.get(taskId);
 
   if (!task) {
@@ -1692,6 +1699,7 @@ async function exportTask(taskId: string): Promise<{
   return errors.length > 0
     ? { ok: false, error: errors.join("；") }
     : { ok: true };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2196,7 +2204,8 @@ function setDashExportState(
 async function mergeDashTask(
   taskId: string,
   options: { autoExport?: boolean } = {}
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const runtime = dashRuntimes.get(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
@@ -2238,7 +2247,10 @@ async function mergeDashTask(
     });
 
     if (options.autoExport !== false) {
-      void exportDashTask(taskId);
+      const hold = defaultTaskIoLock.hold(taskId, "merge-export");
+      void exportDashTask(taskId).finally(() => {
+        if (hold.ok) defaultTaskIoLock.release(taskId);
+      });
     }
 
     return { ok: true };
@@ -2253,6 +2265,7 @@ async function mergeDashTask(
 
     return { ok: false, error: message };
   }
+  });
 }
 
 /**
@@ -2265,7 +2278,8 @@ async function mergeDashTask(
 async function exportDashTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-}> {
+}>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const runtime = dashRuntimes.get(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
@@ -2343,6 +2357,7 @@ async function exportDashTask(taskId: string): Promise<{
 
     return { ok: false, error: message };
   }
+  });
 }
 
 // ---------- HLS 直播录制（V0.3.2-C） ----------
@@ -3322,7 +3337,8 @@ function setLiveExportState(
 async function mergeLiveTask(
   taskId: string,
   autoExport = true
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const task = liveTasks.get(taskId);
   const stored = await getLiveTask(taskId);
 
@@ -3363,7 +3379,12 @@ async function mergeLiveTask(
       updatedAt: Date.now(),
     });
 
-    if (autoExport) void exportLiveTask(taskId);
+    if (autoExport) {
+      const hold = defaultTaskIoLock.hold(taskId, "merge-export");
+      void exportLiveTask(taskId).finally(() => {
+        if (hold.ok) defaultTaskIoLock.release(taskId);
+      });
+    }
 
     return { ok: true };
   } catch (error) {
@@ -3377,6 +3398,7 @@ async function mergeLiveTask(
 
     return { ok: false, error: message };
   }
+  });
 }
 
 async function liveMergedProduct(
@@ -3483,7 +3505,8 @@ async function exportLiveTrack(
 
 async function exportLiveTask(
   taskId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
   const task = liveTasks.get(taskId);
   const stored = await getLiveTask(taskId);
 
@@ -3513,6 +3536,7 @@ async function exportLiveTask(
   return errors.length
     ? { ok: false, error: errors.join("；") }
     : { ok: true };
+  });
 }
 
 // C 阶段遗留的 live-* 分片现在有任务记录可归属，不再清理；
@@ -3525,7 +3549,8 @@ void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
  */
 async function deleteHlsHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "delete", async () => {
   await restoreTasks().catch(() => {});
 
   const runtime = runtimes.get(taskId);
@@ -3548,11 +3573,13 @@ async function deleteHlsHistory(
   }
 
   return { ok: true };
+  });
 }
 
 async function deleteLiveHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "delete", async () => {
   await restoreLiveTasks().catch(() => {});
 
   const runtime = liveRuntimes.get(taskId);
@@ -3571,11 +3598,13 @@ async function deleteLiveHistory(
   }
 
   return { ok: true };
+  });
 }
 
 async function deleteDashHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string }>  {
+  return defaultTaskIoLock.run(taskId, "delete", async () => {
   const runtime = dashRuntimes.get(taskId);
 
   if (runtime) {
@@ -3593,6 +3622,7 @@ async function deleteDashHistory(
   }
 
   return { ok: true };
+  });
 }
 
 chrome.runtime.onMessage.addListener(

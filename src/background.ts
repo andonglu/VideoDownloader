@@ -1792,8 +1792,11 @@ async function deleteHistoryTask(
     taskId,
   })) as { ok?: boolean; error?: string } | undefined;
 
-  if (response && response.ok === false) {
-    return { ok: false, error: response.error ?? "删除失败" };
+  if (response?.ok !== true) {
+    return {
+      ok: false,
+      error: response?.error ?? "删除未得到明确成功响应",
+    };
   }
 
   getDefaultTaskQueue().release(taskId, { promote: false });

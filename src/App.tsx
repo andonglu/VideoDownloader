@@ -54,6 +54,7 @@ import type {
 } from "./types/live";
 
 import { unifiedTaskId, type UnifiedDownloadTask } from "./types/task";
+import { removeTaskById } from "./services/taskHistory";
 
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
@@ -621,29 +622,17 @@ export default function App() {
       message: { type?: string; kind?: string; taskId?: string; sourceUrl?: string }
     ) => {
       if (message.type !== "UNIFIED_TASK_DELETED") return;
-      const sourceUrl = message.sourceUrl;
-      if (!sourceUrl) return;
+      const taskId = message.taskId;
+      if (!taskId) return;
       if (message.kind === "live") {
-        setLiveTasks((prev) => {
-          const next = new Map(prev);
-          next.delete(sourceUrl);
-          return next;
-        });
+        setLiveTasks((prev) => removeTaskById(prev, taskId));
       } else if (message.kind === "hls") {
-        setDownloadTasks((prev) => {
-          const next = new Map(prev);
-          next.delete(sourceUrl);
-          return next;
-        });
+        setDownloadTasks((prev) => removeTaskById(prev, taskId));
       } else if (message.kind === "dash") {
-        setDashTasks((prev) => {
-          const next = new Map(prev);
-          next.delete(sourceUrl);
-          return next;
-        });
+        setDashTasks((prev) => removeTaskById(prev, taskId));
       }
       setGlobalTasks((prev) =>
-        prev.filter((item) => unifiedTaskId(item) !== message.taskId)
+        prev.filter((item) => unifiedTaskId(item) !== taskId)
       );
     };
 

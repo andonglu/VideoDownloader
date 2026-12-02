@@ -9,6 +9,7 @@ import {
   canDeleteUnifiedTask,
   canReexportUnifiedTask,
   reexportActionLabel,
+  removeTaskById,
 } from "./taskHistory";
 
 function hls(
@@ -118,6 +119,35 @@ describe("canDeleteUnifiedTask", () => {
         })
       )
     ).toBe(false);
+
+    expect(
+      canDeleteUnifiedTask(
+        hls({
+          status: "completed",
+          export: { status: "saved", updatedAt: 3 },
+          audioExport: { status: "saving", updatedAt: 4 },
+        })
+      )
+    ).toBe(false);
+
+    expect(
+      canDeleteUnifiedTask(
+        live({
+          status: "stopped",
+          export: { status: "saved", updatedAt: 3 },
+          audioExport: { status: "saving", updatedAt: 4 },
+        })
+      )
+    ).toBe(false);
+
+    expect(
+      canDeleteUnifiedTask(
+        dash({
+          status: "completed",
+          export: { status: "saving", updatedAt: 3 },
+        })
+      )
+    ).toBe(false);
   });
 
   it("Direct 不可删除", () => {
@@ -171,5 +201,16 @@ describe("canReexportUnifiedTask", () => {
       )
     ).toBe(false);
     expect(reexportActionLabel(hls())).toBeNull();
+  });
+});
+
+describe("removeTaskById", () => {
+  it("只按任务 ID 删除，同 URL 的另一条任务保留", () => {
+    const tasks = new Map([
+      ["https://cdn.test/a.m3u8", { id: "keep", label: "b" }],
+    ]);
+    const next = removeTaskById(tasks, "gone");
+    expect(next.get("https://cdn.test/a.m3u8")?.id).toBe("keep");
+    expect(removeTaskById(tasks, "keep").size).toBe(0);
   });
 });

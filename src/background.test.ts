@@ -90,6 +90,7 @@ const env = vi.hoisted(() => {
 import "./background";
 import {
   closeHlsStorage,
+  deleteTaskData,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
@@ -949,5 +950,211 @@ describe("V0.3.3-E 终态删除保护", () => {
           call.taskId === taskId
       )
     ).toBe(true);
+  });
+
+  it("独立音轨保存中不可删除 HLS，且不转发 Offscreen 删除", async () => {
+    const calls = mockQueueOffscreen();
+    const taskId = "e-hls-audio-saving";
+
+    await putTask(
+      record(taskId, {
+        tabId: 3,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/e-audio-0.ts`]),
+      })
+    );
+    await saveSegments([segment(taskId, 0, `${BASE}/e-audio-0.ts`)]);
+    const [task] = await getDownloadTasks(3);
+
+    await send({
+      type: "HLS_DOWNLOAD_UPDATED",
+      task: {
+        ...task,
+        id: taskId,
+        audioExport: { status: "saving", updatedAt: Date.now() },
+      },
+    });
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("进行中");
+    expect(
+      calls.filter((call) => call.type === "OFFSCREEN_DELETE_TASK")
+    ).toEqual([]);
+    const left = await getDownloadTasks(3);
+    expect(left.some((item) => item.id === taskId)).toBe(true);
+  });
+
+  it("独立音轨保存中不可删除 Live，且不转发 Offscreen 删除", async () => {
+    const calls = mockQueueOffscreen();
+    const taskId = "e-live-audio-saving";
+
+    await send({
+      type: "LIVE_RECORDING_UPDATED",
+      task: {
+        id: taskId,
+        tabId: 3,
+        sourceUrl: `${BASE}/e-live-audio.m3u8`,
+        url: `${BASE}/e-live-audio.m3u8`,
+        status: "stopped",
+        kind: "live",
+        segments: 2,
+        audioSegments: 2,
+        bytes: 10,
+        lastMediaSequence: 2,
+        refreshes: 1,
+        retries: 0,
+        hasAudio: true,
+        startedAt: 1,
+        updatedAt: 2,
+        export: { status: "saved", updatedAt: 2 },
+        audioExport: { status: "saving", updatedAt: 3 },
+      },
+    });
+
+    const result = (await send({
+      type: "DELETE_LIVE_RECORDING",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("进行中");
+    expect(
+      calls.filter((call) => call.type === "OFFSCREEN_DELETE_LIVE_TASK")
+    ).toEqual([]);
+  });
+
+  it("保存中不可删除 DASH，且不转发 Offscreen 删除", async () => {
+    const calls = mockQueueOffscreen();
+    const taskId = "e-dash-saving";
+
+    await send({
+      type: "DASH_DOWNLOAD_UPDATED",
+      task: {
+        id: taskId,
+        tabId: 3,
+        sourceUrl: `${BASE}/e-dash.mpd`,
+        status: "completed",
+        video: { total: 1, completed: 1, failed: 0, bytes: 10 },
+        retries: 0,
+        startedAt: 1,
+        updatedAt: 2,
+        merge: { status: "merged", updatedAt: 2 },
+        export: { status: "saving", updatedAt: 3 },
+      },
+    });
+
+    const result = (await send({
+      type: "DELETE_DASH_DOWNLOAD",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("进行中");
+    expect(
+      calls.filter((call) => call.type === "OFFSCREEN_DELETE_DASH_TASK")
+    ).toEqual([]);
+  });
+
+  it("Offscreen 无明确成功响应时不清理内存、不广播删除", async () => {
+    const calls = mockQueueOffscreen();
+    env.sendMessage.mockImplementation(async (message?: unknown) => {
+      const msg = message as { type?: string; taskId?: string };
+      if (msg?.type) {
+        calls.push({
+          type: msg.type,
+          taskId: msg.taskId,
+          sourceUrl: (msg as { sourceUrl?: string }).sourceUrl,
+        });
+      }
+      if (msg?.type === "OFFSCREEN_DELETE_TASK") return undefined;
+      if (msg?.type === "OFFSCREEN_PING") return { ok: true };
+      if (msg?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (msg?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      return { ok: true };
+    });
+
+    const taskId = "e-hls-no-ack";
+    await putTask(
+      record(taskId, {
+        tabId: 3,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/e-no-ack-0.ts`]),
+      })
+    );
+    await saveSegments([segment(taskId, 0, `${BASE}/e-no-ack-0.ts`)]);
+    await getDownloadTasks(3);
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("明确成功");
+    expect(
+      calls.some((call) => call.type === "UNIFIED_TASK_DELETED")
+    ).toBe(false);
+    const left = await getDownloadTasks(3);
+    expect(left.some((item) => item.id === taskId)).toBe(true);
+  });
+
+  it("删除只按任务 ID 清理，同 URL 的另一任务仍保留", async () => {
+    const calls = mockQueueOffscreen();
+    const url = `${BASE}/same-url.m3u8`;
+
+    await putTask(
+      record("e-same-keep", {
+        tabId: 3,
+        sourceUrl: url,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/keep-0.ts`]),
+      })
+    );
+    await putTask(
+      record("e-same-gone", {
+        tabId: 3,
+        sourceUrl: url,
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        plan: plan([`${BASE}/gone-0.ts`]),
+      })
+    );
+    await saveSegments([
+      segment("e-same-keep", 0, `${BASE}/keep-0.ts`),
+      segment("e-same-gone", 0, `${BASE}/gone-0.ts`),
+    ]);
+    await getDownloadTasks(3);
+
+    const result = (await send({
+      type: "DELETE_HLS_DOWNLOAD",
+      taskId: "e-same-gone",
+    })) as { ok?: boolean; error?: string };
+
+    expect(result.ok).toBe(true);
+    // 单元测试里 Offscreen 是 mock，这里补上真实删除存储，模拟 Offscreen 已成功
+    await deleteTaskData("e-same-gone");
+    const left = await getAllDownloadTasks();
+    expect(left.some((item) => item.id === "e-same-keep")).toBe(true);
+    expect(left.some((item) => item.id === "e-same-gone")).toBe(false);
+    expect(
+      calls.filter((call) => call.type === "UNIFIED_TASK_DELETED")
+    ).toEqual([
+      expect.objectContaining({
+        type: "UNIFIED_TASK_DELETED",
+        taskId: "e-same-gone",
+      }),
+    ]);
   });
 });

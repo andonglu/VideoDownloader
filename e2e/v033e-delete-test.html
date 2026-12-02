@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>V0.3.3-E 历史删除保护测试</title>
+</head>
+<body>
+  <h2>独立音轨 HLS 删除保护</h2>
+  <pre id="result">加载中…</pre>
+  <script>
+    fetch("/e2e/media/samples/s4-ts-audio/master.m3u8")
+      .then((r) => r.text())
+      .then((text) => {
+        document.getElementById("result").textContent = text;
+      })
+      .catch((err) => {
+        document.getElementById("result").textContent = String(err);
+      });
+  </script>
+</body>
+</html>

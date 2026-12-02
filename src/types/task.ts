@@ -174,15 +174,23 @@ export function unifiedTaskBytes(item: UnifiedDownloadTask): number {
 /**
  * 把引擎状态映射为列表阶段。合并 / 导出进行中优先于「已完成」。
  */
+function isSavingExport(item: UnifiedDownloadTask): boolean {
+  if (item.kind === "direct") return false;
+  if (item.task.export?.status === "saving") return true;
+  if (item.kind !== "dash" && item.task.audioExport?.status === "saving") {
+    return true;
+  }
+  return false;
+}
+
 export function toTaskListPhase(
   item: UnifiedDownloadTask
 ): TaskListPhase {
   if (item.kind === "hls-live") {
     const merge = item.task.merge?.status;
-    const exp = item.task.export?.status;
 
     if (merge === "merging") return "merging";
-    if (exp === "saving") return "exporting";
+    if (isSavingExport(item)) return "exporting";
     if (item.task.status === "queued") return "queued";
     if (item.task.status === "paused") return "paused";
     if (item.task.status === "failed") return "failed";
@@ -206,10 +214,9 @@ export function toTaskListPhase(
   }
 
   const merge = item.task.merge?.status;
-  const exp = item.task.export?.status;
 
   if (merge === "merging") return "merging";
-  if (exp === "saving") return "exporting";
+  if (isSavingExport(item)) return "exporting";
 
   switch (item.task.status) {
     case "queued":
