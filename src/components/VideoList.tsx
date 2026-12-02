@@ -1,6 +1,7 @@
 import { VideoCard } from "./VideoCard";
 import type { DetectedVideo } from "../types/video";
 import type { HlsFetchResult } from "../types/hls";
+import type { DashFetchResult } from "../types/dash";
 import type {
   HlsDownloadAction,
   HlsDownloadTask,
@@ -12,6 +13,13 @@ interface Props {
   selectedVariants: Map<string, string>;
   onSelectVariant: (videoUrl: string, uri: string | null) => void;
   onRequestPlaylist: (uri: string) => void;
+  dashResults: Map<string, DashFetchResult>;
+  selectedRepresentations: Map<string, string>;
+  onSelectRepresentation: (
+    videoUrl: string,
+    kind: "video" | "audio",
+    id: string | null
+  ) => void;
   downloadTasks: Map<string, HlsDownloadTask>;
   downloadingId: string | null;
   onDownload: (video: DetectedVideo) => void;
@@ -24,6 +32,9 @@ export function VideoList({
   selectedVariants,
   onSelectVariant,
   onRequestPlaylist,
+  dashResults,
+  selectedRepresentations,
+  onSelectRepresentation,
   downloadTasks,
   downloadingId,
   onDownload,
@@ -53,6 +64,11 @@ export function VideoList({
             onSelectVariant(video.url, uri)
           }
           onRequestPlaylist={onRequestPlaylist}
+          dashResult={dashResults.get(video.url)}
+          selectedRepresentations={selectedRepresentations}
+          onSelectRepresentation={(kind, id) =>
+            onSelectRepresentation(video.url, kind, id)
+          }
           downloadTask={downloadTasks.get(video.url)}
           downloading={downloadingId === video.id}
           onDownload={onDownload}

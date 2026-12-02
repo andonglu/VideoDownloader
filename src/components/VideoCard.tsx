@@ -6,9 +6,21 @@ import type {
   HlsFetchResult,
   HlsPlaylist,
 } from "../types/hls";
+import type {
+  DashAdaptationSet,
+  DashFetchResult,
+  DashRepresentation,
+} from "../types/dash";
 import type { HlsDownloadTask, HlsDownloadAction } from "../types/download";
 
 import { pickAutoVariant } from "../services/hlsSelection";
+import {
+  findTrack,
+  isEncryptedManifest,
+  pickAutoRepresentation,
+  resolveRepresentation,
+  summarizeRepresentation,
+} from "../services/dashSelection";
 
 interface Props {
   video: DetectedVideo;
@@ -18,6 +30,12 @@ interface Props {
   selectedVariantUri: string | null;
   onSelectVariant: (uri: string | null) => void;
   onRequestPlaylist: (uri: string) => void;
+  dashResult?: DashFetchResult;
+  selectedRepresentations: Map<string, string>;
+  onSelectRepresentation: (
+    kind: "video" | "audio",
+    id: string | null
+  ) => void;
   downloadTask?: HlsDownloadTask;
   onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
 }
@@ -118,6 +136,298 @@ function HlsDetails({
         />
       ) : (
         <MediaDetails playlist={playlist} />
+      )}
+    </div>
+  );
+}
+
+/**
+ * 取地址的末两级路径。
+ *
+ * 只取文件名会让不同轨道的分片看起来完全一样（都是 `seg-00001.m4s`），
+ * 保留上一级目录（`v720/seg-00001.m4s`）才能一眼分辨轨道。
+ */
+function shortPathOf(uri: string): string {
+  const parts = uri.split("?")[0].split("/").filter(Boolean);
+  const tail = parts.slice(-2).join("/") || uri;
+
+  try {
+    return decodeURIComponent(tail);
+  } catch {
+    return tail;
+  }
+}
+
+function DashTrack({
+  kind,
+  adaptation,
+  selectedId,
+  onSelect,
+}: {
+  kind: "video" | "audio";
+  adaptation: DashAdaptationSet;
+  selectedId: string | null;
+  onSelect: (id: string | null) => void;
+}) {
+  const auto = pickAutoRepresentation(adaptation);
+
+  const describe = (representation: DashRepresentation): string => {
+    const resolution =
+      representation.width && representation.height
+        ? `${representation.width}×${representation.height}`
+        : kind === "audio"
+          ? "音轨"
+          : "分辨率未知";
+
+    return `${resolution} · ${formatBandwidth(representation.bandwidth)}`;
+  };
+
+  return (
+    <>
+      <div className="dash-section-label">
+        {kind === "video" ? "视频清晰度" : "音轨"}（
+        {adaptation.representations.length}）
+      </div>
+
+      <div className="dash-tracks">
+        <label
+          className={
+            "dash-track" +
+            (selectedId === null ? " is-selected" : "")
+          }
+          data-dash-track={kind}
+          data-representation-id="__auto__"
+        >
+          <input
+            type="radio"
+            name={`dash-${kind}-${adaptation.id ?? "track"}`}
+            checked={selectedId === null}
+            onChange={() => onSelect(null)}
+          />
+
+          <div className="dash-track-body">
+            <div className="dash-track-top">
+              <strong>自动（最高码率）</strong>
+              <span>{auto ? describe(auto) : "无可用轨道"}</span>
+            </div>
+          </div>
+        </label>
+
+        {adaptation.representations.map((representation) => {
+          const summary = summarizeRepresentation(representation);
+
+          return (
+            <label
+              className={
+                "dash-track" +
+                (selectedId === representation.id
+                  ? " is-selected"
+                  : "")
+              }
+              data-dash-track={kind}
+              data-representation-id={representation.id}
+              key={representation.id}
+            >
+              <input
+                type="radio"
+                name={`dash-${kind}-${adaptation.id ?? "track"}`}
+                checked={selectedId === representation.id}
+                onChange={() => onSelect(representation.id)}
+              />
+
+              <div className="dash-track-body">
+                <div className="dash-track-top">
+                  <strong>{describe(representation)}</strong>
+                  <span>{summary.segments} 个分片</span>
+                </div>
+
+                {representation.codecs && (
+                  <div className="dash-codecs">
+                    编码：{representation.codecs}
+                  </div>
+                )}
+
+                <div className="dash-track-meta">
+                  {representation.frameRate !== undefined && (
+                    <span>{representation.frameRate} FPS</span>
+                  )}
+                  {adaptation.language && (
+                    <span>{adaptation.language}</span>
+                  )}
+                  {summary.encrypted && (
+                    <span className="dash-tag">已加密</span>
+                  )}
+                </div>
+              </div>
+            </label>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+/** 分片列表：只渲染前 20 条，避免上千条 DOM 拖慢 Popup */
+const DASH_SEGMENT_PREVIEW = 20;
+
+function DashSegments({
+  adaptation,
+  selectedId,
+}: {
+  adaptation: DashAdaptationSet;
+  selectedId: string | null;
+}) {
+  const representation = resolveRepresentation(
+    adaptation,
+    selectedId
+  );
+
+  if (!representation) return null;
+
+  const summary = summarizeRepresentation(representation);
+  const shown = representation.segments.slice(
+    0,
+    DASH_SEGMENT_PREVIEW
+  );
+
+  return (
+    <>
+      <div className="dash-section-label">
+        分片（{summary.segments}，累计{" "}
+        {formatPlaylistDuration(summary.duration)}）
+      </div>
+
+      {summary.initUri && (
+        <div className="dash-init" title={summary.initUri}>
+          初始化段：{shortPathOf(summary.initUri)}
+        </div>
+      )}
+
+      <div className="dash-segments">
+        {shown.map((segment) => (
+          <div className="dash-segment" key={segment.number}>
+            <span>#{segment.number}</span>
+            <span>
+              {segment.time.toFixed(2)}s +{" "}
+              {segment.duration.toFixed(2)}s
+            </span>
+            <code title={segment.uri}>
+              {shortPathOf(segment.uri)}
+            </code>
+          </div>
+        ))}
+      </div>
+
+      {representation.segments.length > shown.length && (
+        <div className="dash-empty">
+          共 {representation.segments.length} 条，仅显示前{" "}
+          {DASH_SEGMENT_PREVIEW} 条
+        </div>
+      )}
+    </>
+  );
+}
+
+function DashDetails({
+  result,
+  videoUrl,
+  selectedRepresentations,
+  onSelectRepresentation,
+}: {
+  result?: DashFetchResult;
+  videoUrl: string;
+  selectedRepresentations: Map<string, string>;
+  onSelectRepresentation: (
+    kind: "video" | "audio",
+    id: string | null
+  ) => void;
+}) {
+  if (!result) {
+    return (
+      <div className="dash-panel">
+        <div className="dash-status">正在获取 MPD 清单…</div>
+      </div>
+    );
+  }
+
+  if (!result.ok || !result.manifest) {
+    return (
+      <div className="dash-panel dash-error">
+        <div className="dash-section-title">MPD 解析失败</div>
+        <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
+        <div className="dash-error-text">
+          {result.error ?? "未知错误"}
+        </div>
+      </div>
+    );
+  }
+
+  const manifest = result.manifest;
+  const videoTrack = findTrack(manifest, "video");
+  const audioTrack = findTrack(manifest, "audio");
+  const encrypted = isEncryptedManifest(manifest);
+
+  // 分片列表跟主轨道走：优先视频，纯音频流则用音轨
+  const primary = videoTrack ?? audioTrack;
+
+  const selectedVideoId =
+    selectedRepresentations.get(`${videoUrl}|video`) ?? null;
+  const selectedAudioId =
+    selectedRepresentations.get(`${videoUrl}|audio`) ?? null;
+
+  const duration = manifest.mediaPresentationDuration;
+
+  return (
+    <div className="dash-panel">
+      <div className="dash-section-title">
+        DASH 清单 · MPD
+      </div>
+
+      <div className="dash-overview">
+        <span>
+          时长{" "}
+          {duration === undefined
+            ? "未知"
+            : formatPlaylistDuration(duration)}
+        </span>
+        <span>
+          视频 {videoTrack?.representations.length ?? 0}
+        </span>
+        <span>
+          音轨 {audioTrack?.representations.length ?? 0}
+        </span>
+        {encrypted && (
+          <span className="dash-tag">已加密（CENC）</span>
+        )}
+      </div>
+
+      {videoTrack ? (
+        <DashTrack
+          kind="video"
+          adaptation={videoTrack}
+          selectedId={selectedVideoId}
+          onSelect={(id) => onSelectRepresentation("video", id)}
+        />
+      ) : (
+        <div className="dash-empty">清单中没有视频轨道</div>
+      )}
+
+      {audioTrack && (
+        <DashTrack
+          kind="audio"
+          adaptation={audioTrack}
+          selectedId={selectedAudioId}
+          onSelect={(id) => onSelectRepresentation("audio", id)}
+        />
+      )}
+
+      {primary && (
+        <DashSegments
+          adaptation={primary}
+          selectedId={
+            primary === videoTrack ? selectedVideoId : selectedAudioId
+          }
+        />
       )}
     </div>
   );
@@ -773,6 +1083,9 @@ export function VideoCard({
   selectedVariantUri,
   onSelectVariant,
   onRequestPlaylist,
+  dashResult,
+  selectedRepresentations,
+  onSelectRepresentation,
   downloadTask,
   onTaskAction,
 }: Props) {
@@ -802,12 +1115,27 @@ export function VideoCard({
     onRequestPlaylist(effectiveVariantUri);
   }, [effectiveVariantUri, hlsResults, onRequestPlaylist]);
 
+  // DASH：卡片头部信息来自清单（页面侧拿不到 MPD 的媒体参数）
+  const dashVideoTrack =
+    dashResult?.manifest
+      ? findTrack(dashResult.manifest, "video")
+      : undefined;
+
+  const dashAutoRepresentation = dashVideoTrack
+    ? pickAutoRepresentation(dashVideoTrack)
+    : undefined;
+
   const res =
     video.width && video.height
       ? `${video.width}×${video.height}`
-      : "分辨率未知";
+      : dashAutoRepresentation?.width &&
+          dashAutoRepresentation.height
+        ? `${dashAutoRepresentation.width}×${dashAutoRepresentation.height}`
+        : "分辨率未知";
 
-  const duration = formatDuration(video.duration);
+  const duration = formatDuration(
+    video.duration ?? dashResult?.manifest?.mediaPresentationDuration
+  );
 
   const host = (() => {
     try {
@@ -819,12 +1147,15 @@ export function VideoCard({
 
   const sizeText = formatFileSize(video.sizeBytes);
 
+  // DASH 的「大小」只是 MPD 清单体积，不是媒体体积，必须标清楚
   const sizeLabel =
-    video.sizeStatus === "known"
-      ? sizeText
-      : video.sizeStatus === "estimated"
-        ? `约 ${sizeText}`
-        : sizeText;
+    video.kind === "dash" && video.sizeBytes !== undefined
+      ? `清单 ${sizeText}`
+      : video.sizeStatus === "known"
+        ? sizeText
+        : video.sizeStatus === "estimated"
+          ? `约 ${sizeText}`
+          : sizeText;
 
   const sourceLabel = video.sources
     .map((source) =>
@@ -862,11 +1193,12 @@ export function VideoCard({
         <span>{sizeLabel}</span>
       </div>
 
-      {video.sizeStatus === "estimated" && (
-        <div className="size-hint">
-          文件大小为估算值
-        </div>
-      )}
+      {video.sizeStatus === "estimated" &&
+        video.kind !== "dash" && (
+          <div className="size-hint">
+            文件大小为估算值
+          </div>
+        )}
 
       <div className="video-source">
         来源：{sourceLabel}
@@ -878,6 +1210,15 @@ export function VideoCard({
           selectedVariantUri={selectedVariantUri}
           variantResult={variantResult}
           onSelectVariant={onSelectVariant}
+        />
+      )}
+
+      {video.kind === "dash" && (
+        <DashDetails
+          result={dashResult}
+          videoUrl={video.url}
+          selectedRepresentations={selectedRepresentations}
+          onSelectRepresentation={onSelectRepresentation}
         />
       )}
 

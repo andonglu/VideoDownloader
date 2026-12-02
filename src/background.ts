@@ -6,6 +6,7 @@ import {
 } from "./types/video";
 
 import { parseHlsPlaylist } from "./services/hlsParser";
+import { parseDashManifest } from "./services/dashParser";
 import { loadRecoverableTasks } from "./services/hlsStorage";
 import {
   normalizeStatus,
@@ -15,6 +16,8 @@ import {
 import type {
   HlsFetchResult,
 } from "./types/hls";
+
+import type { DashFetchResult } from "./types/dash";
 
 import type { HlsDownloadTask } from "./types/download";
 
@@ -47,6 +50,59 @@ const hlsInFlight = new Map<
 const HLS_MAX_BYTES = 2 * 1024 * 1024;
 const HLS_TIMEOUT_MS = 12_000;
 const HLS_MAX_CACHE_PER_TAB = 100;
+
+// 每个 Tab 独立保存 DASH（MPD）解析结果
+const tabDash = new Map<
+  number,
+  Map<string, DashFetchResult>
+>();
+
+// 相同 Tab + URL 的 MPD 请求只执行一次
+const dashInFlight = new Map<
+  string,
+  Promise<DashFetchResult>
+>();
+
+const DASH_MAX_BYTES = 2 * 1024 * 1024;
+const DASH_TIMEOUT_MS = 12_000;
+const DASH_MAX_CACHE_PER_TAB = 50;
+
+function getDashCacheKey(tabId: number, url: string) {
+  return `${tabId}:${url}`;
+}
+
+function isDashCacheFresh(result: DashFetchResult): boolean {
+  const age = Date.now() - result.fetchedAt;
+
+  // 失败结果短暂缓存，避免同一个坏地址被反复重试
+  if (!result.ok) return age < 10_000;
+
+  // 静态 MPD 不会变化（动态 MPD 在解析阶段已明确拒绝）
+  return age < 5 * 60_000;
+}
+
+function saveDashCache(tabId: number, result: DashFetchResult) {
+  let cache = tabDash.get(tabId);
+
+  if (!cache) {
+    cache = new Map();
+    tabDash.set(tabId, cache);
+  }
+
+  cache.set(result.url, result);
+
+  if (cache.size > DASH_MAX_CACHE_PER_TAB) {
+    const oldest = [...cache.entries()].sort(
+      (a, b) => a[1].fetchedAt - b[1].fetchedAt
+    );
+
+    const removeCount = cache.size - DASH_MAX_CACHE_PER_TAB;
+
+    for (let i = 0; i < removeCount; i++) {
+      cache.delete(oldest[i][0]);
+    }
+  }
+}
 
 function getHlsCacheKey(
   tabId: number,
@@ -252,10 +308,12 @@ async function lookupFileSize(
 }
 
 /**
- * 限制 M3U8 响应正文最大为 2 MB。
+ * 限制文本型清单（M3U8 / MPD）响应正文的最大体积。
  */
 async function readLimitedText(
-  response: Response
+  response: Response,
+  label = "M3U8",
+  maxBytes = HLS_MAX_BYTES
 ): Promise<string> {
   const contentLength = Number(
     response.headers.get("content-length")
@@ -263,9 +321,9 @@ async function readLimitedText(
 
   if (
     Number.isFinite(contentLength) &&
-    contentLength > HLS_MAX_BYTES
+    contentLength > maxBytes
   ) {
-    throw new Error("M3U8 文件超过 2 MB 限制");
+    throw new Error(`${label} 文件超过 2 MB 限制`);
   }
 
   if (!response.body) {
@@ -273,9 +331,9 @@ async function readLimitedText(
 
     if (
       new TextEncoder().encode(text).byteLength >
-      HLS_MAX_BYTES
+      maxBytes
     ) {
-      throw new Error("M3U8 文件超过 2 MB 限制");
+      throw new Error(`${label} 文件超过 2 MB 限制`);
     }
 
     return text;
@@ -295,9 +353,9 @@ async function readLimitedText(
 
       totalBytes += value.byteLength;
 
-      if (totalBytes > HLS_MAX_BYTES) {
+      if (totalBytes > maxBytes) {
         await reader.cancel();
-        throw new Error("M3U8 文件超过 2 MB 限制");
+        throw new Error(`${label} 文件超过 2 MB 限制`);
       }
 
       text += decoder.decode(value, {
@@ -455,6 +513,124 @@ function broadcastTabHls(
   }).catch(() => {
     // Popup 没有打开时忽略
   });
+}
+
+/**
+ * 获取 MPD 正文并调用 V0.3.1-A 解析器。
+ *
+ * 与 getHlsPlaylist 同构：按 Tab + URL 缓存、相同请求合并、12 秒超时、
+ * 2 MB 限制、跟随重定向；并用**最终 URL** 作为 BaseURL 解析基准，
+ * 否则重定向后相对路径会拼错。
+ */
+async function getDashManifest(
+  tabId: number,
+  inputUrl: string
+): Promise<DashFetchResult> {
+  const normalized = normalizeUrl(inputUrl);
+
+  if (!normalized || !validHttpUrl(normalized)) {
+    return {
+      ok: false,
+      url: inputUrl,
+      error: "无效的 MPD 地址",
+      fetchedAt: Date.now(),
+    };
+  }
+
+  const cached = tabDash.get(tabId)?.get(normalized);
+
+  if (cached && isDashCacheFresh(cached)) {
+    return cached;
+  }
+
+  const requestKey = getDashCacheKey(tabId, normalized);
+  const existing = dashInFlight.get(requestKey);
+
+  if (existing) {
+    return existing;
+  }
+
+  const task = (async (): Promise<DashFetchResult> => {
+    const fetchedAt = Date.now();
+    const controller = new AbortController();
+
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, DASH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(normalized, {
+        method: "GET",
+        credentials: "include",
+        redirect: "follow",
+        cache: "no-store",
+        signal: controller.signal,
+        headers: {
+          Accept:
+            "application/dash+xml, application/xml, " +
+            "text/xml, */*",
+        },
+      });
+
+      if (!response.ok) {
+        if (response.body) {
+          void response.body.cancel().catch(() => {});
+        }
+
+        return {
+          ok: false,
+          url: normalized,
+          finalUrl: response.url || normalized,
+          httpStatus: response.status,
+          error: `HTTP 请求失败：${response.status}`,
+          fetchedAt,
+        };
+      }
+
+      const text = await readLimitedText(
+        response,
+        "MPD",
+        DASH_MAX_BYTES
+      );
+
+      const finalUrl = response.url || normalized;
+
+      const manifest = parseDashManifest(text, finalUrl);
+
+      return {
+        ok: true,
+        url: normalized,
+        finalUrl,
+        httpStatus: response.status,
+        manifest,
+        fetchedAt: Date.now(),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        url: normalized,
+        error:
+          error instanceof Error
+            ? error.message
+            : String(error),
+        fetchedAt,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  })();
+
+  dashInFlight.set(requestKey, task);
+
+  try {
+    const result = await task;
+
+    saveDashCache(tabId, result);
+
+    return result;
+  } finally {
+    dashInFlight.delete(requestKey);
+  }
 }
 
 /**
@@ -810,6 +986,48 @@ chrome.runtime.onMessage.addListener(
 
       sendResponse({
         results,
+      });
+
+      return false;
+    }
+
+    // Popup 按需获取某个 MPD 清单
+    if (message?.type === "GET_DASH_MANIFEST") {
+      const tabId = Number(message.tabId);
+      const url = String(message.url ?? "");
+
+      if (!Number.isInteger(tabId)) {
+        sendResponse({
+          ok: false,
+          error: "缺少 Tab 信息",
+        });
+
+        return false;
+      }
+
+      getDashManifest(tabId, url)
+        .then((result) => {
+          sendResponse({
+            ok: result.ok,
+            result,
+          });
+        })
+        .catch((error) => {
+          sendResponse({
+            ok: false,
+            error: String(error),
+          });
+        });
+
+      return true;
+    }
+
+    // 查询指定 Tab 已缓存的 MPD 解析结果
+    if (message?.type === "GET_TAB_DASH_INFO") {
+      const tabId = Number(message.tabId);
+
+      sendResponse({
+        results: [...(tabDash.get(tabId)?.values() ?? [])],
       });
 
       return false;

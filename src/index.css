@@ -257,6 +257,162 @@ body {
   color: #8c959f;
 }
 
+/* DASH 信息区域（与 HLS 面板同一套配色，避免两种观感） */
+.dash-panel {
+  margin: 9px 0;
+  padding: 9px;
+  border-radius: 7px;
+  background: #f6f8fa;
+  border: 1px solid #d8dee4;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.dash-section-title {
+  font-weight: 600;
+  color: #0969da;
+  margin-bottom: 9px;
+}
+
+.dash-section-label {
+  font-weight: 600;
+  margin: 10px 0 6px;
+  color: #24292f;
+}
+
+.dash-overview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #57606a;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.dash-tracks {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dash-track {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: #fff;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 8px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+
+.dash-track.is-selected {
+  border-color: #0969da;
+  background: #f0f7ff;
+}
+
+.dash-track input {
+  margin-top: 2px;
+}
+
+.dash-track-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.dash-track-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dash-track-top strong {
+  color: #24292f;
+}
+
+.dash-track-top span {
+  color: #0969da;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dash-track-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #57606a;
+  font-size: 11px;
+  margin-top: 4px;
+}
+
+.dash-codecs {
+  color: #57606a;
+  font-size: 11px;
+  margin-top: 4px;
+  word-break: break-all;
+}
+
+.dash-tag {
+  background: #fff1e5;
+  color: #bc4c00 !important;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
+.dash-init {
+  color: #57606a;
+  font-size: 11px;
+  margin-bottom: 5px;
+  word-break: break-all;
+}
+
+.dash-segments {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.dash-segment {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  background: #fff;
+  border: 1px solid #d8dee4;
+  border-radius: 6px;
+  padding: 4px 6px;
+  color: #57606a;
+  font-size: 11px;
+}
+
+.dash-segment code {
+  color: #24292f;
+  word-break: break-all;
+}
+
+.dash-empty {
+  color: #8c959f;
+  font-size: 11px;
+  padding: 5px 0;
+}
+
+.dash-status {
+  color: #57606a;
+  font-size: 11px;
+}
+
+.dash-error .dash-section-title {
+  color: #cf222e;
+}
+
+.dash-error-text {
+  color: #cf222e;
+  font-size: 11px;
+  margin-top: 4px;
+}
+
 /* HLS 信息区域 */
 .hls-panel {
   margin: 9px 0;

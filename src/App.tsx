@@ -21,6 +21,10 @@ import type {
 } from "./types/hls";
 
 import type {
+  DashFetchResult,
+} from "./types/dash";
+
+import type {
   HlsDownloadAction,
   HlsDownloadTask,
   HlsDownloadUpdatedMessage,
@@ -47,6 +51,18 @@ export default function App() {
   const [hlsResults, setHlsResults] = useState<
     Map<string, HlsFetchResult>
   >(() => new Map());
+
+  // 按 MPD URL 保存解析结果
+  const [dashResults, setDashResults] = useState<
+    Map<string, DashFetchResult>
+  >(() => new Map());
+
+  // DASH 轨道选择：Key 为 `${视频URL}|${video|audio}`，值为 Representation@id
+  const [selectedRepresentations, setSelectedRepresentations] =
+    useState<Map<string, string>>(() => new Map());
+
+  // 防止同一 MPD 重复请求
+  const dashRequested = useRef(new Set<string>());
 
   // 每张卡片当前选中的 Variant URI（Key 为卡片/M3U8 的 URL）
   const [selectedVariants, setSelectedVariants] = useState<
@@ -102,6 +118,55 @@ export default function App() {
       setHlsResults((old) => {
         const next = new Map(old);
         next.set(result.url, result);
+        return next;
+      });
+    },
+    []
+  );
+
+  // 合并单条 DASH 解析结果
+  const applyDashResult = useCallback(
+    (result: DashFetchResult) => {
+      setDashResults((old) => {
+        const next = new Map(old);
+        next.set(result.url, result);
+        return next;
+      });
+    },
+    []
+  );
+
+  // 合并后台返回的 DASH 缓存
+  const applyDashResults = useCallback(
+    (results: DashFetchResult[]) => {
+      setDashResults((old) => {
+        const next = new Map(old);
+        for (const result of results) {
+          next.set(result.url, result);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // 选择 DASH 轨道：id 为 null 表示恢复自动（最高码率）
+  const selectRepresentation = useCallback(
+    (
+      videoUrl: string,
+      kind: "video" | "audio",
+      id: string | null
+    ) => {
+      setSelectedRepresentations((old) => {
+        const next = new Map(old);
+        const key = `${videoUrl}|${kind}`;
+
+        if (id === null) {
+          next.delete(key);
+        } else {
+          next.set(key, id);
+        }
+
         return next;
       });
     },
@@ -215,9 +280,12 @@ export default function App() {
       // 页面切换时清理旧数据
       if (currentTabId !== tab.id) {
         sizeRequested.current.clear();
+        dashRequested.current.clear();
         setVideos([]);
         setHlsResults(new Map());
+        setDashResults(new Map());
         setSelectedVariants(new Map());
+        setSelectedRepresentations(new Map());
         setDownloadTasks(new Map());
         setCurrentTabId(tab.id);
       }
@@ -244,6 +312,18 @@ export default function App() {
           applyHlsResults(hlsResponse.results);
         }
 
+        // 获取当前 Tab 已缓存的 DASH 解析结果
+        const dashResponse = await chrome.runtime.sendMessage({
+          type: "GET_TAB_DASH_INFO",
+          tabId: tab.id,
+        }) as {
+          results?: DashFetchResult[];
+        };
+
+        if (Array.isArray(dashResponse?.results)) {
+          applyDashResults(dashResponse.results);
+        }
+
         // 恢复当前 Tab 的下载任务进度
         const taskResponse = await chrome.runtime.sendMessage({
           type: "GET_DOWNLOAD_TASKS",
@@ -265,6 +345,7 @@ export default function App() {
   }, [
     applyResponse,
     applyHlsResults,
+    applyDashResults,
     applyTasks,
     refreshGlobalTasks,
     currentTabId,
@@ -321,6 +402,40 @@ export default function App() {
       chrome.runtime.onMessage.removeListener(listener);
     };
   }, [currentTabId, applyHlsResult]);
+
+  // 对页面上识别出的 MPD 逐个请求解析（每个 URL 只请求一次）
+  useEffect(() => {
+    if (currentTabId === null) return;
+
+    for (const video of videos) {
+      if (video.kind !== "dash") continue;
+      if (dashResults.has(video.url)) continue;
+      if (dashRequested.current.has(video.url)) continue;
+
+      dashRequested.current.add(video.url);
+
+      void chrome.runtime
+        .sendMessage({
+          type: "GET_DASH_MANIFEST",
+          tabId: currentTabId,
+          url: video.url,
+        })
+        .then((res: { result?: DashFetchResult } | undefined) => {
+          if (res?.result) {
+            applyDashResult(res.result);
+          }
+        })
+        .catch((err) => {
+          // 消息通道异常时落一条失败结果，避免一直停留在加载中
+          applyDashResult({
+            ok: false,
+            url: video.url,
+            error: String(err),
+            fetchedAt: Date.now(),
+          });
+        });
+    }
+  }, [videos, currentTabId, dashResults, applyDashResult]);
 
   // 监听 HLS 分片下载任务进度
   useEffect(() => {
@@ -532,6 +647,9 @@ export default function App() {
         selectedVariants={selectedVariants}
         onSelectVariant={selectVariant}
         onRequestPlaylist={requestPlaylist}
+        dashResults={dashResults}
+        selectedRepresentations={selectedRepresentations}
+        onSelectRepresentation={selectRepresentation}
         downloadTasks={downloadTasks}
         downloadingId={downloadingId}
         onDownload={handleDownload}
@@ -571,7 +689,7 @@ export default function App() {
       )}
 
       <footer className="app-footer">
-        V0.2.6 · MP4 / WebM / HLS · 实时检测
+        V0.2.6.1 · MP4 / WebM / HLS / DASH（预览）· 实时检测
       </footer>
     </div>
   );

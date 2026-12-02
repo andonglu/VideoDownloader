@@ -131,3 +131,25 @@ export interface DashManifest {
   /** 单 Period 时为长度 1 的数组 */
   periods: DashPeriod[];
 }
+
+/** Background 抓取 + 解析 MPD 的结果 */
+export interface DashFetchResult {
+  ok: boolean;
+
+  /** 页面最初发现的 URL */
+  url: string;
+
+  /** HTTP 重定向后的实际 URL */
+  finalUrl?: string;
+
+  /** HTTP 状态码 */
+  httpStatus?: number;
+
+  /** 解析结果 */
+  manifest?: DashManifest;
+
+  /** 失败原因（HTTP 状态 / 超限 / 解析错误） */
+  error?: string;
+
+  fetchedAt: number;
+}
