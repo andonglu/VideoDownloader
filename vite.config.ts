@@ -9,7 +9,21 @@ import manifest from "./manifest.json";
 // offscreen.html 不参与 manifest 声明（由 chrome.offscreen 动态创建），
 // crxjs 不会自动打包，因此在这里显式加入 Rollup 入口。
 export default defineConfig({
-  plugins: [react(), crx({ manifest })],
+  plugins: [
+    react(),
+    crx({ manifest }),
+    {
+      name: "range-test-strip-shebang",
+      apply: () => Boolean(process.env.VITEST),
+      enforce: "pre",
+      transform(code, id) {
+        // Vite's SSR transform inserts imports before the CLI shebang.
+        if (/\/e2e\/media\/server(?:-range)?\.mjs$/.test(id)) {
+          return code.replace(/^#![^\r\n]*/, "");
+        }
+      },
+    },
+  ],
   build: {
     outDir: "dist",
     sourcemap: true,

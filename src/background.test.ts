@@ -79,6 +79,14 @@ const env = vi.hoisted(() => {
       onChanged: { addListener: () => {}, removeListener: () => {} },
       download: vi.fn(async () => 1),
     },
+    storage: {
+      local: {
+        _data: {} as Record<string, unknown>,
+        async get(key: string) { return { [key]: this._data[key] }; },
+        async set(items: Record<string, unknown>) { Object.assign(this._data, items); },
+        async remove(key: string) { delete this._data[key]; },
+      },
+    },
     offscreen: {
       Reason: { BLOBS: "BLOBS" },
       createDocument: vi.fn(async () => {}),

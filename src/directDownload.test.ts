@@ -11,7 +11,9 @@ import {
   listDirectTasks,
   putDirectTask,
 } from "./services/hlsStorage";
-import { resetDefaultTaskQueue } from "./services/taskQueue";
+import * as hlsStorage from "./services/hlsStorage";
+import { getStartFailureIsolation, markStartFailureIsolation } from "./services/startFailureIsolation";
+import { getDefaultTaskQueue, resetDefaultTaskQueue } from "./services/taskQueue";
 
 type MessageListener = (
   message: unknown,
@@ -61,7 +63,14 @@ const env = vi.hoisted(() => {
     return [...items.values()];
   });
 
+  const local: Record<string, unknown> = {};
   const chromeMock = {
+    storage: {
+      local: {
+        get: async (key: string) => ({ [key]: local[key] }),
+        set: async (entries: Record<string, unknown>) => Object.assign(local, entries),
+      },
+    },
     runtime: {
       sendMessage: vi.fn(async () => undefined),
       onMessage: {
@@ -116,7 +125,7 @@ const env = vi.hoisted(() => {
 
   (globalThis as unknown as { chrome: unknown }).chrome = chromeMock;
 
-  return { listeners, changed, items, download, search };
+  return { listeners, changed, items, download, search, cancel: chromeMock.downloads.cancel };
 });
 
 import "./background";
@@ -159,12 +168,14 @@ async function emitDownload(
 beforeEach(async () => {
   env.download.mockClear();
   env.search.mockClear();
+  env.cancel.mockClear();
   env.items.clear();
   resetDefaultTaskQueue({ vodConcurrency: 2 });
   await resetDirectDownloadStateForTests();
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   resetDefaultTaskQueue();
   await closeHlsStorage();
 });
@@ -272,6 +283,146 @@ describe("Direct 统一历史与点播队列", () => {
       listed.tasks.some((entry) => entry.task.id === started.taskId)
     ).toBe(false);
     expect(await listDirectTasks()).toEqual([]);
+  });
+
+  it("原生调用前已提交尝试；绑定写入失败仍持有原生 ID 和点播槽", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    let persistedAtCall: Awaited<ReturnType<typeof listDirectTasks>>[number] | undefined;
+    env.download.mockImplementationOnce(async ({ url }) => {
+      [persistedAtCall] = await listDirectTasks();
+      env.items.set(88, {
+        id: 88, url: url!, filename: "bind.mp4", state: "in_progress",
+        paused: false, bytesReceived: 0, totalBytes: 4096,
+      });
+      return 88;
+    });
+    const put = putDirectTask;
+    vi.spyOn(hlsStorage, "putDirectTask").mockImplementation(async (record) => {
+      if (record.chromeDownloadId !== undefined) throw new Error("绑定事务失败");
+      await put(record);
+    });
+
+    const opened = await send({ type: "DOWNLOAD_VIDEO", url: "https://cdn.test/bind.mp4" }) as {
+      ok: boolean; taskId: string; downloadId: number;
+    };
+    expect(opened).toMatchObject({ ok: true });
+    expect(env.items.has(opened.downloadId)).toBe(true);
+    expect(persistedAtCall).toMatchObject({ taskId: opened.taskId, status: "queued", startAttemptId: expect.any(String) });
+    expect(persistedAtCall?.chromeDownloadId).toBeUndefined();
+    expect(await listDirectTasks()).toEqual([persistedAtCall]);
+    expect(getDefaultTaskQueue().isRunning(opened.taskId)).toBe(true);
+  });
+
+  it("原生调用等待回执时拒绝取消；无有效 ID 的回执不释放槽", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    let entered!: () => void;
+    const calling = new Promise<void>((resolve) => { entered = resolve; });
+    let finish!: (id: number) => void;
+    env.download.mockImplementationOnce(() => new Promise<number>((resolve) => {
+      finish = resolve;
+      entered();
+    }));
+    const start = send({ type: "DOWNLOAD_VIDEO", url: "https://cdn.test/pending.mp4" });
+    await calling;
+    const [attempt] = await listDirectTasks();
+    expect(attempt?.startAttemptId).toEqual(expect.any(String));
+    try {
+      expect(await send({ type: "CANCEL_DIRECT_DOWNLOAD", taskId: attempt.taskId })).toMatchObject({
+        ok: false, error: expect.stringContaining("稍后"),
+      });
+    } finally {
+      finish(NaN);
+    }
+    expect(await start).toMatchObject({ ok: false, error: expect.stringContaining("等待确认") });
+    expect(getDefaultTaskQueue().isRunning(attempt.taskId)).toBe(true);
+    expect(env.cancel).not.toHaveBeenCalled();
+  });
+
+  it("派发意图写入失败时不调用 Chrome，明确拒绝时保存失败并释放槽", async () => {
+    const put = putDirectTask;
+    const spy = vi.spyOn(hlsStorage, "putDirectTask").mockImplementation(async (record) => {
+      if (record.status === "queued" && record.startAttemptId) throw new Error("意图事务失败");
+      await put(record);
+    });
+    expect(await send({ type: "DOWNLOAD_VIDEO", url: "https://cdn.test/intent-fail.mp4" })).toMatchObject({
+      ok: false, error: expect.stringContaining("意图事务失败"),
+    });
+    expect(env.download).not.toHaveBeenCalled();
+    expect(getDefaultTaskQueue().running("vod")).toEqual([]);
+    spy.mockRestore();
+
+    env.download.mockRejectedValueOnce(new Error("原生拒绝"));
+    expect(await send({ type: "DOWNLOAD_VIDEO", url: "https://cdn.test/reject.mp4" })).toMatchObject({
+      ok: false, error: expect.stringContaining("原生拒绝"),
+    });
+    expect(getDefaultTaskQueue().running("vod")).toEqual([]);
+    expect(await listDirectTasks()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceUrl: "https://cdn.test/reject.mp4", status: "failed" }),
+    ]));
+  });
+
+  it.each(["marked", "legacy-queued", "legacy-downloading"] as const)(
+    "冷恢复不重派无绑定尝试（%s）；放弃跟踪先提交，再准许安全排队项晋升",
+    async (variant) => {
+      resetDefaultTaskQueue({ vodConcurrency: 1 });
+      const taskId = "file-unconfirmed";
+      const url = "https://cdn.test/same.mp4";
+      const old = {
+        taskId,
+        tabId: 1,
+        sourceUrl: url,
+        status: variant === "legacy-downloading" ? "downloading" as const : "queued" as const,
+        bytes: 0,
+        startedAt: 1,
+        updatedAt: 2,
+        ...(variant === "marked" ? { startAttemptId: "attempt-before-worker-exit" } : {}),
+      };
+      await putDirectTask(old);
+      await putDirectTask({ ...old, taskId: "file-safe-queued", status: "queued", sourceUrl: "https://cdn.test/safe.mp4", startAttemptId: null });
+      env.items.set(55, { id: 55, url, filename: "same.mp4", state: "in_progress", paused: false, bytesReceived: 0, totalBytes: 4096 });
+
+      const resume = await send({ type: "RESUME_DIRECT_DOWNLOAD", taskId });
+      expect(resume).toMatchObject({ ok: false, error: expect.stringContaining("等待确认") });
+      expect(env.download).not.toHaveBeenCalled();
+      expect(env.search).not.toHaveBeenCalled();
+      expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+      expect(getDefaultTaskQueue().isWaiting("file-safe-queued")).toBe(true);
+
+      const put = putDirectTask;
+      const spy = vi.spyOn(hlsStorage, "putDirectTask").mockRejectedValueOnce(new Error("取消提交失败"));
+      expect(await send({ type: "CANCEL_DIRECT_DOWNLOAD", taskId })).toMatchObject({ ok: false });
+      expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+      expect(env.download).not.toHaveBeenCalled();
+      spy.mockRestore();
+
+      let bindingCommitted!: () => void;
+      const bound = new Promise<void>((resolve) => { bindingCommitted = resolve; });
+      vi.spyOn(hlsStorage, "putDirectTask").mockImplementation(async (record) => {
+        await put(record);
+        if (record.taskId === "file-safe-queued" && record.chromeDownloadId !== undefined) bindingCommitted();
+      });
+      expect(await send({ type: "CANCEL_DIRECT_DOWNLOAD", taskId })).toMatchObject({ ok: true });
+      await bound;
+      expect(env.cancel).not.toHaveBeenCalled();
+      expect(env.items.get(55)?.state).toBe("in_progress");
+      expect(env.download).toHaveBeenCalledTimes(1);
+      expect(env.download).toHaveBeenCalledWith(expect.objectContaining({ url: "https://cdn.test/safe.mp4" }));
+      expect(await hlsStorage.getDirectTask(taskId)).toMatchObject({ status: "canceled", error: expect.stringContaining("未被取消") });
+    }
+  );
+
+  it("旧版无 ID 的排队记录仍可依据已知失败隔离恢复为失败", async () => {
+    const taskId = "file-legacy-isolated";
+    await putDirectTask({
+      taskId, tabId: 1, sourceUrl: "https://cdn.test/isolated.mp4",
+      status: "queued", bytes: 0, startedAt: 1, updatedAt: 2,
+    });
+    await markStartFailureIsolation(taskId, "已知启动失败", "direct");
+    await send({ type: "RESUME_DIRECT_DOWNLOAD", taskId });
+    expect(await hlsStorage.getDirectTask(taskId)).toMatchObject({ status: "failed", error: "已知启动失败" });
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    expect(getDefaultTaskQueue().has(taskId)).toBe(false);
+    expect(env.download).not.toHaveBeenCalled();
   });
 
   it("Service Worker 恢复进行中的下载时按 chromeDownloadId 接回，不新建任务", async () => {

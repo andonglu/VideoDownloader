@@ -50,6 +50,9 @@ export interface DirectDownloadTask {
 
   chromeDownloadId?: number;
 
+  /** null：明确尚未调用 Chrome；缺省：旧记录；字符串：已提交的派发尝试 ID。 */
+  startAttemptId?: string | null;
+
   filename?: string;
 
   error?: string;

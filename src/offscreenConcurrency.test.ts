@@ -203,6 +203,17 @@ function hlsSegment(
   };
 }
 
+function gate() {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => { open = resolve; });
+  return { wait, open };
+}
+
+async function pendingDispatchIds(): Promise<string[]> {
+  const snapshot = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as { pendingDispatchTaskIds: string[] };
+  return snapshot.pendingDispatchTaskIds;
+}
+
 async function seedHls(taskId: string): Promise<void> {
   await putTask(hlsRecord(taskId));
   await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
@@ -527,6 +538,50 @@ describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
     }
   });
 
+  it("同步登记 DASH start 和三个 resume，同 ID 的请求分别完成后才移除", async () => {
+    const dash = gate();
+    const hls = gate();
+    const live = gate();
+    vi.spyOn(hlsStorage, "listDashTasks").mockImplementationOnce(async () => {
+      await dash.wait;
+      return [];
+    });
+    vi.spyOn(hlsStorage, "loadRecoverableTasks").mockImplementationOnce(async () => {
+      await hls.wait;
+      return [];
+    });
+    vi.spyOn(hlsStorage, "listLiveTasks").mockImplementationOnce(async () => {
+      await live.wait;
+      throw new Error("restore failed");
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 404 }));
+    const shared = "pending-shared-task";
+    const responses = [
+      send({ type: "OFFSCREEN_START_DASH_TASK", taskId: "pending-dash-start", tabId: 5, sourceUrl: `${BASE}/missing.mpd` }),
+      send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId: "pending-dash-resume" }),
+      send({ type: "OFFSCREEN_RESUME_TASK", taskId: shared }),
+      send({ type: "OFFSCREEN_RESUME_LIVE", taskId: shared }),
+    ];
+    try {
+      expect(await pendingDispatchIds()).toEqual(["pending-dash-start", "pending-dash-resume", shared]);
+      live.open();
+      expect(await responses[3]).toEqual({ ok: false, error: "直播任务恢复失败：restore failed" });
+      expect(await pendingDispatchIds()).toContain(shared);
+      hls.open();
+      expect(await responses[2]).toMatchObject({ ok: false });
+      expect(await pendingDispatchIds()).toEqual(["pending-dash-start", "pending-dash-resume"]);
+      dash.open();
+      expect(await responses[0]).toEqual({ ok: true });
+      expect(await responses[1]).toMatchObject({ ok: false });
+      expect(await pendingDispatchIds()).toEqual([]);
+    } finally {
+      dash.open();
+      hls.open();
+      live.open();
+      await Promise.all(responses);
+    }
+  });
+
   it("冷恢复的零分片直播不自行抓取；resume 等待恢复并沿用所选清单和未落库索引", async () => {
     await seedLive("cold-live-base");
     const base = (await getLiveTask("cold-live-base"))!;
@@ -595,6 +650,145 @@ describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
       release();
       listSpy.mockRestore();
       await send({ type: "OFFSCREEN_STOP_LIVE", taskId });
+    }
+  });
+});
+
+describe("Offscreen 直播停止提交屏障", () => {
+  const playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,\nlive-seg-0.ts\n#EXTINF:1,\nlive-seg-1.ts\n";
+
+  function startLive(taskId: string) {
+    return send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl: `${BASE}/live.m3u8` });
+  }
+
+  function stopLive(taskId: string) {
+    return send({ type: "OFFSCREEN_STOP_LIVE", taskId });
+  }
+
+  it("等待在途分片和停止事务，只保留提交成功的分片并共享停止回执", async () => {
+    const taskId = "stop-live-segment-barrier";
+    const writeEntered = gate();
+    const writeRelease = gate();
+    const stopEntered = gate();
+    const stopRelease = gate();
+    const save = hlsStorage.saveSegments;
+    const put = hlsStorage.putLiveTask;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+      String(url).endsWith(".m3u8") ? new Response(playlist) : new Response(tsBytes(SEGMENT_BYTES))
+    );
+    const write = vi.spyOn(hlsStorage, "saveSegments").mockImplementationOnce(async (segments) => {
+      writeEntered.open();
+      await writeRelease.wait;
+      return save(segments);
+    });
+    let stopWrites = 0;
+    vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.status === "stopped" && !record.merge) {
+        stopWrites += 1;
+        stopEntered.open();
+        await stopRelease.wait;
+      }
+      return put(record);
+    });
+
+    try {
+      expect(await startLive(taskId)).toEqual({ ok: true });
+      await writeEntered.wait;
+      const requests = fetch.mock.calls.length;
+      let replied = false;
+      const first = stopLive(taskId).then((result) => { replied = true; return result; });
+      const second = stopLive(taskId);
+      expect(await send({ type: "OFFSCREEN_RESUME_LIVE", taskId })).toMatchObject({ ok: false });
+      expect(await startLive(taskId)).toMatchObject({ ok: false });
+      expect(replied).toBe(false);
+      expect(stopWrites).toBe(0);
+      expect(lastLive(taskId)?.status).not.toBe("stopped");
+
+      writeRelease.open();
+      await stopEntered.wait;
+      expect((await getLiveTask(taskId))?.status).not.toBe("stopped");
+      expect(lastLive(taskId)?.status).not.toBe("stopped");
+      expect(replied).toBe(false);
+      expect(write).toHaveBeenCalledTimes(1);
+      stopRelease.open();
+      expect(await Promise.all([first, second])).toEqual([{ ok: true }, { ok: true }]);
+      expect(stopWrites).toBe(1);
+      const record = await getLiveTask(taskId);
+      expect(record).toMatchObject({ status: "stopped", stopReason: "user", recording: { phase: "stopped", stopReason: "user" }, segments: 1, bytes: SEGMENT_BYTES });
+      expect(record?.video.index.records.map(({ identity }) => identity.mediaSequence)).toEqual([0]);
+      expect(await hlsStorage.getSegments(taskId)).toHaveLength(1);
+      expect(lastLive(taskId)).toMatchObject({ status: "stopped", segments: 1 });
+      expect(fetch).toHaveBeenCalledTimes(requests);
+      await waitUntil(() => lastLive(taskId)?.export?.status === "saved");
+    } finally {
+      writeRelease.open();
+      stopRelease.open();
+      await stopLive(taskId);
+    }
+  });
+
+  it("等待初始化元数据，即使旧写入失败也尝试提交；终态失败可重试且不放行新工作", async () => {
+    const taskId = "stop-live-retry";
+    const initialEntered = gate();
+    const initialRelease = gate();
+    const put = hlsStorage.putLiveTask;
+    let stopAttempts = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(playlist));
+    vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.status === "observing") {
+        initialEntered.open();
+        await initialRelease.wait;
+        throw new Error("old write failed");
+      }
+      if (record.taskId === taskId && record.status === "stopped" && ++stopAttempts === 1) {
+        throw new Error("stop write failed");
+      }
+      return put(record);
+    });
+
+    try {
+      await startLive(taskId);
+      await initialEntered.wait;
+      const first = stopLive(taskId);
+      await Promise.resolve();
+      expect(stopAttempts).toBe(0);
+      initialRelease.open();
+      expect(await first).toMatchObject({ ok: false, error: expect.stringContaining("stop write failed") });
+      expect(lastLive(taskId)).toMatchObject({ status: "observing", error: expect.stringContaining("请重试停止") });
+      expect(await getLiveTask(taskId)).toBeUndefined();
+      expect(await startLive(taskId)).toMatchObject({ ok: false });
+      expect(await send({ type: "OFFSCREEN_PAUSE_LIVE", taskId })).toMatchObject({ ok: false });
+      expect(await send({ type: "OFFSCREEN_RESUME_LIVE", taskId })).toMatchObject({ ok: false });
+      expect(await stopLive(taskId)).toEqual({ ok: true });
+      expect(await getLiveTask(taskId)).toMatchObject({ status: "stopped", stopReason: "user", segments: 0, video: { index: { records: [] } } });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      initialRelease.open();
+      await stopLive(taskId);
+    }
+  });
+
+  it("启动清单未返回时停止会取消请求，且不等待网络或启动下一次抓取", async () => {
+    const taskId = "stop-live-starting";
+    const fetchRelease = gate();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await fetchRelease.wait;
+      return new Response(playlist);
+    });
+    const variantUri = `${BASE}/selected.m3u8`;
+    try {
+      expect(await send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl: `${BASE}/live.m3u8`, variantUri })).toEqual({ ok: true });
+      expect(lastLive(taskId)?.status).toBe("starting");
+      expect(await stopLive(taskId)).toEqual({ ok: true });
+      expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(await getLiveTask(taskId)).toMatchObject({ status: "stopped", stopReason: "user", variantUri, segments: 0 });
+      fetchRelease.open();
+      await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(lastLive(taskId)?.status).toBe("stopped");
+    } finally {
+      fetchRelease.open();
+      await stopLive(taskId);
     }
   });
 });

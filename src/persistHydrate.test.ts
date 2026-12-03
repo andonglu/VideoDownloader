@@ -410,7 +410,8 @@ describe("Offscreen 派发回执", () => {
     expect(accepted).toBeDefined();
     const taskId = accepted!.id;
     expect((await getTask(taskId))?.status).not.toBe("failed");
-    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    // 引擎快照只证明当前接管，不能证明其 IndexedDB 状态已提交。
+    expect(await getStartFailureIsolation(taskId)).toMatchObject({ reason: expect.stringContaining("待确认") });
     expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
     expect((await listUnified()).find(({ task }) => task.id === taskId)?.task.status).toBe("downloading");
     expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
@@ -418,6 +419,78 @@ describe("Offscreen 派发回执", () => {
     const next = await startHls("https://cdn.test/hls/behind-accepted.m3u8");
     expect(next.task?.status).toBe("queued");
     expect(startedOffscreenFor(next.task!.id)).toEqual([]);
+  });
+  it("派发回执与快照同时失效时保留执行槽，直到对账确认结束", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    const url = "https://cdn.test/hls/double-fault.m3u8";
+    let remote: HlsDownloadTask | undefined;
+    let syncFails = false;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK" && message.sourceUrl === url) {
+        remote = {
+          id: message.taskId!, tabId: 1, sourceUrl: url, url, status: "downloading",
+          total: 4, completed: 1, failed: 0, bytes: 20, retries: 0,
+          startedAt: Date.now(), updatedAt: Date.now(),
+        };
+        syncFails = true;
+        throw new Error("ack lost");
+      }
+      if (message.type === "OFFSCREEN_SYNC_TASKS" && remote) {
+        if (syncFails) throw new Error("sync lost");
+        return { ok: true, hls: [remote], dash: [], live: [] };
+      }
+      return happyOffscreenResponse(message);
+    });
+
+    expect(await startHls(url)).toMatchObject({ ok: false, error: expect.stringContaining("待确认") });
+    const taskId = remote!.id;
+    expect(await getTask(taskId)).toMatchObject({ status: "queued" });
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+    const next = await startHls("https://cdn.test/hls/after-double-fault.m3u8");
+    expect(next.task?.status).toBe("queued");
+    expect(startedOffscreenFor(next.task!.id)).toEqual([]);
+    expect(await send({ type: "RESUME_HLS_DOWNLOAD", taskId, tabId: 1 })).toMatchObject({ ok: false });
+    expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
+
+    syncFails = false;
+    expect((await listUnified()).find(({ task }) => task.id === taskId)?.task.status).toBe("downloading");
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+    remote = { ...remote!, status: "completed", updatedAt: Date.now() + 1 };
+    await listUnified();
+    await vi.waitFor(() => expect(startedOffscreenFor(next.task!.id)).toEqual(["OFFSCREEN_START_TASK"]));
+    expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
+  });
+
+  it.each([
+    ["PAUSE_HLS_DOWNLOAD", "OFFSCREEN_PAUSE_TASK", "paused"],
+    ["CANCEL_HLS_DOWNLOAD", "OFFSCREEN_CANCEL_TASK", "canceled"],
+  ] as const)("%s 无回执时不放行，随后使用引擎终态对账", async (command, wire, terminal) => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    const url = "https://cdn.test/hls/exit-ack.m3u8";
+    let remote: HlsDownloadTask | undefined;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK" && message.sourceUrl === url) {
+        remote = {
+          id: message.taskId!, tabId: 1, sourceUrl: url, url, status: "downloading",
+          total: 4, completed: 1, failed: 0, bytes: 20, retries: 0,
+          startedAt: Date.now(), updatedAt: Date.now(),
+        };
+      }
+      if (message.type === wire) return undefined;
+      if (message.type === "OFFSCREEN_SYNC_TASKS" && remote) return { ok: true, hls: [remote], dash: [], live: [] };
+      return happyOffscreenResponse(message);
+    });
+    const first = await startHls(url);
+    const taskId = first.task!.id;
+    const next = await startHls("https://cdn.test/hls/after-exit.m3u8");
+    expect(await send({ type: command, taskId, tabId: 1 })).toMatchObject({ ok: false, error: expect.stringContaining("待确认") });
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+    expect(startedOffscreenFor(next.task!.id)).toEqual([]);
+    remote = { ...remote!, status: terminal, updatedAt: Date.now() + 1 };
+    expect(await send({ type: command, taskId, tabId: 1 })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(startedOffscreenFor(next.task!.id)).toEqual(["OFFSCREEN_START_TASK"]));
   });
 });
 
@@ -578,7 +651,7 @@ describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
-        throw new Error("offscreen dispatch failed");
+        return { ok: false, error: "offscreen dispatch failed" };
       }
       return undefined;
     });
@@ -811,7 +884,7 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
-        throw new Error("offscreen dispatch failed");
+        return { ok: false, error: "offscreen dispatch failed" };
       }
       return undefined;
     });
@@ -885,7 +958,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
-        throw new Error("offscreen dispatch failed");
+        return { ok: false, error: "offscreen dispatch failed" };
       }
       return undefined;
     });

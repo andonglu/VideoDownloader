@@ -795,6 +795,7 @@ export async function resetPersistedHydrateStateForTests(
   for (const id of ids) {
     queue.release(id, { promote: false });
     dispatchedTaskIds.delete(id);
+    offscreenDispatches.delete(id);
     taskStartPayloads.delete(id);
   }
   downloadTasks.clear();
@@ -980,6 +981,10 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
         !isActiveEngineStatus("hls-live", current.status)) continue;
     if (!allowRequeue) continue;
 
+    if (recoveringLive && isolationMarks[task.id]?.reason === DISPATCH_PENDING) {
+      delete isolationMarks[task.id]; // 已持久化的录制上下文证明曾接管。
+      await clearStartFailureIsolation(task.id).catch(() => {});
+    }
     const isolated = await adoptIsolatedStartFailure(
       task.id,
       isolationMarks,
@@ -1025,6 +1030,7 @@ async function hydrateDownloadTasks(): Promise<void> {
   queue.setSuspended(true);
   const run = (async () => {
     const snapshot = await readOffscreenTasks();
+    if (snapshot?.pendingDispatchTaskIds?.length) throw new Error(DISPATCH_PENDING);
     if (snapshot) {
       for (const task of snapshot.hls) mergeEngineSnapshot("hls", task, true);
       for (const task of snapshot.dash) mergeEngineSnapshot("dash", task, true);
@@ -1151,6 +1157,9 @@ const LIVE_FREE_STATUSES = new Set(["paused", "stopped", "failed"]);
 
 /** 已经向 Offscreen 发过启动 / 继续的任务。用来区分「从未启动」和「跑过再暂停」。 */
 const dispatchedTaskIds = new Set<string>();
+type OffscreenDispatchAttempt = { item: TaskQueueItem; before?: EngineSnapshot; uncertain: boolean };
+const offscreenDispatches = new Map<string, OffscreenDispatchAttempt>();
+const DISPATCH_PENDING = "派发结果待确认；未自动重新派发";
 
 /** 首次启动所需的载荷，供排队中暂停后再继续时改为 start 而不是 resume。 */
 const taskStartPayloads = new Map<string, TaskQueueItem>();
@@ -1186,6 +1195,8 @@ function mergeEngineSnapshot(engine: OffscreenEngine, task: EngineSnapshot, reco
   const queue = getDefaultTaskQueue();
   const current = engineTask(engine, task.id);
   const active = isActiveEngineStatus(engine, task.status);
+  const before = offscreenDispatches.get(task.id)?.before;
+  if (!active && before?.status === task.status && task.updatedAt <= before.updatedAt) return;
   if (current && task.updatedAt < current.updatedAt) return;
   if (current && task.updatedAt === current.updatedAt && !recover &&
       current.status !== task.status && !queue.isRunning(task.id)) return;
@@ -1222,6 +1233,10 @@ function onEngineStatus(
 
   if (!free) return;
 
+  if (engine !== "direct") {
+    const attempt = offscreenDispatches.get(taskId);
+    if (attempt?.uncertain) offscreenDispatches.delete(taskId);
+  }
   const queue = getDefaultTaskQueue();
   if (!queue.isRunning(taskId)) return;
 
@@ -1457,6 +1472,7 @@ type OffscreenTaskSnapshot = {
   hls: HlsDownloadTask[];
   dash: DashDownloadTask[];
   live: LiveRecordingTask[];
+  pendingDispatchTaskIds?: string[];
 };
 
 async function readOffscreenTasks(): Promise<OffscreenTaskSnapshot | undefined> {
@@ -1472,35 +1488,79 @@ async function readOffscreenTasks(): Promise<OffscreenTaskSnapshot | undefined> 
   return snapshot;
 }
 
+type DispatchOutcome = { status: "accepted" } | { status: "rejected" | "unknown"; error: string };
+
+function pendingOffscreenDispatch(snapshot: OffscreenTaskSnapshot | undefined, id: string): boolean {
+  return snapshot?.pendingDispatchTaskIds?.includes(id) === true;
+}
+
+function inspectOffscreenDispatch(
+  attempt: { item: TaskQueueItem; before?: EngineSnapshot },
+  snapshot: OffscreenTaskSnapshot | undefined
+): DispatchOutcome {
+  const { item, before } = attempt;
+  const { engine, id } = item;
+  if (engine === "direct") throw new Error("Direct 不使用 Offscreen 派发");
+  const remote = (engine === "hls" ? snapshot?.hls :
+    engine === "dash" ? snapshot?.dash : snapshot?.live)?.find((task) => task.id === id);
+  const current = engineTask(engine, id);
+  if (remote && (isActiveEngineStatus(engine, remote.status) ||
+      (remote.status !== "queued" && (!before || remote.updatedAt > before.updatedAt ||
+        (remote.updatedAt === before.updatedAt && remote.status !== before.status))))) {
+    mergeEngineSnapshot(engine, remote);
+    return { status: "accepted" };
+  }
+  if (current && current.status !== "queued" && (!before || current.updatedAt > before.updatedAt ||
+      current.status !== before.status)) return { status: "accepted" };
+  if (pendingOffscreenDispatch(snapshot, id)) return { status: "unknown", error: DISPATCH_PENDING };
+  if (snapshot) {
+    return { status: "rejected", error: "下载引擎清单确认未接管任务" };
+  }
+  return { status: "unknown", error: DISPATCH_PENDING };
+}
+
 async function sendDispatchCommand(
   item: TaskQueueItem,
   message: { type: string; taskId: string; [key: string]: unknown }
 ): Promise<void> {
-  const { engine } = item;
-  if (engine === "direct") throw new Error("Direct 不使用 Offscreen 派发");
-  const before = engineTask(item.engine, item.id);
-  let response: { ok?: boolean; error?: string } | undefined;
-  let reason = "未收到下载引擎的派发回执";
+  const { engine, id } = item;
+  const attempt = { item, before: engineTask(engine, id), uncertain: false };
+  offscreenDispatches.set(id, attempt);
+  let sent = false;
   try {
-    response = await chrome.runtime.sendMessage(message);
-  } catch (error) {
-    reason = `未收到下载引擎的派发回执：${persistErrorMessage(error)}`;
+    // 先留下派发意图；Worker 中断后，排队记录不能因此盲目重发。
+    if (item.mode === "start") await markStartFailureIsolation(id, DISPATCH_PENDING, engine);
+    if (getDefaultTaskQueue().get(id) !== item) throw new Error("任务的派发已失效");
+    sent = true;
+    const response = await chrome.runtime.sendMessage(message).catch(() => undefined) as
+      { ok?: boolean; error?: string } | undefined;
+    const outcome: DispatchOutcome = response?.ok === true ? { status: "accepted" } :
+      response?.ok === false ? { status: "rejected", error: response.error ?? "下载引擎拒绝派发" } :
+      inspectOffscreenDispatch(attempt, await readOffscreenTasks().catch(() => undefined));
+    if (outcome.status === "accepted") return;
+    if (outcome.status === "unknown") {
+      attempt.uncertain = true;
+      dispatchedTaskIds.add(id);
+      throw new Error(outcome.error);
+    }
+    throw new Error(outcome.error);
+  } finally {
+    if (offscreenDispatches.get(id) === attempt && (!sent || !attempt.uncertain)) offscreenDispatches.delete(id);
   }
-  if (response?.ok === true) return;
-  if (response?.ok === false) throw new Error(response.error ?? "下载引擎拒绝派发");
+}
 
-  // 消息通道关闭并不等于引擎没有接管。先查同一执行器，不重发命令。
-  const snapshot = await readOffscreenTasks().catch(() => undefined);
-  const remote = (item.engine === "hls" ? snapshot?.hls :
-    item.engine === "dash" ? snapshot?.dash : snapshot?.live)?.find((task) => task.id === item.id);
-  const current = engineTask(item.engine, item.id);
-  if (remote && (isActiveEngineStatus(item.engine, remote.status) ||
-      (remote.status !== "queued" && (!before || remote.updatedAt > before.updatedAt)))) {
-    mergeEngineSnapshot(engine, remote);
-    return;
+async function reconcileOffscreenDispatches(
+  snapshot: OffscreenTaskSnapshot | undefined,
+  attempts: ReadonlyMap<string, OffscreenDispatchAttempt>
+): Promise<void> {
+  if (!snapshot) return;
+  for (const [id, attempt] of attempts) {
+    if (offscreenDispatches.get(id) !== attempt) continue;
+    const outcome = inspectOffscreenDispatch(attempt, snapshot);
+    if (outcome.status === "unknown") continue;
+    offscreenDispatches.delete(id);
+    if (outcome.status === "rejected") await rejectAdmitted(attempt.item, new Error(outcome.error));
   }
-  if (current && current !== before && current.status !== "queued") return;
-  throw new Error(reason);
 }
 
 async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
@@ -1585,17 +1645,29 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
   dispatchedTaskIds.add(item.id);
 }
 
+async function rejectAdmitted(item: TaskQueueItem, error: unknown): Promise<{ persistError?: string }> {
+  const marked = item.mode === "resume" && item.engine !== "direct"
+    ? {} // 拒绝继续不应覆盖已保存的下载计划和分片。
+    : await markQueueItemFailed(item, error);
+  if (!marked.persistError && item.engine !== "direct" && item.mode === "start") {
+    await clearStartFailureIsolation(item.id).catch(() => {});
+  }
+  if (getDefaultTaskQueue().get(item.id) === item) {
+    dispatchedTaskIds.delete(item.id);
+    const next = getDefaultTaskQueue().release(item.id, { promote: true });
+    void startAdmittedMaybe(next);
+  }
+  return marked;
+}
+
 async function startAdmitted(item: TaskQueueItem): Promise<void> {
   try {
     await dispatchQueueItem(item);
   } catch (error) {
-    const next = getDefaultTaskQueue().release(item.id, {
-      promote: true,
-    });
-    void startAdmittedMaybe(next);
-    const marked = item.mode === "resume" && item.engine !== "direct"
-      ? {} // 拒绝继续不应覆盖已保存的下载计划和分片。
-      : await markQueueItemFailed(item, error);
+    // 同一个派发已由终态消息释放时，迟到的错误不得改变下一轮状态。
+    if (getDefaultTaskQueue().get(item.id) !== item) throw error;
+    if (offscreenDispatches.get(item.id)?.uncertain) throw error;
+    const marked = await rejectAdmitted(item, error);
     if (marked.persistError) {
       throw new Error(
         `${persistErrorMessage(error)}；失败状态未能保存：${marked.persistError}`
@@ -1614,7 +1686,7 @@ async function startAdmittedMaybe(
 }
 
 function wasNeverStarted(taskId: string): boolean {
-  return !dispatchedTaskIds.has(taskId);
+  return !dispatchedTaskIds.has(taskId) && !offscreenDispatches.has(taskId);
 }
 
 function rememberStartPayload(item: TaskQueueItem): void {
@@ -1653,6 +1725,9 @@ function clearHlsForSource(tabId: number, sourceUrl: string): void {
       continue;
     }
 
+    if (offscreenDispatches.has(id) || queue.isRunning(id)) {
+      throw new Error("已有同源任务正在执行或等待确认，请先停止旧任务");
+    }
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
     downloadTasks.delete(id);
@@ -1679,6 +1754,9 @@ function clearDashForSource(tabId: number, sourceUrl: string): void {
       continue;
     }
 
+    if (offscreenDispatches.has(id) || queue.isRunning(id)) {
+      throw new Error("已有同源任务正在执行或等待确认，请先停止旧任务");
+    }
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
     dashTasks.delete(id);
@@ -1705,6 +1783,9 @@ function clearLiveForSource(tabId: number, sourceUrl: string): void {
       continue;
     }
 
+    if (offscreenDispatches.has(id) || queue.isRunning(id)) {
+      throw new Error("已有同源任务正在执行或等待确认，请先停止旧任务");
+    }
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
 
@@ -1738,6 +1819,19 @@ function broadcastDirectTask(task: DirectDownloadTask): void {
 }
 
 const chromeDownloadIndex = new Map<number, string>();
+const directStartsInFlight = new Set<string>();
+const directUnboundCancels = new Map<string, Promise<void>>();
+const directUnconfirmed =
+  "等待确认：浏览器可能已有下载，请先检查浏览器下载列表；取消只会放弃扩展跟踪";
+
+function hasUnboundDirectAttempt(task: DirectDownloadTask): boolean {
+  if (typeof task.chromeDownloadId === "number") return false;
+  return (
+    (task.status === "queued" && task.startAttemptId !== null) ||
+    task.status === "downloading" ||
+    (task.status === "paused" && typeof task.startAttemptId === "string")
+  );
+}
 
 let lastDirectPersistAt = new Map<string, number>();
 
@@ -1749,8 +1843,8 @@ async function persistDirectTask(
   const last = lastDirectPersistAt.get(task.id) ?? 0;
   const statusChanged = force || isDirectFreeStatus(task.status) || task.status === "queued";
   if (!statusChanged && now - last < 1000) return;
-  lastDirectPersistAt.set(task.id, now);
   await putDirectTask(recordFromDirectTask(task));
+  lastDirectPersistAt.set(task.id, now);
 }
 
 function rememberChromeId(task: DirectDownloadTask): void {
@@ -1789,32 +1883,59 @@ function upsertDirectTask(task: DirectDownloadTask, persist = true): void {
 async function startDirectChromeDownload(
   item: TaskQueueItem
 ): Promise<void> {
+  const cancel = directUnboundCancels.get(item.id);
+  if (cancel) await cancel.catch(() => {});
   const task = directTasks.get(item.id);
-  if (!task) {
-    throw new Error("任务不存在");
+  if (!task || task.status !== "queued" || !getDefaultTaskQueue().isRunning(item.id)) return;
+
+  // 已提交尝试可能已经产生原生下载；不能再次派发同一份记录。
+  if (hasUnboundDirectAttempt(task) || directStartsInFlight.has(task.id)) return;
+
+  directStartsInFlight.add(task.id);
+  try {
+    const leaf =
+      task.filename && task.filename.includes(".")
+        ? task.filename
+        : fileNameFromUrl(task.sourceUrl, "file");
+    const attempt: DirectDownloadTask = {
+      ...task,
+      startAttemptId: crypto.randomUUID(),
+      updatedAt: Date.now(),
+    };
+    await persistDirectTask(attempt, true);
+    upsertDirectTask({ ...attempt, error: directUnconfirmed }, false);
+
+    // API 拒绝时交给明确失败路径；收到 ID 后，绑定失败不能按启动失败释放槽。
+    const downloadId = await chrome.downloads.download({
+      url: task.sourceUrl,
+      filename: `VideoDownloader/${leaf}`,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+    if (!Number.isInteger(downloadId)) return;
+
+    let updated: DirectDownloadTask = {
+      ...attempt,
+      chromeDownloadId: downloadId,
+      filename: leaf,
+      status: "downloading",
+      error: undefined,
+      updatedAt: Date.now(),
+    };
+    try {
+      await persistDirectTask(updated, true);
+    } catch (error) {
+      console.warn("Direct 已由浏览器接受，但原生 ID 绑定未能保存：", error);
+      updated = { ...updated, error: "浏览器下载已开始，但下载 ID 未能保存" };
+    }
+    upsertDirectTask(updated, false);
+    // 下载可能在绑定提交期间完成，此时 onChanged 尚无法关联任务。
+    await onChromeDownloadChanged({ id: downloadId }).catch((error) => {
+      console.warn("Direct 下载状态对账未能保存：", error);
+    });
+  } finally {
+    directStartsInFlight.delete(task.id);
   }
-
-  const leaf =
-    task.filename && task.filename.includes(".")
-      ? task.filename
-      : fileNameFromUrl(task.sourceUrl, "file");
-
-  const downloadId = await chrome.downloads.download({
-    url: task.sourceUrl,
-    filename: `VideoDownloader/${leaf}`,
-    saveAs: false,
-    conflictAction: "uniquify",
-  });
-
-  const updated: DirectDownloadTask = {
-    ...task,
-    chromeDownloadId: downloadId,
-    filename: leaf,
-    status: "downloading",
-    updatedAt: Date.now(),
-  };
-  upsertDirectTask(updated, true);
-  await persistDirectTask(updated, true);
 }
 
 export async function resetDirectDownloadStateForTests(): Promise<void> {
@@ -1905,8 +2026,7 @@ async function hydrateDirectTasks(): Promise<void> {
       await clearStartFailureIsolation(task.id).catch(() => {});
     }
 
-    if (task.status === "queued" || task.status === "downloading") {
-      if (!allowRequeue) continue;
+    if (task.status === "queued" || hasUnboundDirectAttempt(task)) {
       const isolated = await adoptIsolatedStartFailure(
         task.id,
         isolationMarks,
@@ -1938,29 +2058,39 @@ async function hydrateDirectTasks(): Promise<void> {
         }
       );
       if (isolated) continue;
-      const queued: DirectDownloadTask = {
-        ...task,
-        status: "queued",
-        updatedAt: Date.now(),
-      };
-      upsertDirectTask(queued, true);
+      if (hasUnboundDirectAttempt(task)) {
+        upsertDirectTask({ ...task, status: "queued", error: directUnconfirmed }, false);
+        queue.adoptRunning({
+          id: task.id,
+          pool: "vod",
+          engine: "direct",
+          mode: "start",
+          tabId: task.tabId,
+          sourceUrl: task.sourceUrl,
+          priority: 0,
+          enqueuedAt: task.startedAt,
+        });
+        continue;
+      }
+      if (!allowRequeue) continue;
       rememberStartPayload({
-        id: queued.id,
+        id: task.id,
         pool: "vod",
         engine: "direct",
         mode: "start",
-        tabId: queued.tabId,
-        sourceUrl: queued.sourceUrl,
+        tabId: task.tabId,
+        sourceUrl: task.sourceUrl,
         priority: 0,
-        enqueuedAt: queued.startedAt,
+        enqueuedAt: task.startedAt,
       });
       const decision = queue.request({
-        id: queued.id,
+        id: task.id,
         pool: "vod",
         engine: "direct",
         mode: "start",
-        tabId: queued.tabId,
-        sourceUrl: queued.sourceUrl,
+        tabId: task.tabId,
+        sourceUrl: task.sourceUrl,
+        enqueuedAt: task.startedAt,
       });
       if (decision.admitted) {
         await startAdmittedMaybe(decision.item);
@@ -1993,12 +2123,13 @@ async function startDirectDownload(
     status: "queued",
     bytes: 0,
     filename,
+    startAttemptId: null,
     startedAt: now,
     updatedAt: now,
   };
 
-  upsertDirectTask(task, true);
   await persistDirectTask(task, true);
+  upsertDirectTask(task, false);
 
   const request = {
     id: task.id,
@@ -2033,6 +2164,36 @@ async function controlDirectDownload(
   if (!task) return { ok: false, error: "任务不存在" };
 
   const queue = getDefaultTaskQueue();
+  if (directStartsInFlight.has(taskId)) {
+    return { ok: false, error: "正在确认浏览器下载，请稍后再操作" };
+  }
+
+  if (typeof task.chromeDownloadId !== "number") {
+    if (type !== "CANCEL_DIRECT_DOWNLOAD" && hasUnboundDirectAttempt(task)) {
+      return { ok: false, error: directUnconfirmed };
+    }
+    if (type === "CANCEL_DIRECT_DOWNLOAD" && task.status === "queued") {
+      let cancel = directUnboundCancels.get(taskId);
+      if (!cancel) {
+        cancel = (async () => {
+          const canceled: DirectDownloadTask = {
+            ...task,
+            status: "canceled",
+            error: hasUnboundDirectAttempt(task)
+              ? "已放弃扩展跟踪；浏览器中的下载（如有）未被取消"
+              : undefined,
+            updatedAt: Date.now(),
+          };
+          await persistDirectTask(canceled, true);
+          upsertDirectTask(canceled, false);
+          void startAdmittedMaybe(queue.release(taskId, { promote: true }));
+        })().finally(() => directUnboundCancels.delete(taskId));
+        directUnboundCancels.set(taskId, cancel);
+      }
+      await cancel;
+      return { ok: true };
+    }
+  }
 
   if (type === "CANCEL_DIRECT_DOWNLOAD") {
     if (typeof task.chromeDownloadId === "number") {
@@ -2147,7 +2308,7 @@ async function onChromeDownloadChanged(
   if (!item) return;
 
   const updated = applyChromeItemToTask(current, item);
-  upsertDirectTask(updated, true);
+  upsertDirectTask(updated, false);
   await persistDirectTask(
     updated,
     updated.status !== current.status || isDirectFreeStatus(updated.status)
@@ -2314,6 +2475,33 @@ async function getLiveRecordings(): Promise<LiveRecordingTask[]> {
   return [...liveTasks.values()];
 }
 
+async function controlOffscreenExit(
+  engine: OffscreenEngine, taskId: string, type: string,
+  status: "paused" | "canceled" | "stopped"
+): Promise<{ ok: boolean; error?: string }> {
+  const queue = getDefaultTaskQueue();
+  const slot = queue.get(taskId);
+  if (offscreenDispatches.get(taskId)?.uncertain === false) return { ok: false, error: DISPATCH_PENDING };
+  await ensureOffscreenDocument();
+  const response = await chrome.runtime.sendMessage({ type, taskId }).catch(() => undefined) as
+    { ok?: boolean; error?: string } | undefined;
+  if (response?.ok === false) return { ok: false, error: response.error ?? "操作失败" };
+  if (response?.ok !== true) {
+    const snapshot = await readOffscreenTasks().catch(() => undefined);
+    const remote = (engine === "hls" ? snapshot?.hls : engine === "dash" ? snapshot?.dash : snapshot?.live)
+      ?.find((task) => task.id === taskId);
+    if (remote?.status !== status || snapshot?.pendingDispatchTaskIds?.includes(taskId)) {
+      return { ok: false, error: "操作结果待确认；未释放执行槽位" };
+    }
+    if (queue.get(taskId) === slot) mergeEngineSnapshot(engine, remote);
+  }
+  if (queue.get(taskId) === slot) {
+    if (queue.isWaiting(taskId)) queue.release(taskId, { promote: false });
+    onEngineStatus(engine, taskId, status);
+  }
+  return { ok: true };
+}
+
 async function controlLiveRecording(
   action: "pause" | "resume" | "stop" | "merge" | "retry-save",
   taskId: string,
@@ -2332,19 +2520,7 @@ async function controlLiveRecording(
         return { ok: true };
       }
 
-      await ensureOffscreenDocument();
-      const result = (await chrome.runtime.sendMessage({
-        type: "OFFSCREEN_PAUSE_LIVE",
-        taskId,
-      })) as { ok?: boolean; error?: string };
-
-      if (result?.ok === false) {
-        return { ok: false, error: result.error };
-      }
-
-      if (queue.isWaiting(taskId)) queue.release(taskId, { promote: false });
-      onEngineStatus("hls-live", taskId, "paused");
-      return { ok: true, error: result?.error };
+      return await controlOffscreenExit("hls-live", taskId, "OFFSCREEN_PAUSE_LIVE", "paused");
     }
 
     if (action === "stop") {
@@ -2357,19 +2533,8 @@ async function controlLiveRecording(
         return { ok: true };
       }
 
-      await ensureOffscreenDocument();
-      const result = (await chrome.runtime.sendMessage({
-        type: "OFFSCREEN_STOP_LIVE",
-        taskId,
-      })) as { ok?: boolean; error?: string };
+      return await controlOffscreenExit("hls-live", taskId, "OFFSCREEN_STOP_LIVE", "stopped");
 
-      if (result?.ok === false) {
-        return { ok: false, error: result.error };
-      }
-
-      if (queue.isWaiting(taskId)) queue.release(taskId, { promote: false });
-      onEngineStatus("hls-live", taskId, "stopped");
-      return { ok: true, error: result?.error };
     }
 
     if (action === "resume") {
@@ -2377,6 +2542,7 @@ async function controlLiveRecording(
         return { ok: false, error: "任务不存在，请重新启动录制" };
       }
 
+      if (offscreenDispatches.has(taskId)) return { ok: false, error: DISPATCH_PENDING };
       if (
         queue.isRunning(taskId) &&
         local.status !== "paused" &&
@@ -2531,19 +2697,7 @@ async function controlHlsDownload(
       return { ok: true };
     }
 
-    await ensureOffscreenDocument();
-
-    const response = (await chrome.runtime.sendMessage({
-      type: "OFFSCREEN_PAUSE_TASK",
-      taskId,
-    })) as { ok?: boolean; error?: string } | undefined;
-
-    if (response && response.ok === false) {
-      return { ok: false, error: response.error ?? "操作失败" };
-    }
-
-    onEngineStatus("hls", taskId, "paused");
-    return { ok: true };
+    return controlOffscreenExit("hls", taskId, "OFFSCREEN_PAUSE_TASK", "paused");
   }
 
   if (type === "CANCEL_HLS_DOWNLOAD") {
@@ -2554,22 +2708,11 @@ async function controlHlsDownload(
       return { ok: true };
     }
 
-    await ensureOffscreenDocument();
-
-    const response = (await chrome.runtime.sendMessage({
-      type: "OFFSCREEN_CANCEL_TASK",
-      taskId,
-    })) as { ok?: boolean; error?: string } | undefined;
-
-    if (response && response.ok === false) {
-      return { ok: false, error: response.error ?? "操作失败" };
-    }
-
-    onEngineStatus("hls", taskId, "canceled");
-    return { ok: true };
+    return controlOffscreenExit("hls", taskId, "OFFSCREEN_CANCEL_TASK", "canceled");
   }
 
   if (type === "RESUME_HLS_DOWNLOAD") {
+    if (offscreenDispatches.has(taskId)) return { ok: false, error: DISPATCH_PENDING };
     if (queue.isRunning(taskId) && task.status === "downloading") {
       return { ok: true };
     }
@@ -2731,6 +2874,7 @@ async function controlDashDownload(
   if (type === "RESUME_DASH_DOWNLOAD") {
     if (!local) return { ok: false, error: "任务不存在" };
 
+    if (offscreenDispatches.has(taskId)) return { ok: false, error: DISPATCH_PENDING };
     if (queue.isRunning(taskId) && local.status === "downloading") {
       return { ok: true };
     }
@@ -2769,6 +2913,9 @@ async function controlDashDownload(
   const target = DASH_CONTROL_TARGETS[type];
 
   if (!target) return { ok: false, error: "未知操作" };
+  if (type === "PAUSE_DASH_DOWNLOAD" || type === "CANCEL_DASH_DOWNLOAD") {
+    return controlOffscreenExit("dash", taskId, target, type === "PAUSE_DASH_DOWNLOAD" ? "paused" : "canceled");
+  }
 
   await ensureOffscreenDocument();
 
@@ -2782,12 +2929,6 @@ async function controlDashDownload(
       ok: false,
       error: response.error ?? "操作失败",
     };
-  }
-
-  if (type === "PAUSE_DASH_DOWNLOAD") {
-    onEngineStatus("dash", taskId, "paused");
-  } else if (type === "CANCEL_DASH_DOWNLOAD") {
-    onEngineStatus("dash", taskId, "canceled");
   }
 
   return { ok: true };
@@ -2956,7 +3097,8 @@ chrome.runtime.onMessage.addListener(
         queue.setSuspended(true);
         for (const id of queue.running()) {
           const item = queue.get(id);
-          if (item && item.engine !== "direct" && dispatchedTaskIds.has(id)) {
+          if (item && item.engine !== "direct" && (dispatchedTaskIds.has(id) || offscreenDispatches.has(id))) {
+            offscreenDispatches.delete(id);
             queue.release(id, { promote: false });
           }
         }
@@ -3486,7 +3628,9 @@ chrome.runtime.onMessage.addListener(
       hydrateDownloadTasks()
         .catch(() => {})
         .then(async () => {
+          const attempts = new Map([...offscreenDispatches].filter(([, attempt]) => attempt.uncertain));
           const snapshot = await readOffscreenTasks().catch(() => undefined);
+          await reconcileOffscreenDispatches(snapshot, attempts);
           for (const task of snapshot?.hls ?? []) mergeEngineSnapshot("hls", task);
           for (const task of snapshot?.dash ?? []) mergeEngineSnapshot("dash", task);
           for (const task of snapshot?.live ?? []) mergeEngineSnapshot("hls-live", task);
@@ -3569,6 +3713,10 @@ chrome.runtime.onMessage.addListener(
 
       startDirectDownload(tabId, url, kind)
         .then((task) => {
+          if (hasUnboundDirectAttempt(task)) {
+            sendResponse({ ok: false, taskId: task.id, error: directUnconfirmed });
+            return;
+          }
           sendResponse({
             ok: true,
             taskId: task.id,

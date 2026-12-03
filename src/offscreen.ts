@@ -11,7 +11,6 @@
  */
 import { parseHlsPlaylist } from "./services/hlsParser";
 import {
-  classifySnapshot,
   createRecordingState,
   reduceRecordingState,
   restoreRecordingState,
@@ -321,8 +320,11 @@ function update(
   broadcast(next);
 }
 
-async function fetchPlaylistText(url: string): Promise<string> {
+async function fetchPlaylistText(url: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
   const timeout = setTimeout(
     () => controller.abort(),
     PLAYLIST_TIMEOUT_MS
@@ -356,6 +358,7 @@ async function fetchPlaylistText(url: string): Promise<string> {
     return await response.text();
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -368,7 +371,8 @@ async function fetchPlaylistText(url: string): Promise<string> {
  */
 async function resolveMediaPlaylist(
   sourceUrl: string,
-  variantUri: string | null
+  variantUri: string | null,
+  signal?: AbortSignal
 ): Promise<{
   playlistUrl: string;
   plan: HlsFragmentPlan;
@@ -381,7 +385,7 @@ async function resolveMediaPlaylist(
   let playlistUrl = sourceUrl;
 
   let playlist = parseHlsPlaylist(
-    await fetchPlaylistText(playlistUrl),
+    await fetchPlaylistText(playlistUrl, signal),
     playlistUrl
   );
 
@@ -416,7 +420,7 @@ async function resolveMediaPlaylist(
       const audioUrl = rendition.uri;
 
       const audioPlaylist = parseHlsPlaylist(
-        await fetchPlaylistText(audioUrl),
+        await fetchPlaylistText(audioUrl, signal),
         audioUrl
       );
 
@@ -431,7 +435,7 @@ async function resolveMediaPlaylist(
 
     playlistUrl = targetUri;
     playlist = parseHlsPlaylist(
-      await fetchPlaylistText(playlistUrl),
+      await fetchPlaylistText(playlistUrl, signal),
       playlistUrl
     );
   }
@@ -2479,10 +2483,22 @@ interface LiveRuntime {
   retries: number;
   video: LiveTrackRuntime;
   audio?: LiveTrackRuntime;
+  writes: Set<Promise<void>>;
+  stopRequested?: boolean;
 }
 
+type LiveStopResult = { ok: boolean; error?: string };
 const liveTasks = new Map<string, LiveRecordingTask>();
 const liveRuntimes = new Map<string, LiveRuntime>();
+const liveStarting = new Map<string, { controller: AbortController; variantUri: string | null }>();
+// 失败后保留停止意图，阻止重新开始录制，允许重试提交终态。
+const liveStopping = new Map<string, Promise<LiveStopResult> | undefined>();
+
+function trackLiveWrite(runtime: LiveRuntime, write: () => Promise<void>): Promise<void> {
+  const pending = write().finally(() => runtime.writes.delete(pending));
+  runtime.writes.add(pending);
+  return pending;
+}
 
 /** 合并产物缓存，供导出与重试保存复用 */
 const liveMerged = new Map<string, HlsMergeResult>();
@@ -2536,13 +2552,12 @@ function storedLiveTrack(
 }
 
 /** 把录制状态机 + B 索引 + 进度写进独立 store */
-async function persistLiveTask(
-  runtime: LiveRuntime
-): Promise<void> {
-  const task = liveTasks.get(runtime.taskId);
-  if (!task) return;
-
-  const record: StoredLiveTask = {
+function liveTaskRecord(
+  runtime: LiveRuntime,
+  task: LiveRecordingTask,
+  recording = runtime.state
+): StoredLiveTask {
+  return {
     taskId: task.id,
     tabId: task.tabId,
     sourceUrl: task.sourceUrl,
@@ -2550,7 +2565,7 @@ async function persistLiveTask(
     variantUri: runtime.variantUri,
     status: task.status,
     kind: task.kind,
-    recording: serializeRecordingState(runtime.state),
+    recording: serializeRecordingState(recording),
     video: storedLiveTrack(runtime.video),
     audio: runtime.audio
       ? storedLiveTrack(runtime.audio)
@@ -2570,8 +2585,12 @@ async function persistLiveTask(
     startedAt: task.startedAt,
     updatedAt: task.updatedAt,
   };
+}
 
-  await putLiveTask(record);
+function persistLiveTask(runtime: LiveRuntime, task = liveTasks.get(runtime.taskId)): Promise<void> {
+  if (!task) return Promise.resolve();
+  const record = liveTaskRecord(runtime, task);
+  return trackLiveWrite(runtime, () => putLiveTask(record));
 }
 
 /** 等待一个可被停止信号中断的休眠 */
@@ -2655,15 +2674,15 @@ async function downloadLiveInit(
 ): Promise<void> {
   if (track.initDone) return;
 
-  const plan = planHlsFragments(playlist);
+  const initFragment = planHlsFragments(playlist).init;
 
-  if (!plan.init) {
+  if (!initFragment) {
     track.initDone = true;
     return;
   }
 
   const [result] = await downloadSegments(
-    [plan.init],
+    [initFragment],
     {
       concurrency: 1,
       maxRetries: MAX_RETRIES,
@@ -2681,17 +2700,12 @@ async function downloadLiveInit(
     );
   }
 
-  track.init = result;
-  await persistLiveSegment(
-    runtime.taskId,
-    track.initType,
-    "init",
-    plan.init.uri,
-    result,
-    true
-  );
-  track.bytes += result.bytes;
-  track.initDone = true;
+  await trackLiveWrite(runtime, async () => {
+    await persistLiveSegment(runtime.taskId, track.initType, "init", initFragment.uri, result, true);
+    track.init = result;
+    track.bytes += result.bytes;
+    track.initDone = true;
+  });
 }
 
 function liveTrackSpec(
@@ -2760,21 +2774,17 @@ async function runLiveTrack(
 
   let failed = 0;
 
-  for (let i = 0; i < added.length; i += 1) {
+  for (let i = 0; i < added.length && !runtime.stopRequested; i += 1) {
     const record = added[i];
     const result = results[i];
 
     if (result?.ok && result.blob) {
       const key = identityKey(record.identity);
-      await persistLiveSegment(
-        runtime.taskId,
-        track.mediaType,
-        key,
-        record.uri,
-        result
-      );
-      track.segments += 1;
-      track.bytes += result.bytes;
+      await trackLiveWrite(runtime, async () => {
+        await persistLiveSegment(runtime.taskId, track.mediaType, key, record.uri, result);
+        track.segments += 1;
+        track.bytes += result.bytes;
+      });
     } else {
       forgetSegment(track.index, record.identity);
       failed += 1;
@@ -2801,7 +2811,8 @@ async function fetchLivePlaylist(
     if (!alive()) throw new Error("录制已停止");
 
     try {
-      const text = await fetchPlaylistText(url);
+      const text = await fetchPlaylistText(url, runtime.controller.signal);
+      if (!alive()) throw new Error("录制已停止");
       const playlist = parseHlsPlaylist(text, url);
 
       if (playlist.type !== "media") {
@@ -2886,7 +2897,7 @@ async function refreshLive(
   if (!alive()) return { stopped: false, refreshMs: 0 };
   const stopped = runtime.state.phase === "stopped";
 
-  updateLive(runtime.taskId, {
+  const progress: Partial<LiveRecordingTask> = {
     status: stopped ? "stopped" : runtime.state.phase === "observing" ? "observing" : "recording",
     kind: runtime.state.kind,
     segments: runtime.video.segments,
@@ -2901,15 +2912,19 @@ async function refreshLive(
       video.failed + audioFailed > 0
         ? `${video.failed + audioFailed} 个分片下载失败，将在下一轮重试`
         : undefined,
-  });
+  };
 
-  try {
+  if (stopped) {
+    const task = liveTasks.get(runtime.taskId)!;
+    const next = { ...task, ...progress, updatedAt: Date.now() };
+    await persistLiveTask(runtime, next);
+    if (alive()) {
+      liveTasks.set(runtime.taskId, next);
+      broadcastLive(next);
+    }
+  } else {
+    updateLive(runtime.taskId, progress);
     await persistLiveTask(runtime);
-  } catch (error) {
-    updateLive(runtime.taskId, {
-      error: `录制状态持久化失败：${errorText(error)}`,
-    });
-    throw error;
   }
 
   return {
@@ -2939,14 +2954,6 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
 
     if (!alive()) return;
 
-    updateLive(runtime.taskId, {
-      status: "stopped",
-      stopReason: runtime.state.stopReason ?? "user",
-      error: undefined,
-    });
-    await persistLiveTask(runtime).catch((error) => {
-      console.warn("直播终态持久化失败：", error);
-    });
     void mergeLiveTask(runtime.taskId);
   } catch (error) {
     if (!alive()) return;
@@ -2994,6 +3001,8 @@ async function startLiveTask(
     updatedAt: now,
   };
 
+  const controller = new AbortController();
+  liveStarting.set(task.id, { controller, variantUri: message.variantUri ?? null });
   liveTasks.set(task.id, task);
   broadcastLive(task);
 
@@ -3001,11 +3010,12 @@ async function startLiveTask(
     const { playlistUrl, audio } =
       await resolveMediaPlaylist(
         message.sourceUrl,
-        message.variantUri
+        message.variantUri,
+        controller.signal
       );
 
     const playlist = parseHlsPlaylist(
-      await fetchPlaylistText(playlistUrl),
+      await fetchPlaylistText(playlistUrl, controller.signal),
       playlistUrl
     );
 
@@ -3013,20 +3023,8 @@ async function startLiveTask(
       throw new Error("录制目标的播放列表不是 Media Playlist");
     }
 
-    if (liveTasks.get(task.id) !== task) return;
+    if (controller.signal.aborted || liveTasks.get(task.id) !== task) return;
     const snapshot = snapshotOf(playlist);
-
-    if (classifySnapshot(snapshot) === "vod") {
-      updateLive(task.id, {
-        url: playlistUrl,
-        status: "stopped",
-        kind: "vod",
-        stopReason: "vod",
-      });
-
-      return;
-    }
-
     const state = reduceRecordingState(
       createRecordingState(),
       { type: "START", snapshot }
@@ -3035,9 +3033,10 @@ async function startLiveTask(
     const runtime: LiveRuntime = {
       taskId: task.id,
       sourceUrl: message.sourceUrl,
-      variantUri: message.variantUri,
+      variantUri: message.variantUri ?? null,
       state,
-      controller: new AbortController(),
+      controller,
+      writes: new Set(),
       gen: 0,
       refreshes: 0,
       retries: 0,
@@ -3080,7 +3079,30 @@ async function startLiveTask(
       Date.now()
     ).added;
 
+    liveStarting.delete(task.id);
     liveRuntimes.set(task.id, runtime);
+
+    if (state.phase === "stopped") {
+      const next: LiveRecordingTask = {
+        ...task,
+        url: playlistUrl,
+        status: "stopped",
+        kind: state.kind,
+        stopReason: state.stopReason,
+        hasAudio: Boolean(audio),
+        updatedAt: Date.now(),
+      };
+      try {
+        await persistLiveTask(runtime, next);
+        if (!controller.signal.aborted) {
+          liveTasks.set(task.id, next);
+          broadcastLive(next);
+        }
+      } finally {
+        if (!liveStopping.has(task.id)) liveRuntimes.delete(task.id);
+      }
+      return;
+    }
 
     updateLive(task.id, {
       url: playlistUrl,
@@ -3093,7 +3115,6 @@ async function startLiveTask(
       lastMediaSequence: playlist.mediaSequence,
     });
 
-    const controller = runtime.controller;
     try {
       await persistLiveTask(runtime);
     } catch (error) {
@@ -3109,11 +3130,15 @@ async function startLiveTask(
 
     if (!controller.signal.aborted) void runLiveLoop(runtime);
   } catch (error) {
-    if (liveTasks.get(task.id) !== task) return;
+    if (controller.signal.aborted || liveTasks.get(task.id) !== task) return;
     updateLive(task.id, {
       status: "failed",
       error: errorText(error),
     });
+  } finally {
+    if (!liveStopping.has(task.id) && liveStarting.get(task.id)?.controller === controller) {
+      liveStarting.delete(task.id);
+    }
   }
 }
 
@@ -3121,6 +3146,9 @@ function pauseLiveTask(taskId: string): {
   ok: boolean;
   error?: string;
 } {
+  if (liveStopping.has(taskId)) {
+    return { ok: false, error: "录制正在停止或等待重试停止" };
+  }
   const runtime = liveRuntimes.get(taskId);
 
   if (!runtime) {
@@ -3148,6 +3176,9 @@ function resumeLiveTask(taskId: string): {
   ok: boolean;
   error?: string;
 } {
+  if (liveStopping.has(taskId)) {
+    return { ok: false, error: "录制正在停止或等待重试停止" };
+  }
   const runtime = liveRuntimes.get(taskId);
 
   if (!runtime) {
@@ -3179,36 +3210,125 @@ function resumeLiveTask(taskId: string): {
   return { ok: true };
 }
 
-function stopLiveTask(taskId: string): {
-  ok: boolean;
-  error?: string;
-} {
-  const runtime = liveRuntimes.get(taskId);
+function stopLiveTask(taskId: string): Promise<LiveStopResult> {
+  const pending = liveStopping.get(taskId);
+  if (pending) return pending;
+  liveStopping.set(taskId, undefined);
 
-  if (runtime) {
-    runtime.controller.abort();
+  const currentRuntime = liveRuntimes.get(taskId);
+  if (currentRuntime) {
+    currentRuntime.stopRequested = true;
+    currentRuntime.gen += 1;
+    currentRuntime.controller.abort();
   }
+  liveStarting.get(taskId)?.controller.abort();
 
-  if (!runtime && !liveTasks.has(taskId)) {
-    return { ok: false, error: "任务不存在" };
-  }
+  const commit = async (): Promise<LiveStopResult> => {
+    try {
+      if (!liveTasks.has(taskId)) await restoreLiveTasks();
+      const task = liveTasks.get(taskId);
+      if (!task) {
+        liveStopping.delete(taskId);
+        return { ok: false, error: "任务不存在" };
+      }
+      if (task.status === "stopped") {
+        liveStopping.delete(taskId);
+        return { ok: true };
+      }
 
-  updateLive(taskId, {
-    status: "stopped",
-    stopReason: "user",
-    error: undefined,
-  });
+      const runtime = liveRuntimes.get(taskId);
+      // 旧元数据可能失败，但会被新的终态覆盖；分片以实际提交的数据为准。
+      if (runtime) await Promise.allSettled(runtime.writes);
+      const stored = runtime ? undefined : await getLiveTask(taskId);
+      const next: LiveRecordingTask = {
+        ...task,
+        status: "stopped",
+        stopReason: "user",
+        error: undefined,
+        updatedAt: Date.now(),
+      };
+      const recording: HlsRecordingState = {
+        ...(runtime?.state ?? stored?.recording ?? createRecordingState()),
+        phase: "stopped",
+        stopReason: "user",
+        error: undefined,
+      };
+      if (runtime) {
+        next.kind = recording.kind;
+        next.lastMediaSequence = recording.last?.mediaSequence ?? task.lastMediaSequence;
+        next.refreshes = runtime.refreshes;
+        next.retries = runtime.retries;
+      }
+      const record: StoredLiveTask = runtime
+        ? liveTaskRecord(runtime, next, recording)
+        : {
+            ...stored,
+            taskId,
+            tabId: next.tabId,
+            sourceUrl: next.sourceUrl,
+            playlistUrl: stored?.playlistUrl ?? next.url,
+            variantUri: liveStarting.get(taskId)?.variantUri ?? stored?.variantUri ?? null,
+            status: "stopped",
+            kind: next.kind,
+            recording,
+            video: stored?.video ?? {
+              label: "视频",
+              playlistUrl: next.url,
+              trackKey: "",
+              initType: "init",
+              mediaType: "media",
+              index: serializeHlsLiveSegmentIndex(createHlsLiveSegmentIndex("")),
+              segments: 0,
+              bytes: 0,
+            },
+            segments: next.segments,
+            audioSegments: next.audioSegments,
+            bytes: next.bytes,
+            lastMediaSequence: next.lastMediaSequence,
+            refreshes: next.refreshes,
+            retries: next.retries,
+            hasAudio: next.hasAudio,
+            stopReason: "user",
+            error: undefined,
+            startedAt: next.startedAt,
+            updatedAt: next.updatedAt,
+          };
+      // 启动索引/本轮快照可能含未写入的分片。终态索引仅保留已提交的分片。
+      const segments = await getSegments(taskId);
+      for (const track of [record.video, record.audio]) {
+        if (!track) continue;
+        const saved = new Map(segments.filter((s) => s.type === track.mediaType && s.blob)
+          .map((s) => [s.identityKey ?? s.index, s.size]));
+        track.index.records = track.index.records.filter((item) => saved.has(identityKey(item.identity)));
+        track.segments = track.index.records.length;
+        track.bytes = track.index.records.reduce((sum, item) => sum + saved.get(identityKey(item.identity))!, 0)
+          + (segments.find((s) => s.type === track.initType && s.blob)?.size ?? 0);
+      }
+      record.segments = next.segments = record.video.segments;
+      record.audioSegments = next.audioSegments = record.audio?.segments ?? 0;
+      record.bytes = next.bytes = record.video.bytes + (record.audio?.bytes ?? 0);
 
-  if (runtime) {
-    void persistLiveTask(runtime)
-      .then(() => mergeLiveTask(taskId))
-      .catch((error) => {
-        console.warn("停止状态持久化失败：", error);
-      });
-    liveRuntimes.delete(taskId);
-  }
+      await putLiveTask(record);
+      liveRuntimes.delete(taskId);
+      liveStarting.delete(taskId);
+      liveStopping.delete(taskId);
+      liveTasks.set(taskId, next);
+      broadcastLive(next);
+      if (next.segments > 0) {
+        void mergeLiveTask(taskId).catch((error) => console.warn("直播自动合并失败：", error));
+      }
+      return { ok: true };
+    } catch (error) {
+      const message = `停止状态持久化失败，请重试停止：${errorText(error)}`;
+      liveStopping.set(taskId, undefined);
+      updateLive(taskId, { error: message });
+      return { ok: false, error: message };
+    }
+  };
 
-  return { ok: true };
+  const run = Promise.resolve().then(commit);
+  liveStopping.set(taskId, run);
+  return run;
 }
 
 function liveTaskFromRecord(
@@ -3330,6 +3450,7 @@ function restoreLiveTasks(): Promise<void> {
         variantUri: record.variantUri,
         state,
         controller: new AbortController(),
+        writes: new Set(),
         gen: 0,
         refreshes: record.refreshes,
         retries: record.retries,
@@ -3853,6 +3974,9 @@ function offscreenHlsDeletable(
 function offscreenLiveDeletable(
   taskId: string
 ): { ok: boolean; error?: string } {
+  if (liveStopping.has(taskId)) {
+    return { ok: false, error: "录制正在停止或等待重试停止" };
+  }
   const task = liveTasks.get(taskId);
   if (!task) return { ok: true };
   if (!canDeleteUnifiedTask(wrapLiveTask(task))) {
@@ -3972,33 +4096,48 @@ async function deleteDashHistory(
   });
 }
 
+const pendingDispatches = new Map<string, number>();
+
 function runAfterRestore(
   sendResponse: (response?: unknown) => void,
   restore: () => Promise<void>,
   restoreError: string,
-  work: () => unknown | Promise<unknown>
+  work: () => unknown | Promise<unknown>,
+  dispatchTaskId?: string
 ): boolean {
+  if (dispatchTaskId !== undefined) {
+    pendingDispatches.set(dispatchTaskId, (pendingDispatches.get(dispatchTaskId) ?? 0) + 1);
+  }
+
   void (async () => {
+    let result: unknown;
     try {
-      await restore();
+      try {
+        await restore();
+      } catch (error) {
+        throw new Error(`${restoreError}：${errorText(error)}`);
+      }
+      result = await work();
     } catch (error) {
-      sendResponse({ ok: false, error: `${restoreError}：${errorText(error)}` });
-      return;
+      result = { ok: false, error: errorText(error) };
+    } finally {
+      if (dispatchTaskId !== undefined) {
+        const count = pendingDispatches.get(dispatchTaskId)!;
+        if (count === 1) pendingDispatches.delete(dispatchTaskId);
+        else pendingDispatches.set(dispatchTaskId, count - 1);
+      }
     }
-    try {
-      sendResponse(await work());
-    } catch (error) {
-      sendResponse({ ok: false, error: errorText(error) });
-    }
+    sendResponse(result);
   })();
   return true;
 }
 
 function runAfterDashRestore(
   sendResponse: (response?: unknown) => void,
-  work: () => unknown | Promise<unknown>
+  work: () => unknown | Promise<unknown>,
+  dispatchTaskId?: string
 ): boolean {
-  return runAfterRestore(sendResponse, restoreDashTasks, "DASH 任务恢复失败", work);
+  return runAfterRestore(sendResponse, restoreDashTasks, "DASH 任务恢复失败", work, dispatchTaskId);
 }
 
 chrome.runtime.onMessage.addListener(
@@ -4017,11 +4156,13 @@ chrome.runtime.onMessage.addListener(
         hls: [...tasks.values()],
         dash: [...dashTasks.values()],
         live: [...liveTasks.values()],
+        pendingDispatchTaskIds: [...pendingDispatches.keys()],
       } satisfies {
         ok: true;
         hls: HlsDownloadTask[];
         dash: DashDownloadTask[];
         live: LiveRecordingTask[];
+        pendingDispatchTaskIds?: string[];
       };
       sendResponse(snapshot);
       return false;
@@ -4045,15 +4186,17 @@ chrome.runtime.onMessage.addListener(
     ) {
       const taskId = String(message.taskId);
 
-      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败", () =>
-        message.type === "OFFSCREEN_PAUSE_LIVE" ? pauseLiveTask(taskId) : resumeLiveTask(taskId)
+      const resuming = message.type === "OFFSCREEN_RESUME_LIVE";
+      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败",
+        () => resuming ? resumeLiveTask(taskId) : pauseLiveTask(taskId),
+        resuming ? taskId : undefined
       );
     }
 
     if (message?.type === "OFFSCREEN_START_LIVE") {
       const payload = message as StartLiveMessage;
       const status = liveTasks.get(payload.taskId)?.status;
-      if (liveRuntimes.has(payload.taskId) || status === "starting" || status === "observing" || status === "recording") {
+      if (liveStopping.has(payload.taskId) || liveRuntimes.has(payload.taskId) || status === "starting" || status === "observing" || status === "recording") {
         sendResponse({ ok: false, error: "录制已启动，请勿重复派发" });
       } else {
         void startLiveTask(payload);
@@ -4064,13 +4207,8 @@ chrome.runtime.onMessage.addListener(
 
     if (message?.type === "OFFSCREEN_STOP_LIVE") {
       const taskId = String(message.taskId);
-      if (liveRuntimes.has(taskId) || liveTasks.has(taskId)) {
-        sendResponse(stopLiveTask(taskId));
-        return false;
-      }
-      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败", () =>
-        stopLiveTask(taskId)
-      );
+      void stopLiveTask(taskId).then(sendResponse);
+      return true;
     }
 
     if (message?.type === "OFFSCREEN_MERGE_LIVE_TASK") {
@@ -4114,7 +4252,7 @@ chrome.runtime.onMessage.addListener(
         }
         void startDashTask(payload);
         return { ok: true };
-      });
+      }, payload.taskId);
     }
 
     if (
@@ -4135,7 +4273,7 @@ chrome.runtime.onMessage.addListener(
           return resumeDashTask(taskId);
         }
         return cancelDashTask(taskId);
-      });
+      }, message.type === "OFFSCREEN_RESUME_DASH_TASK" ? taskId : undefined);
     }
 
     if (message?.type === "OFFSCREEN_E2E_IDB_DELETE_HOOK") {
@@ -4181,7 +4319,7 @@ chrome.runtime.onMessage.addListener(
       const taskId = String(message.taskId);
 
       if (message.type === "OFFSCREEN_RESUME_TASK") {
-        return runAfterRestore(sendResponse, restoreTasks, "HLS 任务恢复失败", () => resumeTask(taskId));
+        return runAfterRestore(sendResponse, restoreTasks, "HLS 任务恢复失败", () => resumeTask(taskId), taskId);
       }
 
       void restoreTasks()
