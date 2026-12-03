@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.setConfig({ testTimeout: 20_000 });
 
+import type { HlsDownloadTask } from "./types/download";
+import type { LiveRecordingTask } from "./types/live";
 import type { UnifiedDownloadTask } from "./types/task";
 import {
   closeHlsStorage,
@@ -23,7 +25,7 @@ import {
 import * as hlsStorage from "./services/hlsStorage";
 import { queuedHlsStorageTask, queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import { recordFromDashTask } from "./types/dashStorage";
-import { resetDefaultTaskQueue } from "./services/taskQueue";
+import { getDefaultTaskQueue, resetDefaultTaskQueue } from "./services/taskQueue";
 import {
   getStartFailureIsolation,
 } from "./services/startFailureIsolation";
@@ -38,20 +40,14 @@ const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const chromeMock = {
     runtime: {
-      sendMessage: vi.fn(async (message: { type?: string }) => {
-        if (message?.type === "OFFSCREEN_PING") return { ok: true };
-        if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
-        if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-        if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
-        return undefined;
-      }),
+      sendMessage: vi.fn(async (_message: OffscreenMessage): Promise<unknown> => undefined),
       onMessage: {
         addListener: (listener: MessageListener) => {
           listeners.push(listener);
         },
       },
       getURL: (path: string) => `chrome-extension://test/${path}`,
-      getContexts: vi.fn(async () => []),
+      getContexts: vi.fn(async (): Promise<Partial<chrome.runtime.ExtensionContext>[]> => []),
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
     },
     tabs: { onRemoved: { addListener: () => {} } },
@@ -105,17 +101,34 @@ async function listUnified(): Promise<UnifiedDownloadTask[]> {
   return listed.tasks ?? [];
 }
 
+type OffscreenMessage = { type?: string; taskId?: string; tabId?: number; sourceUrl?: string };
+
+const offscreenStartTypes = new Set([
+  "OFFSCREEN_START_TASK",
+  "OFFSCREEN_START_DASH_TASK",
+  "OFFSCREEN_START_LIVE",
+  "OFFSCREEN_RESUME_TASK",
+  "OFFSCREEN_RESUME_DASH_TASK",
+  "OFFSCREEN_RESUME_LIVE",
+]);
+
+function happyOffscreenResponse(message: OffscreenMessage): unknown {
+  const type = message?.type;
+  if (type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
+  if (type === "OFFSCREEN_GET_DASH_TASKS" || type === "OFFSCREEN_GET_LIVE_TASKS") {
+    return { tasks: [] };
+  }
+  if (type === "OFFSCREEN_PING" || offscreenStartTypes.has(type ?? "")) return { ok: true };
+  return undefined;
+}
+
 beforeEach(async () => {
   (env.chromeMock.storage.local as { _data: Record<string, unknown> })._data = {};
   resetDefaultTaskQueue({ vodConcurrency: 2, liveConcurrency: 2 });
   env.chromeMock.runtime.sendMessage.mockReset();
-  env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
-    if (message?.type === "OFFSCREEN_PING") return { ok: true };
-    if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
-    if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-    if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
-    return undefined;
-  });
+  env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => happyOffscreenResponse(message));
+  env.chromeMock.runtime.getContexts.mockReset();
+  env.chromeMock.runtime.getContexts.mockResolvedValue([]);
   env.chromeMock.offscreen.createDocument.mockClear();
   await resetPersistedHydrateStateForTests();
 });
@@ -181,8 +194,8 @@ describe("DASH 与排队任务跨重启恢复", () => {
     ).toBe(false);
   });
 
-  it("点播槽已满时，从未启动的 HLS 与 DASH 排队任务重启后仍为 queued，空位释放后才启动", async () => {
-    resetDefaultTaskQueue({ vodConcurrency: 1 });
+  it("恢复从未启动的 HLS 与 DASH 时只提升最早入队的任务，空位释放后再启动下一个", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
 
     await putTask(
       queuedHlsStorageTask({
@@ -211,22 +224,78 @@ describe("DASH 与排队任务跨重启恢复", () => {
     const mid = await listUnified();
     const hls = mid.find((entry) => entry.task.id === "dl-wait-hls");
     const dash = mid.find((entry) => entry.task.id === "dash-wait-1");
-    expect(hls?.task.status).toBe("queued");
+    expect(hls?.kind).toBe("hls");
     expect(dash?.task.status).toBe("queued");
+    expect(queue.isRunning("dl-wait-hls")).toBe(true);
+    expect(queue.isWaiting("dash-wait-1")).toBe(true);
+    expect(startedOffscreenFor("dl-wait-hls")).toEqual(["OFFSCREEN_START_TASK"]);
+    expect(startedOffscreenFor("dash-wait-1")).toEqual([]);
 
-    const starts = env.chromeMock.runtime.sendMessage.mock.calls.filter(
-      (call) => {
-        const type = (call[0] as { type?: string })?.type;
-        return (
-          type === "OFFSCREEN_START_TASK" ||
-          type === "OFFSCREEN_START_DASH_TASK"
-        );
+    await send({
+      type: "HLS_DOWNLOAD_UPDATED",
+      task: { ...hls?.task, status: "completed", updatedAt: Date.now() },
+    });
+    await vi.waitFor(() => {
+      expect(startedOffscreenFor("dash-wait-1")).toEqual(["OFFSCREEN_START_DASH_TASK"]);
+    });
+  });
+
+  it("先同步并接管超出上限的直播，再等运行数低于上限才提升排队任务", async () => {
+    const queue = resetDefaultTaskQueue({ liveConcurrency: 1 });
+    const waitingId = "live-recovery-waiting";
+    const sourceUrl = "https://cdn.test/live/recovery-waiting.m3u8";
+    await putLiveTask(queuedLiveStorageTask({
+      taskId: waitingId, tabId: 8, sourceUrl, variantUri: null, startedAt: 1,
+    }));
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+
+    let running: LiveRecordingTask[] = ["live-recovery-a", "live-recovery-b"].map((id) => {
+      const url = `https://cdn.test/live/${id}.m3u8`;
+      return {
+        id, tabId: 8, sourceUrl: url, url, status: "recording", kind: "live",
+        segments: 1, audioSegments: 0, bytes: 20, lastMediaSequence: 1,
+        refreshes: 1, retries: 0, hasAudio: false, startedAt: 2, updatedAt: 3,
+      };
+    });
+    const recovered = [...running];
+    let finishSync!: () => void;
+    const syncGate = new Promise<void>((resolve) => { finishSync = resolve; });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_SYNC_TASKS") {
+        await syncGate;
+        return { ok: true, hls: [], dash: [], live: running };
       }
-    );
-    expect(starts.length).toBeLessThanOrEqual(1);
-    expect(hls?.task.status === "queued" || dash?.task.status === "queued").toBe(
-      true
-    );
+      return happyOffscreenResponse(message);
+    });
+
+    const listing = listUnified();
+    try {
+      await vi.waitFor(() => {
+        expect(env.chromeMock.runtime.sendMessage).toHaveBeenCalledWith({ type: "OFFSCREEN_SYNC_TASKS" });
+      });
+      expect(startedOffscreenFor(waitingId)).toEqual([]);
+    } finally {
+      finishSync();
+      await listing;
+    }
+    expect(queue.running("live").sort()).toEqual(recovered.map(({ id }) => id).sort());
+    expect(queue.isWaiting(waitingId)).toBe(true);
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
+    for (const { id } of recovered) expect(startedOffscreenFor(id)).toEqual([]);
+
+    for (const task of recovered) {
+      running = running.filter(({ id }) => id !== task.id);
+      await send({ type: "LIVE_RECORDING_UPDATED", task: { ...task, status: "stopped", updatedAt: 4 } });
+      if (running.length === 1) {
+        expect(queue.size("live")).toEqual({ running: 1, waiting: 1, cap: 1 });
+        expect(startedOffscreenFor(waitingId)).toEqual([]);
+      }
+    }
+    await vi.waitFor(() => {
+      expect(startedOffscreenFor(waitingId)).toEqual(["OFFSCREEN_START_LIVE"]);
+    });
+    expect(queue.running("live")).toEqual([waitingId]);
   });
 
   it("从未启动的直播排队任务重启后会回到直播队列", async () => {
@@ -280,19 +349,77 @@ async function startLive(url: string, tabId = 8) {
 }
 
 function startedOffscreenFor(taskId: string): string[] {
-  const types = new Set([
-    "OFFSCREEN_START_TASK",
-    "OFFSCREEN_START_DASH_TASK",
-    "OFFSCREEN_START_LIVE",
-    "OFFSCREEN_RESUME_TASK",
-    "OFFSCREEN_RESUME_DASH_TASK",
-    "OFFSCREEN_RESUME_LIVE",
-  ]);
   return env.chromeMock.runtime.sendMessage.mock.calls
-    .map((call) => call[0] as { type?: string; taskId?: string })
-    .filter((message) => types.has(message.type ?? "") && message.taskId === taskId)
+    .map(([message]) => message)
+    .filter((message) => offscreenStartTypes.has(message.type ?? "") && message.taskId === taskId)
     .map((message) => message.type ?? "");
 }
+
+describe("Offscreen 派发回执", () => {
+  it.each([
+    { label: "明确拒绝", ack: { ok: false, error: "offscreen rejected start" } },
+    { label: "没有回执且未接管", ack: undefined },
+  ])("$label 时记录失败、释放槽位且重启不重发", async ({ ack }) => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    const url = "https://cdn.test/hls/no-ack.m3u8";
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK" && message.sourceUrl === url) return ack;
+      return happyOffscreenResponse(message);
+    });
+
+    const started = await startHls(url);
+    expect(started.ok).toBe(false);
+    expect(started.error).toBeTruthy();
+    if (ack) expect(started.error).toContain(ack.error);
+    const rows = await hlsStorage.listTasks();
+    expect(rows).toHaveLength(1);
+    const taskId = rows[0]!.taskId;
+    expect(rows[0]).toMatchObject({ sourceUrl: url, status: "failed" });
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(false);
+    expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    expect((await listUnified()).find(({ task }) => task.id === taskId)?.task.status).toBe("failed");
+    expect(startedOffscreenFor(taskId)).toEqual([]);
+  });
+
+  it("回执丢失但同步快照确认已接管时，不标记失败、不重发并保留槽位", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    const url = "https://cdn.test/hls/accepted-without-ack.m3u8";
+    let accepted: HlsDownloadTask | undefined;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK" && message.sourceUrl === url) {
+        accepted = {
+          id: message.taskId!, tabId: 1, sourceUrl: url, url, status: "downloading",
+          total: 4, completed: 1, failed: 0, bytes: 20, retries: 0,
+          startedAt: Date.now(), updatedAt: Date.now(),
+        };
+        return undefined;
+      }
+      if (message.type === "OFFSCREEN_SYNC_TASKS" && accepted) {
+        return { ok: true, hls: [accepted], dash: [], live: [] };
+      }
+      return happyOffscreenResponse(message);
+    });
+
+    expect(await startHls(url)).toMatchObject({ ok: true });
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
+    expect(accepted).toBeDefined();
+    const taskId = accepted!.id;
+    expect((await getTask(taskId))?.status).not.toBe("failed");
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+    expect((await listUnified()).find(({ task }) => task.id === taskId)?.task.status).toBe("downloading");
+    expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
+
+    const next = await startHls("https://cdn.test/hls/behind-accepted.m3u8");
+    expect(next.task?.status).toBe("queued");
+    expect(startedOffscreenFor(next.task!.id)).toEqual([]);
+  });
+});
 
 describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
   it("HLS 排队后暂停，重启保持暂停且不自动开始", async () => {
@@ -449,7 +576,7 @@ describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
         throw new Error("offscreen dispatch failed");
       }
@@ -469,7 +596,7 @@ describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       return undefined;
     });
     await resetPersistedHydrateStateForTests({ clearIdb: false });
@@ -682,7 +809,7 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
         throw new Error("offscreen dispatch failed");
       }
@@ -733,7 +860,7 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
         throw new Error("should not auto-start isolated task");
       }
@@ -756,7 +883,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_TASK") {
         throw new Error("offscreen dispatch failed");
       }
@@ -782,7 +909,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       return undefined;
     });
     await resetPersistedHydrateStateForTests({ clearIdb: false });
@@ -799,7 +926,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_DASH_TASK") {
         throw new Error("dash dispatch failed");
       }
@@ -826,7 +953,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_DASH_TASK") {
         throw new Error("should not auto-start isolated dash task");
       }
@@ -847,7 +974,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_LIVE") {
         throw new Error("live dispatch failed");
       }
@@ -874,7 +1001,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
       if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
-      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_LIVE") {
         throw new Error("should not auto-start isolated live task");
       }

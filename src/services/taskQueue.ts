@@ -73,6 +73,7 @@ export class TaskQueue {
   private readonly runningLive = new Set<string>();
   private readonly runningItems = new Map<string, TaskQueueItem>();
   private readonly waitingItems: TaskQueueItem[] = [];
+  private suspended = false;
 
   constructor(options: TaskQueueOptions = {}) {
     this.vodCap = Math.max(
@@ -131,9 +132,20 @@ export class TaskQueue {
     };
   }
 
+  /** 暂停新任务准入；解除暂停不会自动提升任务。 */
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+  }
+
+  /** 登记已在执行的任务，不受暂停或上限限制，也不提升等待任务。 */
+  adoptRunning(item: TaskQueueItem): void {
+    this.removeWaiting(item.id);
+    this.addRunning(item);
+  }
+
   /**
-   * 申请运行。已在运行则原样承认；已在排队则更新载荷后仍排队；
-   * 有空位则占槽，满员则入队。
+   * 申请运行。已在运行则维持运行（暂停时不返回准入）；
+   * 已在排队则更新载荷后仍排队；未暂停且有空位则占槽，否则入队。
    */
   request(request: TaskQueueRequest): TaskQueueDecision {
     const pool = request.pool ?? poolOf(request.engine);
@@ -146,6 +158,9 @@ export class TaskQueue {
 
     const existingRunning = this.runningItems.get(item.id);
     if (existingRunning) {
+      if (this.suspended) {
+        return { admitted: false, queued: false, item: existingRunning };
+      }
       const merged = { ...existingRunning, ...item };
       this.runningItems.set(item.id, merged);
       return { admitted: true, queued: false, item: merged };
@@ -187,13 +202,11 @@ export class TaskQueue {
       return this.promote(running.pool);
     }
 
-    const index = this.waitingItems.findIndex((item) => item.id === id);
-    if (index >= 0) this.waitingItems.splice(index, 1);
-
+    this.removeWaiting(id);
     return undefined;
   }
 
-  /** 取出同池优先级最高的等待任务并占槽。队列为空时返回 undefined。 */
+  /** 有可用槽位时，提升同池优先级最高的等待任务。 */
   promote(pool: QueuePool): TaskQueueItem | undefined {
     if (!this.hasFreeSlot(pool)) return undefined;
 
@@ -224,15 +237,26 @@ export class TaskQueue {
   }
 
   private hasFreeSlot(pool: QueuePool): boolean {
+    if (this.suspended) return false;
     const running =
       pool === "live" ? this.runningLive.size : this.runningVod.size;
     return running < this.cap(pool);
   }
 
+  private removeWaiting(id: string): void {
+    const index = this.waitingItems.findIndex((item) => item.id === id);
+    if (index >= 0) this.waitingItems.splice(index, 1);
+  }
+
   private addRunning(item: TaskQueueItem): void {
     this.runningItems.set(item.id, item);
-    if (item.pool === "live") this.runningLive.add(item.id);
-    else this.runningVod.add(item.id);
+    if (item.pool === "live") {
+      this.runningVod.delete(item.id);
+      this.runningLive.add(item.id);
+    } else {
+      this.runningLive.delete(item.id);
+      this.runningVod.add(item.id);
+    }
   }
 
   private removeRunning(id: string): void {

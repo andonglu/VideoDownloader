@@ -47,7 +47,12 @@ const env = vi.hoisted(() => {
   const tabRemoved: ((tabId: number) => void)[] = [];
 
   const sendMessage = vi.fn(
-    async (_message?: unknown): Promise<unknown> => undefined
+    async (message?: unknown): Promise<unknown> => {
+      const type = (message as { type?: string } | undefined)?.type;
+      if (type === "OFFSCREEN_PING") return { ok: true };
+      if (type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
+      return undefined;
+    }
   );
 
   const chromeMock = {
@@ -60,7 +65,7 @@ const env = vi.hoisted(() => {
       },
       getURL: (path: string) =>
         `chrome-extension://test/${path}`,
-      getContexts: vi.fn(async () => []),
+      getContexts: vi.fn(async (): Promise<Partial<chrome.runtime.ExtensionContext>[]> => []),
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
     },
     tabs: {
@@ -83,11 +88,11 @@ const env = vi.hoisted(() => {
   (globalThis as unknown as { chrome: unknown }).chrome =
     chromeMock;
 
-  return { listeners, tabRemoved, sendMessage };
+  return { listeners, tabRemoved, sendMessage, chromeMock };
 });
 
 // 导入 Background 以注册消息监听器并触发启动时的任务恢复
-import "./background";
+import { resetPersistedHydrateStateForTests } from "./background";
 import {
   closeHlsStorage,
   deleteTaskData,
@@ -177,8 +182,10 @@ async function getAllDownloadTasks(): Promise<HlsDownloadTask[]> {
 
 beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
-  // 先跑一次查询，确保启动时的恢复已结束，避免与用例数据竞态
-  await getDownloadTasks(3);
+  env.sendMessage.mockReset();
+  env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+  env.chromeMock.offscreen.createDocument.mockClear();
+  await resetPersistedHydrateStateForTests();
 });
 
 afterEach(async () => {
@@ -277,6 +284,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
     });
 
     env.sendMessage.mockClear();
+    env.sendMessage.mockResolvedValueOnce({ ok: true });
     env.tabRemoved.forEach((listener) => listener(7));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -288,6 +296,8 @@ describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
     expect(types).not.toContain("OFFSCREEN_CANCEL_TASK");
     expect(types).toContain("OFFSCREEN_PAUSE_TASK");
 
+    // 单次恢复屏障不会因再次查询重读 IDB；模拟随后发生的 SW 重启。
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
     const restored = (await getDownloadTasks(7)).find(
       (item) => item.id === taskId
     );
@@ -371,17 +381,14 @@ function mockOffscreenTasks(options: {
   live?: LiveRecordingTask[];
   dash?: DashDownloadTask[];
 }): void {
+  env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
   env.sendMessage.mockImplementation(async (message?: unknown) => {
     const type = (message as { type?: string } | undefined)?.type;
 
     if (type === "OFFSCREEN_PING") return { ok: true };
-    if (type === "OFFSCREEN_GET_LIVE_TASKS") {
-      return { tasks: options.live ?? [] };
+    if (type === "OFFSCREEN_SYNC_TASKS") {
+      return { ok: true, hls: [], dash: options.dash ?? [], live: options.live ?? [] };
     }
-    if (type === "OFFSCREEN_GET_DASH_TASKS") {
-      return { tasks: options.dash ?? [] };
-    }
-
     return undefined;
   });
 }
@@ -398,6 +405,11 @@ async function getAllUnifiedTasks(
 }
 
 describe("V0.3.3-A 统一任务只读读取层", () => {
+  it("没有 Offscreen 时仅查询列表不会创建 Offscreen", async () => {
+    expect(await getAllUnifiedTasks()).toEqual([]);
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
+    expect(env.sendMessage).not.toHaveBeenCalledWith({ type: "OFFSCREEN_SYNC_TASKS" });
+  });
   it("GET_ALL_UNIFIED_TASKS 组合 HLS / Live / DASH，并按 updatedAt 降序", async () => {
     const hlsId = "bg-unified-hls";
     const live = liveRecord({ updatedAt: 30_000 });
@@ -434,6 +446,7 @@ describe("V0.3.3-A 统一任务只读读取层", () => {
       sourceUrl: `${BASE}/video.m3u8`,
     });
     expect(tasks.some((item) => item.kind === "direct")).toBe(false);
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
   });
 
   it("旧查询消息仍返回未包装的原任务形状", async () => {
@@ -520,6 +533,7 @@ describe("V0.3.3-A 统一任务只读读取层", () => {
     expect(mine).toHaveLength(2);
 
     mockOffscreenTasks({ live: [], dash: [] });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
     const emptyish = await getAllUnifiedTasks({ kinds: ["dash"] });
     expect(emptyish).toEqual([]);
   });
@@ -550,6 +564,7 @@ function mockQueueOffscreen() {
     if (msg?.type === "OFFSCREEN_PING") return { ok: true };
     if (msg?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
     if (msg?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+    if (msg?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
 
     return { ok: true };
   });
@@ -1077,6 +1092,7 @@ describe("V0.3.3-E 终态删除保护", () => {
       if (msg?.type === "OFFSCREEN_PING") return { ok: true };
       if (msg?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
       if (msg?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (msg?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       return { ok: true };
     });
 

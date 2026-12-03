@@ -116,6 +116,78 @@ describe("TaskQueue 点播限流", () => {
   });
 });
 
+describe("TaskQueue 暂停准入与运行接管", () => {
+  it("暂停期间不准入新请求，也不通过 promote 或 release 提升任务", () => {
+    const queue = new TaskQueue();
+    const running = queue.request(req("existing", "hls")).item;
+    queue.setSuspended(true);
+
+    expect(queue.request(req("existing", "hls"))).toEqual({
+      admitted: false,
+      queued: false,
+      item: running,
+    });
+    expect(queue.isRunning("existing")).toBe(true);
+    expect(queue.request(req("vod", "dash"))).toMatchObject({
+      admitted: false,
+      queued: true,
+    });
+    expect(queue.request(req("live", "hls-live"))).toMatchObject({
+      admitted: false,
+      queued: true,
+    });
+    expect(queue.promote("live")).toBeUndefined();
+    expect(queue.release("existing")).toBeUndefined();
+    expect(queue.isWaiting("vod")).toBe(true);
+    expect(queue.isWaiting("live")).toBe(true);
+
+    queue.setSuspended(false);
+    expect(queue.running()).toEqual([]);
+    expect(queue.promote("vod")?.id).toBe("vod");
+    expect(queue.promote("live")?.id).toBe("live");
+    expect(queue.request(req("new", "hls")).admitted).toBe(true);
+  });
+
+  it("暂停时也能接管已运行的任务，清除同 ID 等待项并计入超额占用", () => {
+    const queue = new TaskQueue({ vodConcurrency: 1 });
+    queue.request(req("existing", "hls"));
+    queue.setSuspended(true);
+    const waiting = queue.request(req("adopted", "dash"));
+    const adopted = { ...waiting.item, mode: "resume" as const };
+    expect(waiting.queued).toBe(true);
+
+    expect(queue.adoptRunning(adopted)).toBeUndefined();
+    queue.adoptRunning(adopted);
+    expect(queue.isWaiting(adopted.id)).toBe(false);
+    expect(queue.get(adopted.id)).toEqual(adopted);
+    expect(queue.size("vod")).toEqual({ running: 2, waiting: 0, cap: 1 });
+
+    queue.setSuspended(false);
+    expect(queue.request(req("next", "direct"))).toMatchObject({
+      admitted: false,
+      queued: true,
+    });
+    expect(queue.promote("vod")).toBeUndefined();
+    expect(queue.release("existing")).toBeUndefined();
+    expect(queue.size("vod")).toEqual({ running: 1, waiting: 1, cap: 1 });
+    expect(queue.release(adopted.id)?.id).toBe("next");
+    expect(queue.running("vod")).toEqual(["next"]);
+  });
+
+  it("接管后即使还有空槽，也不自动提升其他等待任务", () => {
+    const queue = new TaskQueue({ vodConcurrency: 2 });
+    queue.setSuspended(true);
+    const { item } = queue.request(req("adopted", "hls"));
+    queue.request(req("next", "dash"));
+    queue.setSuspended(false);
+
+    queue.adoptRunning(item);
+    expect(queue.running("vod")).toEqual(["adopted"]);
+    expect(queue.waiting("vod").map(({ id }) => id)).toEqual(["next"]);
+    expect(queue.promote("vod")?.id).toBe("next");
+  });
+});
+
 describe("TaskQueue 直播独立槽", () => {
   it("点播满员时直播仍可立即启动，直播满员也不阻塞点播", () => {
     const queue = new TaskQueue({

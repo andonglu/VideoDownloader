@@ -46,9 +46,13 @@ type MessageListener = (
 const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const sent: SentMessage[] = [];
+  const readyEvents: Array<{ message: unknown; listenerCount: number }> = [];
 
   const sendMessage = vi.fn(async (message: unknown): Promise<unknown> => {
     sent.push(message as SentMessage);
+    if ((message as SentMessage).type === "OFFSCREEN_RUNTIME_READY") {
+      readyEvents.push({ message, listenerCount: listeners.length });
+    }
     // 默认「无接收者」：导出会据此判定保存失败，正好用于覆盖重试路径
     return undefined;
   });
@@ -67,7 +71,7 @@ const env = vi.hoisted(() => {
   (globalThis as unknown as { chrome: unknown }).chrome =
     chromeMock;
 
-  return { listeners, sent, sendMessage };
+  return { listeners, sent, sendMessage, readyEvents };
 });
 
 // 导入 Offscreen 以注册消息监听器（使用真实 hlsStorage）
@@ -160,14 +164,15 @@ function send(message: unknown): Promise<unknown> {
   });
 }
 
-/**
- * 触发一次恢复并等待完成。
- *
- * 进入用例时模块顶层的首次恢复可能仍在途，先同步一次确保其结束，
- * 之后再写入测试数据并再次同步，即可稳定复现「重建后读到已有分片」。
- */
-function syncTasks(): Promise<unknown> {
-  return send({ type: "OFFSCREEN_SYNC_TASKS" });
+function restoreHls(): Promise<unknown> {
+  return send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
+}
+
+function syncTasks() {
+  const response = vi.fn();
+  expect(listener()({ type: "OFFSCREEN_SYNC_TASKS" }, {}, response)).toBe(false);
+  expect(response).toHaveBeenCalledTimes(1);
+  return response.mock.calls[0][0] as { ok: true; hls: HlsDownloadTask[] };
 }
 
 function broadcasts(taskId: string): HlsDownloadTask[] {
@@ -241,7 +246,7 @@ beforeEach(async () => {
   installFetch();
 
   // 清掉可能仍在途的首次恢复，避免与用例写入的数据竞态
-  await syncTasks();
+  await restoreHls();
   env.sent.length = 0;
 });
 
@@ -251,6 +256,21 @@ afterEach(async () => {
 });
 
 describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
+  it("监听器注册后只发送一次单向就绪通知", () => {
+    syncTasks();
+    expect(env.readyEvents).toEqual([{
+      message: { type: "OFFSCREEN_RUNTIME_READY" }, listenerCount: 1,
+    }]);
+  });
+
+  it("快照不触发持久化恢复，也不发送事件", async () => {
+    const taskId = "d2-sync-memory-only";
+    await putTask(record(taskId, { status: "downloading", plan: plan([`${BASE}/s0.ts`]) }));
+    expect(syncTasks().hls.some((task) => task.id === taskId)).toBe(false);
+    expect(env.sent).toEqual([]);
+    await restoreHls();
+    expect(syncTasks().hls.find((task) => task.id === taskId)?.status).toBe("paused");
+  });
   it("D2-1 Offscreen 重建后读取已有分片并校正进度", async () => {
     const taskId = "d2-1";
 
@@ -269,7 +289,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
       segment(taskId, "media", 1, `${BASE}/s1.ts`, 20),
     ]);
 
-    await syncTasks();
+    await restoreHls();
 
     const last = broadcasts(taskId).at(-1);
 
@@ -299,10 +319,10 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
       segment(taskId, "media", 0, `${BASE}/s0.ts`),
     ]);
 
-    // 不等待同步结束就发起合并：模拟 Offscreen 文档刚创建、恢复尚未
+    // 不等待恢复结束就发起合并：模拟 Offscreen 文档刚创建、恢复尚未
     // 完成时控制消息已经到达。若控制入口不等待恢复，会把已落库的
     // 任务误判为「任务不存在」。
-    void syncTasks();
+    void restoreHls();
 
     const response = (await withSuccessfulExport(() =>
       send({
@@ -335,7 +355,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
       segment(taskId, "media", 1, `${BASE}/s1.ts`),
     ]);
 
-    await syncTasks();
+    await restoreHls();
 
     const before = broadcasts(taskId).length;
 
@@ -367,7 +387,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
       segment(taskId, "media", 1, `${BASE}/s1.ts`),
     ]);
 
-    await syncTasks();
+    await restoreHls();
 
     const response = (await withSuccessfulExport(() =>
       send({
@@ -415,23 +435,17 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
           m.task?.id === "d2-7-a" || m.task?.id === "d2-7-b"
       ).length;
 
-    // 首次同步：恢复流程为每个任务上报一次（2 条），随后同步回放再发一次
-    // （2 条），共 4 条。
-    await syncTasks();
-    expect(recoveredCount()).toBe(4);
+    await restoreHls();
+    expect(recoveredCount()).toBe(2);
 
-    // 再次同步：任务已存在，恢复不再重复创建（因此不再有恢复上报），
-    // 只剩同步回放的 2 条，共 6 条——数量稳定，未随重启累加。
-    await syncTasks();
-    expect(recoveredCount()).toBe(6);
+    await restoreHls();
+    expect(recoveredCount()).toBe(2);
 
-    // 到底只有两个不同的任务
-    const ids = new Set(
-      env.sent
-        .map((m) => m.task?.id)
-        .filter((id): id is string => !!id && id.startsWith("d2-7-"))
-    );
-    expect(ids.size).toBe(2);
+    const snapshot = syncTasks();
+    expect(snapshot.ok).toBe(true);
+    expect(snapshot.hls.filter((task) => task.id.startsWith("d2-7-")).map((task) => task.id).sort())
+      .toEqual(["d2-7-a", "d2-7-b"]);
+    expect(recoveredCount()).toBe(2);
   });
 
   it("D2-10 导出失败后重试导出不会重复下载分片", async () => {
@@ -451,7 +465,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
       segment(taskId, "media", 0, `${BASE}/s0.ts`),
     ]);
 
-    await syncTasks();
+    await restoreHls();
 
     // 第一次导出：Background 返回失败
     await send({ type: "OFFSCREEN_EXPORT_TASK", taskId });

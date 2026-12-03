@@ -1138,7 +1138,7 @@ async function startTask(message: StartTaskMessage) {
     tabId: message.tabId,
     sourceUrl: message.sourceUrl,
     url: message.sourceUrl,
-    status: "queued",
+    status: "downloading",
     total: 0,
     completed: 0,
     failed: 0,
@@ -1157,6 +1157,8 @@ async function startTask(message: StartTaskMessage) {
         message.sourceUrl,
         message.variantUri
       );
+
+    if (tasks.get(message.taskId) !== base) return;
 
     runtimes.set(message.taskId, {
       taskId: message.taskId,
@@ -1209,6 +1211,7 @@ async function startTask(message: StartTaskMessage) {
     try {
       await writeInitialSummary(runtime);
     } catch (error) {
+      if (runtimes.get(message.taskId) !== runtime) return;
       runtime.state = "paused";
 
       update(message.taskId, {
@@ -1219,8 +1222,9 @@ async function startTask(message: StartTaskMessage) {
       return;
     }
 
-    void execute(runtime);
+    if (runtimes.get(message.taskId) === runtime) void execute(runtime);
   } catch (error) {
+    if (tasks.get(message.taskId) !== base) return;
     update(message.taskId, {
       status: "failed",
       error: errorText(error),
@@ -1394,7 +1398,11 @@ async function resumeTask(taskId: string): Promise<{
     }
   }
 
-  update(taskId, { status: "downloading" });
+  if (runtimes.get(taskId) !== runtime || tasks.get(taskId) !== task) {
+    return { ok: false, error: "任务状态已变化，无法继续" };
+  }
+
+  update(taskId, { status: "downloading", error: undefined });
 
   void execute(runtime);
 
@@ -2091,8 +2099,10 @@ async function startDashTask(
       id: message.taskId,
       tabId: message.tabId,
       sourceUrl: message.sourceUrl,
-      status: "queued",
+      status: "downloading",
       video: { total: 0, completed: 0, failed: 0, bytes: 0 },
+      videoRepresentationId: message.videoRepresentationId ?? undefined,
+      audioRepresentationId: message.audioRepresentationId ?? undefined,
       retries: 0,
       startedAt: Date.now(),
       updatedAt: Date.now(),
@@ -2102,14 +2112,18 @@ async function startDashTask(
     writeChain: Promise.resolve(),
   };
 
+  // 清单解析期间已接纳派发，但仍保留磁盘上的排队记录，供冷启动重新派发。
   dashRuntimes.set(message.taskId, runtime);
-  publishDash(runtime);
+  dashTasks.set(message.taskId, runtime.task);
+  broadcastDash(runtime.task);
+  const controller = runtime.controller;
 
   try {
     const { text, finalUrl } = await fetchManifestText(
       message.sourceUrl
     );
 
+    if (controller.signal.aborted) return;
     const manifest = parseDashManifest(text, finalUrl);
 
     const plan = buildDashPlan(
@@ -2142,6 +2156,7 @@ async function startDashTask(
 
     void executeDash(runtime);
   } catch (error) {
+    if (controller.signal.aborted) return;
     runtime.state = "failed";
     publishDash(runtime, {
       status: "failed",
@@ -2832,6 +2847,7 @@ async function refreshLive(
     alive
   );
 
+  if (!alive()) return { stopped: false, refreshMs: 0 };
   runtime.state = reduceRecordingState(runtime.state, {
     type: "SNAPSHOT",
     snapshot: snapshotOf(playlist),
@@ -2867,10 +2883,11 @@ async function refreshLive(
     audioFailed = audio.failed;
   }
 
+  if (!alive()) return { stopped: false, refreshMs: 0 };
   const stopped = runtime.state.phase === "stopped";
 
   updateLive(runtime.taskId, {
-    status: stopped ? "stopped" : "recording",
+    status: stopped ? "stopped" : runtime.state.phase === "observing" ? "observing" : "recording",
     kind: runtime.state.kind,
     segments: runtime.video.segments,
     audioSegments: runtime.audio?.segments ?? 0,
@@ -2945,6 +2962,7 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
     // 暂停时保留 runtime（含 B 索引），继续时直接复用；
     // 停止 / 失败才释放内存，状态已写入 IndexedDB。
     if (
+      runtime.gen === gen &&
       liveRuntimes.get(runtime.taskId) === runtime &&
       liveTasks.get(runtime.taskId)?.status !== "paused"
     ) {
@@ -2995,6 +3013,7 @@ async function startLiveTask(
       throw new Error("录制目标的播放列表不是 Media Playlist");
     }
 
+    if (liveTasks.get(task.id) !== task) return;
     const snapshot = snapshotOf(playlist);
 
     if (classifySnapshot(snapshot) === "vod") {
@@ -3074,9 +3093,12 @@ async function startLiveTask(
       lastMediaSequence: playlist.mediaSequence,
     });
 
+    const controller = runtime.controller;
     try {
       await persistLiveTask(runtime);
     } catch (error) {
+      if (controller.signal.aborted) return;
+      liveRuntimes.delete(task.id);
       updateLive(task.id, {
         status: "failed",
         error: `录制任务初始化失败：${errorText(error)}`,
@@ -3085,8 +3107,9 @@ async function startLiveTask(
       return;
     }
 
-    void runLiveLoop(runtime);
+    if (!controller.signal.aborted) void runLiveLoop(runtime);
   } catch (error) {
+    if (liveTasks.get(task.id) !== task) return;
     updateLive(task.id, {
       status: "failed",
       error: errorText(error),
@@ -3132,7 +3155,7 @@ function resumeLiveTask(taskId: string): {
   }
 
   if (liveTasks.get(taskId)?.status !== "paused") {
-    return { ok: true };
+    return { ok: false, error: "当前状态无法继续录制" };
   }
 
   runtime.state = reduceRecordingState(runtime.state, {
@@ -3237,14 +3260,20 @@ async function restoreLiveTrack(
         }
       : undefined;
 
+  const index = restoreHlsLiveSegmentIndex(record.index);
+  const saved = new Set(segments.filter((segment) => segment.type === record.mediaType && segment.blob)
+    .map((segment) => segment.identityKey ?? segment.index));
+  // 启动记录可能先写入索引、尚未下载任何分片。保留索引并补抓未落库项。
+  const pending = record.index.records.filter((item) => !saved.has(identityKey(item.identity)));
+
   return {
     label: record.label,
     playlistUrl: record.playlistUrl,
     trackKey: record.trackKey,
     initType: record.initType,
     mediaType: record.mediaType,
-    index: restoreHlsLiveSegmentIndex(record.index),
-    pending: [],
+    index,
+    pending,
     init,
     initDone: Boolean(init),
     segments: record.segments,
@@ -3260,7 +3289,7 @@ let liveRestoring: Promise<void> | null = null;
  *
  * - 终态任务只恢复快照，不复活；
  * - paused 保持暂停等用户继续；
- * - recording / observing / starting 自动续录；
+ * - recording / observing / starting 只恢复为可续录的暂停态，等待 Background 准入；
  * - 已落库分片由 B 索引保证不重复下载。
  */
 function restoreLiveTasks(): Promise<void> {
@@ -3272,18 +3301,7 @@ function restoreLiveTasks(): Promise<void> {
     for (const record of records) {
       if (liveTasks.has(record.taskId)) continue;
 
-      if (record.status === "queued") {
-        const snapshot = liveTaskFromRecord(record);
-        liveTasks.set(record.taskId, snapshot);
-        broadcastLive(snapshot);
-        continue;
-      }
-
-      const terminal =
-        record.status === "stopped" ||
-        record.status === "failed";
-
-      if (terminal) {
+      if (record.status === "queued" || record.status === "stopped" || record.status === "failed") {
         const snapshot = liveTaskFromRecord(record);
         liveTasks.set(record.taskId, snapshot);
         broadcastLive(snapshot);
@@ -3295,23 +3313,16 @@ function restoreLiveTasks(): Promise<void> {
         record.taskId
       );
       const audio = record.audio
-        ? await restoreLiveTrack(
-            record.audio,
-            record.taskId
-          )
+        ? await restoreLiveTrack(record.audio, record.taskId)
         : undefined;
 
-      let state = restoreRecordingState(record.recording);
+      // 新任务可能在读分片期间已被接纳，不覆盖它的实时状态。
+      if (liveTasks.has(record.taskId)) continue;
 
-      if (record.status === "paused") {
-        state = reduceRecordingState(state, {
-          type: "PAUSE",
-        });
-      } else {
-        state = reduceRecordingState(state, {
-          type: "RESUME",
-        });
-      }
+      const state: HlsRecordingState = {
+        ...restoreRecordingState(record.recording),
+        phase: "paused",
+      };
 
       const runtime: LiveRuntime = {
         taskId: record.taskId,
@@ -3328,24 +3339,14 @@ function restoreLiveTasks(): Promise<void> {
 
       const snapshot: LiveRecordingTask = {
         ...liveTaskFromRecord(record),
-        status:
-          record.status === "paused"
-            ? "paused"
-            : state.phase === "observing"
-              ? "observing"
-              : "recording",
+        status: "paused",
         kind: state.kind,
-        retries: record.retries,
       };
 
       liveTasks.set(record.taskId, snapshot);
       liveRuntimes.set(record.taskId, runtime);
-      broadcastLive(snapshot);
-
-      // 非暂停任务自动续录：这才是"崩溃后续录"
-      if (record.status !== "paused") {
-        void runLiveLoop(runtime);
-      }
+      // 冷恢复不派发，也不覆盖磁盘或上报人为暂停；由 Background 按原状态准入。
+      if (record.status === "paused") broadcastLive(snapshot);
     }
   })().finally(() => {
     liveRestoring = null;
@@ -3971,38 +3972,33 @@ async function deleteDashHistory(
   });
 }
 
-function formatDashRestoreError(error: unknown): string {
-  const detail = error instanceof Error ? error.message : String(error);
-  return `DASH 任务恢复失败：${detail}`;
+function runAfterRestore(
+  sendResponse: (response?: unknown) => void,
+  restore: () => Promise<void>,
+  restoreError: string,
+  work: () => unknown | Promise<unknown>
+): boolean {
+  void (async () => {
+    try {
+      await restore();
+    } catch (error) {
+      sendResponse({ ok: false, error: `${restoreError}：${errorText(error)}` });
+      return;
+    }
+    try {
+      sendResponse(await work());
+    } catch (error) {
+      sendResponse({ ok: false, error: errorText(error) });
+    }
+  })();
+  return true;
 }
 
 function runAfterDashRestore(
   sendResponse: (response?: unknown) => void,
   work: () => unknown | Promise<unknown>
 ): boolean {
-  void (async () => {
-    try {
-      await restoreDashTasks();
-    } catch (error) {
-      sendResponse({
-        ok: false,
-        error: formatDashRestoreError(error),
-      });
-      return;
-    }
-    try {
-      const result = await work();
-      if (typeof result !== "undefined") {
-        sendResponse(result);
-      }
-    } catch (error) {
-      sendResponse({
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  })();
-  return true;
+  return runAfterRestore(sendResponse, restoreDashTasks, "DASH 任务恢复失败", work);
 }
 
 chrome.runtime.onMessage.addListener(
@@ -4016,27 +4012,31 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_SYNC_TASKS") {
-      // Background 重启后用持久化记录填充过快照，这里重新上报当前
-      // 实时状态，避免两个内存 Map 分叉；同时补恢复一次漏掉的任务。
-      void restoreTasks()
-        .catch(() => {})
-        .then(() => restoreDashTasks().catch(() => {}))
-        .then(() => {
-          for (const task of tasks.values()) broadcast(task);
-          for (const task of dashTasks.values()) broadcastDash(task);
-          sendResponse({ ok: true });
-        });
-
-      return true;
+      const snapshot = {
+        ok: true,
+        hls: [...tasks.values()],
+        dash: [...dashTasks.values()],
+        live: [...liveTasks.values()],
+      } satisfies {
+        ok: true;
+        hls: HlsDownloadTask[];
+        dash: DashDownloadTask[];
+        live: LiveRecordingTask[];
+      };
+      sendResponse(snapshot);
+      return false;
     }
 
     if (message?.type === "OFFSCREEN_START_TASK") {
-      void startTask(message as StartTaskMessage);
-
-      // 同步确认接收，避免 Background 侧一直等待
-      sendResponse({ ok: true });
-
-      return true;
+      const payload = message as StartTaskMessage;
+      const status = tasks.get(payload.taskId)?.status;
+      if (runtimes.has(payload.taskId) || status === "downloading" || status === "completed") {
+        sendResponse({ ok: false, error: "任务已启动，请勿重复派发" });
+      } else {
+        void startTask(payload);
+        sendResponse({ ok: true });
+      }
+      return false;
     }
 
     if (
@@ -4045,31 +4045,32 @@ chrome.runtime.onMessage.addListener(
     ) {
       const taskId = String(message.taskId);
 
-      void restoreLiveTasks()
-        .catch(() => {})
-        .then(() => {
-          sendResponse(
-            message.type === "OFFSCREEN_PAUSE_LIVE"
-              ? pauseLiveTask(taskId)
-              : resumeLiveTask(taskId)
-          );
-        });
-
-      return true;
+      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败", () =>
+        message.type === "OFFSCREEN_PAUSE_LIVE" ? pauseLiveTask(taskId) : resumeLiveTask(taskId)
+      );
     }
 
     if (message?.type === "OFFSCREEN_START_LIVE") {
-      void startLiveTask(message as StartLiveMessage);
-
-      sendResponse({ ok: true });
-
-      return true;
+      const payload = message as StartLiveMessage;
+      const status = liveTasks.get(payload.taskId)?.status;
+      if (liveRuntimes.has(payload.taskId) || status === "starting" || status === "observing" || status === "recording") {
+        sendResponse({ ok: false, error: "录制已启动，请勿重复派发" });
+      } else {
+        void startLiveTask(payload);
+        sendResponse({ ok: true });
+      }
+      return false;
     }
 
     if (message?.type === "OFFSCREEN_STOP_LIVE") {
-      sendResponse(stopLiveTask(String(message.taskId)));
-
-      return true;
+      const taskId = String(message.taskId);
+      if (liveRuntimes.has(taskId) || liveTasks.has(taskId)) {
+        sendResponse(stopLiveTask(taskId));
+        return false;
+      }
+      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败", () =>
+        stopLiveTask(taskId)
+      );
     }
 
     if (message?.type === "OFFSCREEN_MERGE_LIVE_TASK") {
@@ -4107,6 +4108,10 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "OFFSCREEN_START_DASH_TASK") {
       const payload = message as StartDashTaskMessage;
       return runAfterDashRestore(sendResponse, () => {
+        const status = dashTasks.get(payload.taskId)?.status;
+        if (dashRuntimes.has(payload.taskId) || status === "completed") {
+          return { ok: false, error: "任务已启动，请勿重复派发" };
+        }
         void startDashTask(payload);
         return { ok: true };
       });
@@ -4175,19 +4180,14 @@ chrome.runtime.onMessage.addListener(
     ) {
       const taskId = String(message.taskId);
 
+      if (message.type === "OFFSCREEN_RESUME_TASK") {
+        return runAfterRestore(sendResponse, restoreTasks, "HLS 任务恢复失败", () => resumeTask(taskId));
+      }
+
       void restoreTasks()
         .catch(() => {})
         .then(() => {
-          if (message.type === "OFFSCREEN_PAUSE_TASK") {
-            sendResponse(pauseTask(taskId));
-          } else if (message.type === "OFFSCREEN_RESUME_TASK") {
-            // resumeTask 可能先重新初始化存储，故为异步
-            return resumeTask(taskId).then(sendResponse);
-          } else {
-            sendResponse(cancelTask(taskId));
-          }
-
-          return undefined;
+          sendResponse(message.type === "OFFSCREEN_PAUSE_TASK" ? pauseTask(taskId) : cancelTask(taskId));
         });
 
       return true;
@@ -4252,6 +4252,9 @@ chrome.runtime.onMessage.addListener(
     return false;
   }
 );
+
+// 通知 Background 新运行实例已可接收消息，不等待对方确认或恢复。
+void chrome.runtime.sendMessage({ type: "OFFSCREEN_RUNTIME_READY" }).catch(() => {});
 
 // Offscreen 文档（重新）创建时，从 IndexedDB 恢复既有任务。
 // 幂等：重复初始化不会产生重复任务。

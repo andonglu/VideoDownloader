@@ -206,7 +206,7 @@ function hlsSegment(
 async function seedHls(taskId: string): Promise<void> {
   await putTask(hlsRecord(taskId));
   await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
-  await send({ type: "OFFSCREEN_SYNC_TASKS" });
+  await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
   env.sent.length = 0;
 }
 
@@ -482,7 +482,7 @@ beforeEach(async () => {
   env.sendMessage.mockClear();
   resetGates();
   vi.spyOn(console, "warn").mockImplementation(() => {});
-  await send({ type: "OFFSCREEN_SYNC_TASKS" });
+  await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
   await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
   env.sent.length = 0;
 });
@@ -491,6 +491,112 @@ afterEach(async () => {
   resetGates();
   vi.restoreAllMocks();
   await closeHlsStorage();
+});
+
+describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
+  type Snapshot = { ok: true; hls: HlsDownloadTask[]; dash: DashDownloadTask[]; live: LiveRecordingTask[] };
+
+  it("接受三种 start 后，即使清单未返回，快照也能确认派发；重复派发明确拒绝", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      await gate;
+      return new Response(null, { status: 404 });
+    });
+
+    try {
+      const starts = [
+        ["OFFSCREEN_START_TASK", "ack-hls"],
+        ["OFFSCREEN_START_DASH_TASK", "ack-dash"],
+        ["OFFSCREEN_START_LIVE", "ack-live"],
+      ];
+      for (const [type, taskId] of starts) {
+        const message = { type, taskId, tabId: 1, sourceUrl: `${BASE}/${taskId}` };
+        expect(await send(message)).toEqual({ ok: true });
+        expect(await send(message)).toEqual({ ok: false, error: expect.any(String) });
+      }
+      const count = env.sent.length;
+      const { ok, hls, dash, live } = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
+      expect(ok).toBe(true);
+      expect(hls.find(({ id }) => id === "ack-hls")?.status).toBe("downloading");
+      expect(dash.find(({ id }) => id === "ack-dash")?.status).toBe("downloading");
+      expect(live.find(({ id }) => id === "ack-live")?.status).toBe("starting");
+      expect(env.sent).toHaveLength(count);
+    } finally {
+      release();
+    }
+  });
+
+  it("冷恢复的零分片直播不自行抓取；resume 等待恢复并沿用所选清单和未落库索引", async () => {
+    await seedLive("cold-live-base");
+    const base = (await getLiveTask("cold-live-base"))!;
+    const taskId = "cold-live-zero";
+    const record: StoredLiveTask = {
+      ...base,
+      taskId,
+      sourceUrl: `${BASE}/master.m3u8`,
+      variantUri: "live.m3u8",
+      status: "observing",
+      kind: "undetermined",
+      recording: { ...createRecordingState(), phase: "observing" },
+      video: { ...base.video, segments: 0, bytes: 0 },
+      segments: 0,
+      bytes: 0,
+      stopReason: undefined,
+    };
+    const dormantId = "cold-live-dormant";
+    await putLiveTask({ ...record, taskId: dormantId });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === base.playlistUrl) {
+        return new Response("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:1,\nlive-seg-2.ts\n");
+      }
+      return new Response(tsBytes(SEGMENT_BYTES));
+    });
+
+    const cold = await send({ type: "OFFSCREEN_GET_LIVE_TASKS" }) as { tasks: LiveRecordingTask[] };
+    expect(cold.tasks.find(({ id }) => id === dormantId)?.status).toBe("paused");
+    expect((await getLiveTask(dormantId))?.status).toBe("observing");
+    expect(lastLive(dormantId)).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    await putLiveTask(record);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const list = hlsStorage.listLiveTasks;
+    const listSpy = vi.spyOn(hlsStorage, "listLiveTasks").mockImplementationOnce(async () => {
+      await gate;
+      return list();
+    });
+    try {
+      const hydration = send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+      let settled = false;
+      const resume = send({ type: "OFFSCREEN_RESUME_LIVE", taskId }).then((result) => {
+        settled = true;
+        return result;
+      });
+      await Promise.resolve();
+      const before = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
+      expect(before.live.some(({ id }) => id === taskId)).toBe(false);
+      expect(settled).toBe(false);
+      expect(fetch).not.toHaveBeenCalled();
+      expect((await getLiveTask(taskId))?.status).toBe("observing");
+      release();
+      await hydration;
+      expect(await resume).toEqual({ ok: true });
+      const after = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
+      expect(after.live.find(({ id }) => id === taskId)?.status).toMatch(/^(observing|recording)$/);
+      await waitUntil(() => lastLive(taskId)?.segments === 3);
+      expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([
+        base.playlistUrl, `${BASE}/live-seg-0.ts`, `${BASE}/live-seg-1.ts`, `${BASE}/live-seg-2.ts`,
+      ]);
+      expect((await getLiveTask(taskId))?.variantUri).toBe("live.m3u8");
+      expect(await send({ type: "OFFSCREEN_RESUME_LIVE", taskId })).toEqual({ ok: false, error: expect.any(String) });
+    } finally {
+      release();
+      listSpy.mockRestore();
+      await send({ type: "OFFSCREEN_STOP_LIVE", taskId });
+    }
+  });
 });
 
 describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
@@ -755,10 +861,12 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
 
     env.sent.length = 0;
     const synced = (await send({ type: "OFFSCREEN_SYNC_TASKS" })) as {
-      ok?: boolean;
+      ok: boolean;
+      hls: HlsDownloadTask[];
     };
     expect(synced?.ok).toBe(true);
-    expect(lastHls(taskId)?.id).toBe(taskId);
+    expect(synced.hls.some(({ id }) => id === taskId)).toBe(true);
+    expect(env.sent).toEqual([]);
 
     const exported = (await send({
       type: "OFFSCREEN_EXPORT_TASK",
@@ -776,7 +884,7 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
     expect(deleted?.ok).toBe(true);
 
     env.sent.length = 0;
-    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
     expect(lastHls(taskId)).toBeUndefined();
   });
 
@@ -883,7 +991,7 @@ describe("Offscreen 删除前自检任务状态", () => {
       status: "paused",
     });
     await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
-    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
 
     const deleted = (await send({
       type: "OFFSCREEN_DELETE_TASK",
@@ -908,7 +1016,7 @@ describe("Offscreen 删除前自检任务状态", () => {
       totalBytes: 0,
       plan: { segments: [] },
     });
-    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
 
     const deleted = (await send({
       type: "OFFSCREEN_DELETE_TASK",
