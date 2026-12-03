@@ -354,6 +354,8 @@ async function runDashImmediateContinue() {
       JSON.stringify({ storedBefore, dashChoice })
     );
 
+    const hitsBeforeRestart = { ...dashHits };
+
     await popup.close();
     await session.context.close();
     session = await relaunch(userDataDir);
@@ -370,6 +372,18 @@ async function runDashImmediateContinue() {
 
     // 立即读记录，不额外等待数秒。分片被故意挂起后，长时间等待可能把任务拖进失败，
     // 与「立刻继续能找到任务并沿用清晰度」不是同一件事。
+    const hasChosenAudio = Boolean(dashChoice.chosenAudio);
+    const hasOtherVideo = dashChoice.video.length > 1;
+    const hasOtherAudio = dashChoice.audio.length > 1;
+    const waitHitsFrom = Date.now();
+    while (Date.now() - waitHitsFrom < 15000) {
+      if (dashHits.chosenVideo > hitsBeforeRestart.chosenVideo &&
+          (!hasChosenAudio || dashHits.chosenAudio > hitsBeforeRestart.chosenAudio)) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
     const storedAfter = await readStoreRecord(session, "dashTasks", taskId);
     const after = findByUrl(await listAll(popup), "h3-restore/dash");
     const listed = after?.task;
@@ -379,11 +393,24 @@ async function runDashImmediateContinue() {
     const audioId = listed?.audioRepresentationId ?? storedAfter?.audioRepresentationId;
     check(
       "D2",
-      "继续后任务可找到，且清晰度 / 音轨仍是原来的选择",
+      "继续后任务可找到，沿用原清晰度 / 音轨，并实际请求所选分片",
       Boolean(listed) &&
         videoId === dashChoice.chosenVideo &&
-        (dashChoice.chosenAudio == null || audioId === dashChoice.chosenAudio),
-      JSON.stringify({ after: listed, storedAfter, hits: { ...dashHits } })
+        (dashChoice.chosenAudio == null || audioId === dashChoice.chosenAudio) &&
+        dashHits.chosenVideo > hitsBeforeRestart.chosenVideo &&
+        (!hasChosenAudio || dashHits.chosenAudio > hitsBeforeRestart.chosenAudio) &&
+        (!hasOtherVideo || dashHits.otherVideo === hitsBeforeRestart.otherVideo) &&
+        (!hasOtherAudio || dashHits.otherAudio === hitsBeforeRestart.otherAudio),
+      JSON.stringify({
+        after: listed,
+        storedAfter,
+        hits: { ...dashHits },
+        hitsBeforeRestart,
+        trackCounts: {
+          video: dashChoice.video.length,
+          audio: dashChoice.audio.length,
+        },
+      })
     );
 
     await shoot(popup, path.join(ARTIFACTS, "v033-h3-dash-resume.png"));
@@ -483,8 +510,8 @@ async function runLiveVariantRestart() {
       "L2",
       "继续后仍使用原来的低码率 Variant，且未改去高码率",
       storedAfter?.variantUri === liveLowUri &&
-        liveHits.high === hitsBefore.high &&
-        (liveHits.low > hitsBefore.low || storedAfter?.variantUri === liveLowUri),
+        liveHits.low > hitsBefore.low &&
+        liveHits.high === hitsBefore.high,
       JSON.stringify({ after: after?.task, storedAfter, hits: { ...liveHits }, hitsBefore })
     );
 

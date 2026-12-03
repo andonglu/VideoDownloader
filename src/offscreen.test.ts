@@ -593,4 +593,21 @@ describe("V0.3.3-H3 DASH 恢复完成后再处理控制消息", () => {
     expect(String(result?.error ?? "")).not.toContain("任务不存在");
     expect(result?.ok).toBe(true);
   });
+
+  it("恢复失败时返回恢复错误而不是任务不存在", async () => {
+    const spy = vi.spyOn(storage, "listDashTasks").mockImplementation(async () => {
+      throw new Error("idb listDashTasks failed");
+    });
+
+    const result = (await send({
+      type: "OFFSCREEN_RESUME_DASH_TASK",
+      taskId: "dash-h3-missing-restore",
+    })) as { ok?: boolean; error?: string };
+
+    spy.mockRestore();
+    expect(result?.ok).toBe(false);
+    expect(String(result?.error ?? "")).toContain("DASH 任务恢复失败");
+    expect(String(result?.error ?? "")).toContain("idb listDashTasks failed");
+    expect(String(result?.error ?? "")).not.toContain("任务不存在");
+  });
 });

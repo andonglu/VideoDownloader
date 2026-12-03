@@ -2,8 +2,14 @@
  * 启动失败且 IndexedDB 的 failed 状态未能落盘时，用 chrome.storage.local
  * 留下隔离标记。浏览器重启后 hydrate 先看标记，避免把仍为 queued 的记录重新入队。
  * 不伪造 IndexedDB 写入成功；标记在 failed / 终态 / 删除成功写入后清除。
+ *
+ * 需要 Manifest 的 `storage` 权限。chrome.storage.local 不可用时，读写会抛错，
+ * 不会当成写入成功或读到空表。mark / clear 经同一队列串行化，避免并发覆盖。
  */
 export const START_FAILURE_ISOLATION_KEY = "vdStartFailureIsolation";
+
+export const START_FAILURE_ISOLATION_UNAVAILABLE =
+  "chrome.storage.local 不可用，无法读写启动失败隔离标记";
 
 export type IsolatedStartFailure = {
   taskId: string;
@@ -15,22 +21,35 @@ export type IsolatedStartFailure = {
 type IsolationMap = Record<string, IsolatedStartFailure>;
 
 function localArea(): chrome.storage.StorageArea | undefined {
-  const chromeApi = (globalThis as unknown as { chrome?: { storage?: { local?: chrome.storage.StorageArea } } }).chrome;
+  const chromeApi = (
+    globalThis as unknown as {
+      chrome?: { storage?: { local?: chrome.storage.StorageArea } };
+    }
+  ).chrome;
   return chromeApi?.storage?.local;
 }
 
-async function readMap(): Promise<IsolationMap> {
+function requireLocalArea(): chrome.storage.StorageArea {
   const area = localArea();
-  if (!area) return {};
-  const result = (await area.get(START_FAILURE_ISOLATION_KEY)) as Record<string, unknown>;
+  if (!area) {
+    throw new Error(START_FAILURE_ISOLATION_UNAVAILABLE);
+  }
+  return area;
+}
+
+async function readMap(): Promise<IsolationMap> {
+  const area = requireLocalArea();
+  const result = (await area.get(START_FAILURE_ISOLATION_KEY)) as Record<
+    string,
+    unknown
+  >;
   const raw = result?.[START_FAILURE_ISOLATION_KEY];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   return raw as IsolationMap;
 }
 
 async function writeMap(map: IsolationMap): Promise<void> {
-  const area = localArea();
-  if (!area) return;
+  const area = requireLocalArea();
   if (Object.keys(map).length === 0) {
     if (typeof area.remove === "function") {
       await area.remove(START_FAILURE_ISOLATION_KEY);
@@ -40,28 +59,43 @@ async function writeMap(map: IsolationMap): Promise<void> {
   await area.set({ [START_FAILURE_ISOLATION_KEY]: map });
 }
 
+let mutationTail: Promise<unknown> = Promise.resolve();
+
+function enqueueIsolationMutation<T>(work: () => Promise<T>): Promise<T> {
+  const run = mutationTail.then(work, work);
+  mutationTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 export async function markStartFailureIsolation(
   taskId: string,
   reason: string,
   engine?: string
 ): Promise<void> {
   if (!taskId) return;
-  const map = await readMap();
-  map[taskId] = {
-    taskId,
-    reason,
-    engine,
-    updatedAt: Date.now(),
-  };
-  await writeMap(map);
+  await enqueueIsolationMutation(async () => {
+    const map = await readMap();
+    map[taskId] = {
+      taskId,
+      reason,
+      engine,
+      updatedAt: Date.now(),
+    };
+    await writeMap(map);
+  });
 }
 
 export async function clearStartFailureIsolation(taskId: string): Promise<void> {
   if (!taskId) return;
-  const map = await readMap();
-  if (!(taskId in map)) return;
-  delete map[taskId];
-  await writeMap(map);
+  await enqueueIsolationMutation(async () => {
+    const map = await readMap();
+    if (!(taskId in map)) return;
+    delete map[taskId];
+    await writeMap(map);
+  });
 }
 
 export async function getStartFailureIsolation(
@@ -71,7 +105,9 @@ export async function getStartFailureIsolation(
   return map[taskId];
 }
 
-export async function listStartFailureIsolations(): Promise<IsolatedStartFailure[]> {
+export async function listStartFailureIsolations(): Promise<
+  IsolatedStartFailure[]
+> {
   return Object.values(await readMap());
 }
 
@@ -80,5 +116,7 @@ export async function loadStartFailureIsolationMap(): Promise<IsolationMap> {
 }
 
 export async function resetStartFailureIsolationForTests(): Promise<void> {
-  await writeMap({});
+  await enqueueIsolationMutation(async () => {
+    await writeMap({});
+  });
 }

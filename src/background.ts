@@ -841,9 +841,27 @@ async function adoptIsolatedStartFailure(
   return true;
 }
 
+async function loadIsolationMarksForHydrate(): Promise<{
+  marks: Awaited<ReturnType<typeof loadStartFailureIsolationMap>>;
+  allowRequeue: boolean;
+}> {
+  try {
+    return {
+      marks: await loadStartFailureIsolationMap(),
+      allowRequeue: true,
+    };
+  } catch (error) {
+    console.error(
+      "读取启动失败隔离标记失败，本次恢复不会自动入队排队任务：",
+      error
+    );
+    return { marks: {}, allowRequeue: false };
+  }
+}
+
 async function hydrateDashTasks(): Promise<void> {
   const records = await listDashTasks();
-  const isolationMarks = await loadStartFailureIsolationMap();
+  const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
 
   for (const record of records) {
     let task = dashTaskFromRecord(record);
@@ -886,6 +904,7 @@ async function hydrateDashTasks(): Promise<void> {
     }
 
     if (task.status === "queued") {
+      if (!allowRequeue) continue;
       const isolated = await adoptIsolatedStartFailure(
         task.id,
         isolationMarks,
@@ -918,7 +937,7 @@ async function hydrateDashTasks(): Promise<void> {
 
 async function hydrateQueuedLiveTasks(): Promise<void> {
   const records = await listLiveTasks();
-  const isolationMarks = await loadStartFailureIsolationMap();
+  const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
 
   for (const record of records) {
     const task = liveTaskFromRecord(record);
@@ -950,6 +969,7 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
 
     if (task.status !== "queued") continue;
     if (dispatchedTaskIds.has(task.id)) continue;
+    if (!allowRequeue) continue;
 
     const isolated = await adoptIsolatedStartFailure(
       task.id,
@@ -988,7 +1008,7 @@ async function hydrateDownloadTasks(): Promise<void> {
 
   const run = (async () => {
     const records = await loadRecoverableTasks();
-    const isolationMarks = await loadStartFailureIsolationMap();
+    const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
 
     for (const { task: record, segments } of records) {
       const existing = downloadTasks.get(record.taskId);
@@ -1019,6 +1039,7 @@ async function hydrateDownloadTasks(): Promise<void> {
       }
 
       if (snapshot.status === "queued") {
+        if (!allowRequeue) continue;
         const isolated = await adoptIsolatedStartFailure(
           snapshot.id,
           isolationMarks,
@@ -1722,7 +1743,7 @@ export async function resetDirectDownloadStateForTests(): Promise<void> {
 async function hydrateDirectTasks(): Promise<void> {
   const records = await listDirectTasks();
   const queue = getDefaultTaskQueue();
-  const isolationMarks = await loadStartFailureIsolationMap();
+  const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
 
   for (const record of records) {
     let task = directTaskFromRecord(record);
@@ -1785,6 +1806,7 @@ async function hydrateDirectTasks(): Promise<void> {
     }
 
     if (task.status === "queued" || task.status === "downloading") {
+      if (!allowRequeue) continue;
       const isolated = await adoptIsolatedStartFailure(
         task.id,
         isolationMarks,
@@ -2708,7 +2730,11 @@ async function getDashTasks(): Promise<DashDownloadTask[]> {
 
   const response = (await chrome.runtime.sendMessage({
     type: "OFFSCREEN_GET_DASH_TASKS",
-  })) as { tasks?: DashDownloadTask[] } | undefined;
+  })) as { tasks?: DashDownloadTask[]; ok?: boolean; error?: string } | undefined;
+
+  if (response && response.ok === false) {
+    throw new Error(response.error ?? "DASH 任务恢复失败");
+  }
 
   const remote = Array.isArray(response?.tasks) ? response.tasks : [];
   const remoteIds = new Set(remote.map((task) => task.id));

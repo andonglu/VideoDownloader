@@ -3971,6 +3971,40 @@ async function deleteDashHistory(
   });
 }
 
+function formatDashRestoreError(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return `DASH 任务恢复失败：${detail}`;
+}
+
+function runAfterDashRestore(
+  sendResponse: (response?: unknown) => void,
+  work: () => unknown | Promise<unknown>
+): boolean {
+  void (async () => {
+    try {
+      await restoreDashTasks();
+    } catch (error) {
+      sendResponse({
+        ok: false,
+        error: formatDashRestoreError(error),
+      });
+      return;
+    }
+    try {
+      const result = await work();
+      if (typeof result !== "undefined") {
+        sendResponse(result);
+      }
+    } catch (error) {
+      sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  })();
+  return true;
+}
+
 chrome.runtime.onMessage.addListener(
   (message, _sender, sendResponse) => {
     // Background 在创建本文档后用它确认监听已就绪：
@@ -4072,13 +4106,10 @@ chrome.runtime.onMessage.addListener(
 
     if (message?.type === "OFFSCREEN_START_DASH_TASK") {
       const payload = message as StartDashTaskMessage;
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => startDashTask(payload));
-
-      sendResponse({ ok: true });
-
-      return true;
+      return runAfterDashRestore(sendResponse, () => {
+        void startDashTask(payload);
+        return { ok: true };
+      });
     }
 
     if (
@@ -4090,21 +4121,16 @@ chrome.runtime.onMessage.addListener(
 
       // 控制类消息可能在 Offscreen 刚创建、DASH 恢复尚未结束时到达。
       // 先等待（幂等的）恢复完成，再从内存 Map 取任务，否则会误判为不存在。
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => {
-          if (message.type === "OFFSCREEN_PAUSE_DASH_TASK") {
-            sendResponse(pauseDashTask(taskId));
-            return undefined;
-          }
-          if (message.type === "OFFSCREEN_RESUME_DASH_TASK") {
-            sendResponse(resumeDashTask(taskId));
-            return undefined;
-          }
-          return cancelDashTask(taskId).then(sendResponse);
-        });
-
-      return true;
+      // 恢复本身失败时返回明确错误，不伪装成「任务不存在」。
+      return runAfterDashRestore(sendResponse, () => {
+        if (message.type === "OFFSCREEN_PAUSE_DASH_TASK") {
+          return pauseDashTask(taskId);
+        }
+        if (message.type === "OFFSCREEN_RESUME_DASH_TASK") {
+          return resumeDashTask(taskId);
+        }
+        return cancelDashTask(taskId);
+      });
     }
 
     if (message?.type === "OFFSCREEN_E2E_IDB_DELETE_HOOK") {
@@ -4120,32 +4146,23 @@ chrome.runtime.onMessage.addListener(
 
     // Popup 重新打开或 Offscreen 刚创建时，先等 DASH 任务从 IndexedDB 恢复再回列表。
     if (message?.type === "OFFSCREEN_GET_DASH_TASKS") {
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => {
-          sendResponse({ tasks: [...dashTasks.values()] });
-        });
-      return true;
+      return runAfterDashRestore(sendResponse, () => ({
+        tasks: [...dashTasks.values()],
+      }));
     }
 
     // DASH 合并：合并成功后会自动导出，故等待合并结束再回应
     if (message?.type === "OFFSCREEN_MERGE_DASH_TASK") {
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => mergeDashTask(String(message.taskId)))
-        .then(sendResponse);
-
-      return true;
+      return runAfterDashRestore(sendResponse, () =>
+        mergeDashTask(String(message.taskId))
+      );
     }
 
     // DASH 重试保存：产物还在缓存时直接复用，否则重新合并
     if (message?.type === "OFFSCREEN_EXPORT_DASH_TASK") {
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => exportDashTask(String(message.taskId)))
-        .then(sendResponse);
-
-      return true;
+      return runAfterDashRestore(sendResponse, () =>
+        exportDashTask(String(message.taskId))
+      );
     }
 
     // 控制类消息可能在 Offscreen 文档刚创建、恢复尚未结束时到达（浏览器重启
@@ -4227,18 +4244,9 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_DELETE_DASH_TASK") {
-      void restoreDashTasks()
-        .catch(() => {})
-        .then(() => deleteDashHistory(String(message.taskId)))
-        .then(sendResponse)
-        .catch((error) => {
-          sendResponse({
-            ok: false,
-            error: String(error),
-          });
-        });
-
-      return true;
+      return runAfterDashRestore(sendResponse, () =>
+        deleteDashHistory(String(message.taskId))
+      );
     }
 
     return false;
