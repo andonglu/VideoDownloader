@@ -60,6 +60,12 @@ import {
   getDefaultTaskQueue,
   type TaskQueueItem,
 } from "./services/taskQueue";
+import {
+  clearStartFailureIsolation,
+  loadStartFailureIsolationMap,
+  markStartFailureIsolation,
+  resetStartFailureIsolationForTests,
+} from "./services/startFailureIsolation";
 import type {
   DirectDownloadTask,
   DownloadEngineKind,
@@ -801,6 +807,7 @@ export async function resetPersistedHydrateStateForTests(
     for (const record of await listLiveTasks().catch(() => [])) {
       await deleteLiveTask(record.taskId).catch(() => {});
     }
+    await resetStartFailureIsolationForTests().catch(() => {});
   }
 }
 
@@ -817,8 +824,26 @@ async function requeuePersistedTask(
   }
 }
 
+async function adoptIsolatedStartFailure(
+  taskId: string,
+  marks: Awaited<ReturnType<typeof loadStartFailureIsolationMap>>,
+  persist: () => Promise<{ ok: boolean; error?: string }>,
+  applyMemoryFailed: (reason: string) => void
+): Promise<boolean> {
+  const mark = marks[taskId];
+  if (!mark) return false;
+  const result = await persist();
+  if (result.ok) {
+    await clearStartFailureIsolation(taskId).catch(() => {});
+  } else {
+    applyMemoryFailed(mark.reason);
+  }
+  return true;
+}
+
 async function hydrateDashTasks(): Promise<void> {
   const records = await listDashTasks();
+  const isolationMarks = await loadStartFailureIsolationMap();
 
   for (const record of records) {
     let task = dashTaskFromRecord(record);
@@ -853,7 +878,28 @@ async function hydrateDashTasks(): Promise<void> {
       continue;
     }
 
+    if (
+      isolationMarks[task.id] &&
+      (task.status === "failed" || task.status === "canceled")
+    ) {
+      await clearStartFailureIsolation(task.id).catch(() => {});
+    }
+
     if (task.status === "queued") {
+      const isolated = await adoptIsolatedStartFailure(
+        task.id,
+        isolationMarks,
+        () => persistNeverStartedDash(task, "failed", isolationMarks[task.id]?.reason),
+        (reason) => {
+          dashTasks.set(task.id, {
+            ...task,
+            status: "failed",
+            error: `启动失败状态未能保存：${reason}`,
+            updatedAt: Date.now(),
+          });
+        }
+      );
+      if (isolated) continue;
       await requeuePersistedTask({
         id: task.id,
         pool: "vod",
@@ -872,6 +918,7 @@ async function hydrateDashTasks(): Promise<void> {
 
 async function hydrateQueuedLiveTasks(): Promise<void> {
   const records = await listLiveTasks();
+  const isolationMarks = await loadStartFailureIsolationMap();
 
   for (const record of records) {
     const task = liveTaskFromRecord(record);
@@ -894,8 +941,33 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
       enqueuedAt: task.startedAt,
     });
 
+    if (
+      isolationMarks[task.id] &&
+      (task.status === "failed" || task.status === "stopped")
+    ) {
+      await clearStartFailureIsolation(task.id).catch(() => {});
+    }
+
     if (task.status !== "queued") continue;
     if (dispatchedTaskIds.has(task.id)) continue;
+
+    const isolated = await adoptIsolatedStartFailure(
+      task.id,
+      isolationMarks,
+      () =>
+        persistNeverStartedLive(task, "failed", {
+          error: isolationMarks[task.id]?.reason,
+        }),
+      (reason) => {
+        liveTasks.set(task.id, {
+          ...task,
+          status: "failed",
+          error: `启动失败状态未能保存：${reason}`,
+          updatedAt: Date.now(),
+        });
+      }
+    );
+    if (isolated) continue;
 
     await requeuePersistedTask({
       id: task.id,
@@ -916,6 +988,7 @@ async function hydrateDownloadTasks(): Promise<void> {
 
   const run = (async () => {
     const records = await loadRecoverableTasks();
+    const isolationMarks = await loadStartFailureIsolationMap();
 
     for (const { task: record, segments } of records) {
       const existing = downloadTasks.get(record.taskId);
@@ -938,7 +1011,33 @@ async function hydrateDownloadTasks(): Promise<void> {
         priority: 0,
         enqueuedAt: snapshot.startedAt,
       });
+      if (
+        isolationMarks[snapshot.id] &&
+        (snapshot.status === "failed" || snapshot.status === "canceled")
+      ) {
+        await clearStartFailureIsolation(snapshot.id).catch(() => {});
+      }
+
       if (snapshot.status === "queued") {
+        const isolated = await adoptIsolatedStartFailure(
+          snapshot.id,
+          isolationMarks,
+          () =>
+            persistNeverStartedHls(
+              snapshot,
+              "failed",
+              isolationMarks[snapshot.id]?.reason
+            ),
+          (reason) => {
+            downloadTasks.set(snapshot.id, {
+              ...snapshot,
+              status: "failed",
+              error: `启动失败状态未能保存：${reason}`,
+              updatedAt: Date.now(),
+            });
+          }
+        );
+        if (isolated) continue;
         await requeuePersistedTask({
           id: snapshot.id,
           pool: "vod",
@@ -1099,6 +1198,9 @@ async function persistNeverStartedHls(
     return { ok: false, error: persistErrorMessage(persistError) };
   }
   downloadTasks.set(task.id, updated);
+  if (status === "failed" || status === "canceled") {
+    await clearStartFailureIsolation(task.id).catch(() => {});
+  }
   return { ok: true };
 }
 
@@ -1119,6 +1221,9 @@ async function persistNeverStartedDash(
     return { ok: false, error: persistErrorMessage(persistError) };
   }
   dashTasks.set(task.id, updated);
+  if (status === "failed" || status === "canceled") {
+    await clearStartFailureIsolation(task.id).catch(() => {});
+  }
   return { ok: true };
 }
 
@@ -1154,6 +1259,9 @@ async function persistNeverStartedLive(
     return { ok: false, error: persistErrorMessage(persistError) };
   }
   liveTasks.set(task.id, updated);
+  if (status === "failed" || status === "stopped") {
+    await clearStartFailureIsolation(task.id).catch(() => {});
+  }
   return { ok: true };
 }
 
@@ -1162,10 +1270,21 @@ async function markQueueItemFailed(
   error: unknown
 ): Promise<{ persistError?: string }> {
   const message = persistErrorMessage(error);
-  const persistFailed = (persistError: string, applyMemory: () => void) => {
-    // 不伪造「失败状态已落盘」。内存改为 failed，避免本会话仍显示排队；
-    // 槽位已由调用方释放。完整浏览器重启后，若 IDB 仍是 queued，仍可能被自动拉起——见测试说明。
+  const persistFailed = async (
+    persistError: string,
+    applyMemory: () => void,
+    engine: TaskQueueItem["engine"],
+    taskId: string
+  ) => {
+    // 不伪造「失败状态已落盘」。内存改为 failed，避免本会话仍显示排队。
+    // IDB 可能仍是 queued：同时写入 chrome.storage.local 隔离标记，
+    // 重启 hydrate 时先检查标记，不再把该任务重新入队。
     applyMemory();
+    await markStartFailureIsolation(taskId, persistError, engine).catch(
+      (error) => {
+        console.warn("启动失败隔离标记写入失败：", error);
+      }
+    );
     return { persistError };
   };
 
@@ -1174,14 +1293,19 @@ async function markQueueItemFailed(
     if (!task) return {};
     const result = await persistNeverStartedHls(task, "failed", message);
     if (!result.ok) {
-      return persistFailed(result.error ?? "任务失败状态写入失败", () => {
-        downloadTasks.set(item.id, {
-          ...task,
-          status: "failed",
-          error: `${message}；失败状态未能保存：${result.error}`,
-          updatedAt: Date.now(),
-        });
-      });
+      return persistFailed(
+        result.error ?? "任务失败状态写入失败",
+        () => {
+          downloadTasks.set(item.id, {
+            ...task,
+            status: "failed",
+            error: `${message}；失败状态未能保存：${result.error}`,
+            updatedAt: Date.now(),
+          });
+        },
+        "hls",
+        item.id
+      );
     }
     return {};
   }
@@ -1191,14 +1315,19 @@ async function markQueueItemFailed(
     if (!task) return {};
     const result = await persistNeverStartedDash(task, "failed", message);
     if (!result.ok) {
-      return persistFailed(result.error ?? "任务失败状态写入失败", () => {
-        dashTasks.set(item.id, {
-          ...task,
-          status: "failed",
-          error: `${message}；失败状态未能保存：${result.error}`,
-          updatedAt: Date.now(),
-        });
-      });
+      return persistFailed(
+        result.error ?? "任务失败状态写入失败",
+        () => {
+          dashTasks.set(item.id, {
+            ...task,
+            status: "failed",
+            error: `${message}；失败状态未能保存：${result.error}`,
+            updatedAt: Date.now(),
+          });
+        },
+        "dash",
+        item.id
+      );
     }
     return {};
   }
@@ -1215,6 +1344,7 @@ async function markQueueItemFailed(
     try {
       await persistDirectTask(updated, true);
       upsertDirectTask(updated, false);
+      await clearStartFailureIsolation(item.id).catch(() => {});
     } catch (persistError) {
       const detail = persistErrorMessage(persistError);
       upsertDirectTask(
@@ -1223,6 +1353,11 @@ async function markQueueItemFailed(
           error: `${message}；失败状态未能保存：${detail}`,
         },
         false
+      );
+      await markStartFailureIsolation(item.id, detail, "direct").catch(
+        (error) => {
+          console.warn("启动失败隔离标记写入失败：", error);
+        }
       );
       return { persistError: detail };
     }
@@ -1235,14 +1370,19 @@ async function markQueueItemFailed(
     error: message,
   });
   if (!result.ok) {
-    return persistFailed(result.error ?? "任务失败状态写入失败", () => {
-      liveTasks.set(item.id, {
-        ...task,
-        status: "failed",
-        error: `${message}；失败状态未能保存：${result.error}`,
-        updatedAt: Date.now(),
-      });
-    });
+    return persistFailed(
+      result.error ?? "任务失败状态写入失败",
+      () => {
+        liveTasks.set(item.id, {
+          ...task,
+          status: "failed",
+          error: `${message}；失败状态未能保存：${result.error}`,
+          updatedAt: Date.now(),
+        });
+      },
+      "hls-live",
+      item.id
+    );
   }
   return {};
 }
@@ -1582,6 +1722,7 @@ export async function resetDirectDownloadStateForTests(): Promise<void> {
 async function hydrateDirectTasks(): Promise<void> {
   const records = await listDirectTasks();
   const queue = getDefaultTaskQueue();
+  const isolationMarks = await loadStartFailureIsolationMap();
 
   for (const record of records) {
     let task = directTaskFromRecord(record);
@@ -1636,7 +1777,45 @@ async function hydrateDirectTasks(): Promise<void> {
       continue;
     }
 
+    if (
+      isolationMarks[task.id] &&
+      (task.status === "failed" || task.status === "canceled")
+    ) {
+      await clearStartFailureIsolation(task.id).catch(() => {});
+    }
+
     if (task.status === "queued" || task.status === "downloading") {
+      const isolated = await adoptIsolatedStartFailure(
+        task.id,
+        isolationMarks,
+        async () => {
+          const failed: DirectDownloadTask = {
+            ...task,
+            status: "failed",
+            error: isolationMarks[task.id]?.reason ?? "启动失败状态未能保存",
+            updatedAt: Date.now(),
+          };
+          try {
+            await persistDirectTask(failed, true);
+            upsertDirectTask(failed, false);
+            return { ok: true };
+          } catch (error) {
+            return { ok: false, error: persistErrorMessage(error) };
+          }
+        },
+        (reason) => {
+          upsertDirectTask(
+            {
+              ...task,
+              status: "failed",
+              error: `启动失败状态未能保存：${reason}`,
+              updatedAt: Date.now(),
+            },
+            false
+          );
+        }
+      );
+      if (isolated) continue;
       const queued: DirectDownloadTask = {
         ...task,
         status: "queued",

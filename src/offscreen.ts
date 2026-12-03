@@ -1742,7 +1742,8 @@ async function exportTask(taskId: string): Promise<{
 //
 // 与 HLS 的差异：分片列表由 MPD 模板展开（dashPlan），两条轨道各自独立下载，
 // 因此用两个进度对象而不是一个 total。下载器本身复用 downloadSegments。
-// 本阶段不做跨重启恢复：任务只活在内存，启动时清掉上一轮遗留的 dash-* 分片。
+// 任务记录写入独立的 dashTasks 存储，浏览器重启后从 IndexedDB 恢复；
+// 进行中的任务停在「已暂停」，需要手动继续。
 // ---------------------------------------------------------------------------
 
 interface StartDashTaskMessage {
@@ -2223,8 +2224,8 @@ async function cancelDashTask(
 // ---------------------------------------------------------------------------
 // V0.3.1-D：DASH 合并与导出
 //
-// 与 HLS 的差异：DASH 不写 IndexedDB 任务记录（任务只活在内存），
-// 因此合并所需的「分片总数」从内存里的下载计划取，而不是 getTask()。
+// DASH 任务记录已写入 IndexedDB（dashTasks）。合并所需的「分片总数」
+// 仍优先从内存里的下载计划取，而不是 HLS 的 getTask()。
 // 合并产物缓存在 dashMerged，供「重试保存」复用，避免重复读一遍分片。
 // ---------------------------------------------------------------------------
 
@@ -4070,7 +4071,10 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_START_DASH_TASK") {
-      void startDashTask(message as StartDashTaskMessage);
+      const payload = message as StartDashTaskMessage;
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => startDashTask(payload));
 
       sendResponse({ ok: true });
 
@@ -4084,20 +4088,25 @@ chrome.runtime.onMessage.addListener(
     ) {
       const taskId = String(message.taskId);
 
-      if (message.type === "OFFSCREEN_PAUSE_DASH_TASK") {
-        sendResponse(pauseDashTask(taskId));
-      } else if (
-        message.type === "OFFSCREEN_RESUME_DASH_TASK"
-      ) {
-        sendResponse(resumeDashTask(taskId));
-      } else {
-        void cancelDashTask(taskId).then(sendResponse);
-      }
+      // 控制类消息可能在 Offscreen 刚创建、DASH 恢复尚未结束时到达。
+      // 先等待（幂等的）恢复完成，再从内存 Map 取任务，否则会误判为不存在。
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => {
+          if (message.type === "OFFSCREEN_PAUSE_DASH_TASK") {
+            sendResponse(pauseDashTask(taskId));
+            return undefined;
+          }
+          if (message.type === "OFFSCREEN_RESUME_DASH_TASK") {
+            sendResponse(resumeDashTask(taskId));
+            return undefined;
+          }
+          return cancelDashTask(taskId).then(sendResponse);
+        });
 
       return true;
     }
 
-    // Popup 重新打开时恢复 DASH 任务列表（C 阶段只活在本 Offscreen 内存）
     if (message?.type === "OFFSCREEN_E2E_IDB_DELETE_HOOK") {
       const action = String(message.action ?? "ping");
       if (action === "failNext" || action === "arm") {
@@ -4109,6 +4118,7 @@ chrome.runtime.onMessage.addListener(
       return false;
     }
 
+    // Popup 重新打开或 Offscreen 刚创建时，先等 DASH 任务从 IndexedDB 恢复再回列表。
     if (message?.type === "OFFSCREEN_GET_DASH_TASKS") {
       void restoreDashTasks()
         .catch(() => {})
@@ -4116,20 +4126,24 @@ chrome.runtime.onMessage.addListener(
           sendResponse({ tasks: [...dashTasks.values()] });
         });
       return true;
-
-      return false;
     }
 
     // DASH 合并：合并成功后会自动导出，故等待合并结束再回应
     if (message?.type === "OFFSCREEN_MERGE_DASH_TASK") {
-      void mergeDashTask(String(message.taskId)).then(sendResponse);
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => mergeDashTask(String(message.taskId)))
+        .then(sendResponse);
 
       return true;
     }
 
     // DASH 重试保存：产物还在缓存时直接复用，否则重新合并
     if (message?.type === "OFFSCREEN_EXPORT_DASH_TASK") {
-      void exportDashTask(String(message.taskId)).then(sendResponse);
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => exportDashTask(String(message.taskId)))
+        .then(sendResponse);
 
       return true;
     }
@@ -4213,7 +4227,9 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_DELETE_DASH_TASK") {
-      void deleteDashHistory(String(message.taskId))
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => deleteDashHistory(String(message.taskId)))
         .then(sendResponse)
         .catch((error) => {
           sendResponse({

@@ -24,6 +24,9 @@ import * as hlsStorage from "./services/hlsStorage";
 import { queuedHlsStorageTask, queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import { recordFromDashTask } from "./types/dashStorage";
 import { resetDefaultTaskQueue } from "./services/taskQueue";
+import {
+  getStartFailureIsolation,
+} from "./services/startFailureIsolation";
 
 type MessageListener = (
   message: unknown,
@@ -61,6 +64,20 @@ const env = vi.hoisted(() => {
       Reason: { BLOBS: "BLOBS" },
       createDocument: vi.fn(async () => {}),
     },
+    storage: {
+      local: {
+        _data: {} as Record<string, unknown>,
+        async get(key: string) {
+          return { [key]: this._data[key] };
+        },
+        async set(items: Record<string, unknown>) {
+          Object.assign(this._data, items);
+        },
+        async remove(key: string) {
+          delete this._data[key];
+        },
+      },
+    },
   };
   (globalThis as unknown as { chrome: unknown }).chrome = chromeMock;
   return { listeners, chromeMock };
@@ -89,6 +106,7 @@ async function listUnified(): Promise<UnifiedDownloadTask[]> {
 }
 
 beforeEach(async () => {
+  (env.chromeMock.storage.local as { _data: Record<string, unknown> })._data = {};
   resetDefaultTaskQueue({ vodConcurrency: 2, liveConcurrency: 2 });
   env.chromeMock.runtime.sendMessage.mockReset();
   env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
@@ -695,8 +713,70 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     const item = (await listUnified()).find((entry) => entry.task.id === taskId);
     expect(item?.task.status).toBe("failed");
 
-    // 完整重启后内存清空，IDB 仍是 queued，无法与「尚未启动的正常排队」区分，
-    // 因此会被重新入队。这是 failed 状态未能落盘时的残留风险。
+    const mark = await getStartFailureIsolation(taskId);
+    expect(mark?.taskId).toBe(taskId);
+    expect(String(mark?.reason ?? "")).toContain("idb write failed");
+
+    // 完整重启后内存清空，IDB 仍是 queued，但隔离标记仍在，
+    // hydrate 不得把该任务重新入队或自动启动。
+    // 这里继续让 failed 状态写盘失败，以覆盖「标记在、IDB 仍 queued」这条路径；
+    // 写盘后来成功并清标记，由后面的 H3 用例覆盖。
+    const realPutAfter = hlsStorage.putTask;
+    const persistSpy = vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.status === "failed") {
+        throw new Error("idb write failed");
+      }
+      return realPutAfter(record);
+    });
+    env.chromeMock.runtime.sendMessage.mockClear();
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_TASK") {
+        throw new Error("should not auto-start isolated task");
+      }
+      return undefined;
+    });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const afterRestart = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(afterRestart?.task.status).toBe("failed");
+    expect((await getTask(taskId))?.status).toBe("queued");
+    expect(startedOffscreenFor(taskId)).toHaveLength(0);
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+    persistSpy.mockRestore();
+  });
+});
+
+describe("V0.3.3-H3 启动失败隔离标记", () => {
+  it("hydrate 时若 failed 状态最终写成功，会清除隔离标记", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_TASK") {
+        throw new Error("offscreen dispatch failed");
+      }
+      return undefined;
+    });
+
+    const realPutTask = hlsStorage.putTask;
+    const spy = vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.status === "failed") {
+        throw new Error("idb write failed");
+      }
+      return realPutTask(record);
+    });
+    const started = await startHls("https://cdn.test/hls/iso-clear.m3u8");
+    spy.mockRestore();
+    expect(started.ok).toBe(false);
+    const taskId = (await hlsStorage.listTasks())[0]!.taskId;
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+    expect((await getTask(taskId))?.status).toBe("queued");
+
     env.chromeMock.runtime.sendMessage.mockClear();
     env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
       if (message?.type === "OFFSCREEN_PING") return { ok: true };
@@ -706,8 +786,106 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
       return undefined;
     });
     await resetPersistedHydrateStateForTests({ clearIdb: false });
-    const afterRestart = (await listUnified()).find((entry) => entry.task.id === taskId);
-    expect(["queued", "failed", "starting"]).toContain(afterRestart?.task.status);
-    expect((await getTask(taskId))?.status).toBe("queued");
+    const after = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(after?.task.status).toBe("failed");
+    expect((await getTask(taskId))?.status).toBe("failed");
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    expect(startedOffscreenFor(taskId)).toHaveLength(0);
+  });
+
+  it("DASH 失败状态写入失败时写入隔离标记，重启后不会自动开始", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_DASH_TASK") {
+        throw new Error("dash dispatch failed");
+      }
+      return undefined;
+    });
+    const realPut = hlsStorage.putDashTask;
+    const spy = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {
+      if (record.status === "failed") throw new Error("idb write failed");
+      return realPut(record);
+    });
+    const started = await startDash("https://cdn.test/dash/iso-fail.mpd");
+    spy.mockRestore();
+    expect(started.ok).toBe(false);
+    const taskId = (await hlsStorage.listDashTasks())[0]!.taskId;
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+
+    const realPutAfter = hlsStorage.putDashTask;
+    const persistSpy = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {
+      if (record.status === "failed") throw new Error("idb write failed");
+      return realPutAfter(record);
+    });
+    env.chromeMock.runtime.sendMessage.mockClear();
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_DASH_TASK") {
+        throw new Error("should not auto-start isolated dash task");
+      }
+      return undefined;
+    });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const after = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(after?.task.status).toBe("failed");
+    expect((await getDashTask(taskId))?.status).toBe("queued");
+    expect(startedOffscreenFor(taskId)).toHaveLength(0);
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+    persistSpy.mockRestore();
+  });
+
+  it("Live 失败状态写入失败时写入隔离标记，重启后不会自动开始", async () => {
+    resetDefaultTaskQueue({ liveConcurrency: 1 });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_LIVE") {
+        throw new Error("live dispatch failed");
+      }
+      return undefined;
+    });
+    const realPut = hlsStorage.putLiveTask;
+    const spy = vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async (record) => {
+      if (record.status === "failed") throw new Error("idb write failed");
+      return realPut(record);
+    });
+    const started = await startLive("https://cdn.test/live/iso-fail.m3u8");
+    spy.mockRestore();
+    expect(started.ok).toBe(false);
+    const taskId = (await hlsStorage.listLiveTasks())[0]!.taskId;
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+
+    const realPutAfter = hlsStorage.putLiveTask;
+    const persistSpy = vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async (record) => {
+      if (record.status === "failed") throw new Error("idb write failed");
+      return realPutAfter(record);
+    });
+    env.chromeMock.runtime.sendMessage.mockClear();
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_LIVE") {
+        throw new Error("should not auto-start isolated live task");
+      }
+      return undefined;
+    });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const after = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(after?.task.status).toBe("failed");
+    expect((await getLiveTask(taskId))?.status).toBe("queued");
+    expect(startedOffscreenFor(taskId)).toHaveLength(0);
+    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+    persistSpy.mockRestore();
   });
 });

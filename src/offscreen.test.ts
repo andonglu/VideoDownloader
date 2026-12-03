@@ -26,7 +26,8 @@ import {
 } from "vitest";
 
 import { VideoCard } from "./components/VideoCard";
-import { countSegments, getSegments } from "./services/hlsStorage";
+import { countSegments, getSegments, putDashTask } from "./services/hlsStorage";
+import { recordFromDashTask } from "./types/dashStorage";
 import type { HlsDownloadTask } from "./types/download";
 
 interface BroadcastMessage {
@@ -533,5 +534,63 @@ describe("V0.2.5-D1 分片持久化状态", () => {
     expect(retried.status).toBe("completed");
     expect(fetched).toHaveLength(2);
     expect(await countSegments(taskId)).toBe(2);
+  });
+});
+
+
+describe("V0.3.3-H3 DASH 恢复完成后再处理控制消息", () => {
+  function send(message: unknown): Promise<unknown> {
+    return new Promise((resolve) => {
+      const handled = env.listeners[0]?.(
+        message,
+        {},
+        (response) => resolve(response)
+      );
+      if (!handled) resolve(undefined);
+    });
+  }
+
+  it("恢复尚未结束时收到 RESUME，会等待恢复完成而不是返回任务不存在", async () => {
+    await putDashTask(
+      recordFromDashTask({
+        id: "dash-h3-wait-1",
+        tabId: 3,
+        sourceUrl: "https://cdn.test/h3-wait.mpd",
+        status: "paused",
+        video: { total: 2, completed: 0, failed: 0, bytes: 0 },
+        retries: 0,
+        startedAt: 1,
+        updatedAt: 2,
+      })
+    );
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const realList = storage.listDashTasks;
+    const spy = vi.spyOn(storage, "listDashTasks").mockImplementation(async () => {
+      await gate;
+      return realList();
+    });
+
+    let settled: unknown = "pending";
+    const pending = send({
+      type: "OFFSCREEN_RESUME_DASH_TASK",
+      taskId: "dash-h3-wait-1",
+    }).then((response) => {
+      settled = response;
+      return response;
+    });
+
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe("pending");
+
+    release();
+    const result = (await pending) as { ok?: boolean; error?: string };
+    spy.mockRestore();
+    expect(String(result?.error ?? "")).not.toContain("任务不存在");
+    expect(result?.ok).toBe(true);
   });
 });
