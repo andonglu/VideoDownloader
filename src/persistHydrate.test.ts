@@ -28,6 +28,7 @@ import { recordFromDashTask } from "./types/dashStorage";
 import { getDefaultTaskQueue, resetDefaultTaskQueue } from "./services/taskQueue";
 import {
   getStartFailureIsolation,
+  markStartFailureIsolation,
 } from "./services/startFailureIsolation";
 
 type MessageListener = (
@@ -87,9 +88,9 @@ function listener(): MessageListener {
   return env.listeners[0];
 }
 
-function send(message: unknown): Promise<unknown> {
+function send(message: unknown, sender: Partial<chrome.runtime.MessageSender> = {}): Promise<unknown> {
   return new Promise((resolve) => {
-    const handled = listener()(message, {}, (response) => resolve(response));
+    const handled = listener()(message, sender, (response) => resolve(response));
     if (!handled) resolve(undefined);
   });
 }
@@ -462,6 +463,66 @@ describe("Offscreen 派发回执", () => {
     expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_START_TASK"]);
   });
 
+  it.each(["HLS", "DASH"] as const)("%s 继续被拒后保留历史，重试仍继续且取消交给引擎", async (engine) => {
+    const taskId = `retry-${engine.toLowerCase()}`;
+    const hls = engine === "HLS";
+    const sourceUrl = `https://cdn.test/${taskId}.${hls ? "m3u8" : "mpd"}`;
+    if (hls) {
+      await putTask({
+        ...queuedHlsStorageTask({ taskId, tabId: 1, sourceUrl, status: "paused", startedAt: 1 }),
+        totalSegments: 4,
+        completedSegments: 1,
+        totalBytes: 20,
+      });
+    } else {
+      await putDashTask(recordFromDashTask({
+        id: taskId, tabId: 1, sourceUrl, status: "paused",
+        video: { total: 4, completed: 1, failed: 0, bytes: 20 },
+        retries: 0, startedAt: 1, updatedAt: 2,
+      }));
+    }
+    await listUnified();
+    if (!hls) {
+      const task = await getDashTask(taskId);
+      await send({ type: "DASH_DOWNLOAD_UPDATED", task });
+    }
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    const resumeWire = hls ? "OFFSCREEN_RESUME_TASK" : "OFFSCREEN_RESUME_DASH_TASK";
+    const cancelWire = hls ? "OFFSCREEN_CANCEL_TASK" : "OFFSCREEN_CANCEL_DASH_TASK";
+    const reject = { ok: false, error: "恢复读取失败" };
+    let rejectFirst!: (response: typeof reject) => void;
+    const firstReply = new Promise<typeof reject>((resolve) => { rejectFirst = resolve; });
+    let resumes = 0;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.taskId === taskId && message.type === resumeWire) {
+        return ++resumes === 1 ? firstReply : reject;
+      }
+      if (message.taskId === taskId && message.type === cancelWire) return { ok: true };
+      return happyOffscreenResponse(message);
+    });
+
+    const command = { type: `RESUME_${engine}_DOWNLOAD`, taskId, tabId: 1 };
+    const first = send(command);
+    try {
+      await vi.waitFor(() => expect(startedOffscreenFor(taskId)).toEqual([resumeWire]));
+      expect(getDefaultTaskQueue().isRunning(taskId)).toBe(true);
+    } finally {
+      rejectFirst(reject);
+      await first;
+    }
+    expect(await first).toMatchObject({ ok: false, error: expect.stringContaining(reject.error) });
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(false);
+
+    const retry = await send(command);
+    expect(startedOffscreenFor(taskId)).toEqual([resumeWire, resumeWire]);
+    expect(retry).toMatchObject({ ok: false, error: expect.stringContaining(reject.error) });
+    expect(getDefaultTaskQueue().isRunning(taskId)).toBe(false);
+    expect(await send({ type: `CANCEL_${engine}_DOWNLOAD`, taskId, tabId: 1 })).toMatchObject({ ok: true });
+    expect(env.chromeMock.runtime.sendMessage).toHaveBeenCalledWith({ type: cancelWire, taskId });
+    if (hls) expect(await getTask(taskId)).toMatchObject({ status: "paused", totalSegments: 4, completedSegments: 1 });
+    else expect(await getDashTask(taskId)).toMatchObject({ status: "paused", video: { total: 4, completed: 1 } });
+  });
+
   it.each([
     ["PAUSE_HLS_DOWNLOAD", "OFFSCREEN_PAUSE_TASK", "paused"],
     ["CANCEL_HLS_DOWNLOAD", "OFFSCREEN_CANCEL_TASK", "canceled"],
@@ -491,6 +552,282 @@ describe("Offscreen 派发回执", () => {
     remote = { ...remote!, status: terminal, updatedAt: Date.now() + 1 };
     expect(await send({ type: command, taskId, tabId: 1 })).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(startedOffscreenFor(next.task!.id)).toEqual(["OFFSCREEN_START_TASK"]));
+  });
+});
+
+const dispatchPendingReason = "派发结果待确认；未自动重新派发";
+
+function offscreenSender(documentId: string): Partial<chrome.runtime.MessageSender> {
+  return { documentId, url: env.chromeMock.runtime.getURL("offscreen.html") };
+}
+
+function presentOffscreen(documentId: string) {
+  env.chromeMock.runtime.getContexts.mockResolvedValue([{
+    documentId,
+    documentUrl: offscreenSender(documentId).url,
+  }]);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function queueBehindUncertainHls() {
+  const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+  const sender = offscreenSender("old-offscreen");
+  presentOffscreen(sender.documentId!);
+  await send({ type: "OFFSCREEN_RUNTIME_READY" }, sender);
+  const sourceUrl = "https://cdn.test/hls/uncertain-a.m3u8";
+  const lostAck = deferred<undefined>();
+  const ackRequested = deferred<string>();
+  const syncRequested = deferred<void>();
+  const lostSync = deferred<undefined>();
+  const { sendMessage } = env.chromeMock.runtime;
+  sendMessage.mockImplementation(async (message) => {
+    if (message.type === "OFFSCREEN_START_TASK" && message.sourceUrl === sourceUrl) {
+      ackRequested.resolve(message.taskId!);
+      return lostAck.promise;
+    }
+    return happyOffscreenResponse(message);
+  });
+
+  const starting = startHls(sourceUrl);
+  const a = await ackRequested.promise;
+  sendMessage.mockImplementation(async (message) => {
+    if (message.type === "OFFSCREEN_SYNC_TASKS") {
+      syncRequested.resolve();
+      return lostSync.promise;
+    }
+    return happyOffscreenResponse(message);
+  });
+  lostAck.resolve(undefined);
+  await syncRequested.promise;
+  lostSync.resolve(undefined);
+  expect(await starting).toMatchObject({ ok: false, error: expect.stringContaining("待确认") });
+  expect(await getTask(a)).toMatchObject({ status: "queued" });
+  expect(await getStartFailureIsolation(a)).toMatchObject({ taskId: a, engine: "hls", reason: dispatchPendingReason });
+  const next = await startHls("https://cdn.test/hls/uncertain-b.m3u8");
+  expect(next).toMatchObject({ ok: true, task: { status: "queued" } });
+  const b = next.task!.id;
+  expect(queue.running("vod")).toEqual([a]);
+  expect(queue.isWaiting(b)).toBe(true);
+  expect(startedOffscreenFor(b)).toEqual([]);
+  return { queue, a, b };
+}
+
+describe("Offscreen 未知派发的退出凭证", () => {
+  it("成功枚举为空时只释放 A 的槽，B 仅晋升一次，保留 A 的持久记录和分片", async () => {
+    const { queue, a, b } = await queueBehindUncertainHls();
+    const before = (await getTask(a))!;
+    const mark = await getStartFailureIsolation(a);
+    const fragment = { uri: "https://cdn.test/hls/a-0.ts" };
+    const saved = {
+      ...before, status: "downloading" as const, plan: { segments: [fragment, { uri: "https://cdn.test/hls/a-1.ts" }] },
+      totalSegments: 2, completedSegments: 1, totalBytes: 3,
+    };
+    await putTask(saved);
+    await hlsStorage.saveSegments([{
+      taskId: a, type: "media", index: 0, ...fragment,
+      blob: new Blob(["abc"]), size: 3, downloadedAt: 1,
+    }]);
+    const puts = vi.spyOn(hlsStorage, "putTask");
+    try {
+      env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+      await Promise.all([listUnified(), listUnified()]);
+      await vi.waitFor(() => expect(startedOffscreenFor(b)).toEqual(["OFFSCREEN_START_TASK"]));
+      expect(queue.running("vod")).toEqual([b]);
+      expect(queue.get(a)).toBeUndefined();
+      await listUnified();
+      expect(startedOffscreenFor(a)).toEqual(["OFFSCREEN_START_TASK"]);
+      expect(startedOffscreenFor(b)).toEqual(["OFFSCREEN_START_TASK"]);
+      expect(puts.mock.calls.some(([row]) => row.taskId === a)).toBe(false);
+      expect(await getTask(a)).toEqual(saved);
+      const segments = await hlsStorage.getSegments(a);
+      expect(segments).toEqual([expect.objectContaining({ ...fragment, index: 0, size: 3 })]);
+      expect(await segments[0]!.blob.text()).toBe("abc");
+      expect(await getStartFailureIsolation(a)).toEqual(mark);
+    } finally {
+      puts.mockRestore();
+    }
+  });
+
+  it.each(["枚举报错", "同代快照仍 pending", "同代快照无效"] as const)("%s 时保留 A 的槽和 B 的队列位置", async (evidence) => {
+    const { queue, a, b } = await queueBehindUncertainHls();
+    const slot = queue.get(a);
+    const before = await getTask(a);
+    const mark = await getStartFailureIsolation(a);
+    if (evidence === "枚举报错") {
+      env.chromeMock.runtime.getContexts.mockRejectedValue(new Error("context enumeration failed"));
+    } else {
+      env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+        if (message.type === "OFFSCREEN_SYNC_TASKS") {
+          return evidence === "同代快照仍 pending"
+            ? { ok: true, hls: [], dash: [], live: [], pendingDispatchTaskIds: [a] }
+            : { ok: true, hls: [], dash: [] };
+        }
+        return happyOffscreenResponse(message);
+      });
+    }
+
+    await listUnified();
+    expect(queue.running("vod")).toEqual([a]);
+    expect(queue.get(a)).toBe(slot);
+    expect(queue.isWaiting(b)).toBe(true);
+    expect(startedOffscreenFor(a)).toEqual(["OFFSCREEN_START_TASK"]);
+    expect(startedOffscreenFor(b)).toEqual([]);
+    expect(await getTask(a)).toEqual(before);
+    expect(await getStartFailureIsolation(a)).toEqual(mark);
+  });
+
+  it("旧枚举的空结果晚于 READY 换代和 B 晋升时，不释放新文档中 B 的未知派发", async () => {
+    const { queue, a, b } = await queueBehindUncertainHls();
+    const c = (await send({
+      type: "START_HLS_DOWNLOAD", tabId: 1, url: "https://cdn.test/hls/uncertain-c.m3u8",
+      variantUri: null, priority: -1,
+    }) as Awaited<ReturnType<typeof startHls>>).task!.id;
+    expect(queue.waiting("vod").map(({ id }) => id)).toEqual([b, c]);
+    const { getContexts, sendMessage } = env.chromeMock.runtime;
+    const oldEnumerationStarted = deferred<void>();
+    const oldEnumeration = deferred<[]>();
+    getContexts.mockImplementationOnce(() => {
+      oldEnumerationStarted.resolve();
+      return oldEnumeration.promise;
+    });
+    const oldList = listUnified();
+    await oldEnumerationStarted.promise;
+    const before = await getTask(a);
+    let bDispatched = false;
+    sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK" && message.taskId === b) {
+        bDispatched = true;
+        return undefined;
+      }
+      if (message.type === "OFFSCREEN_SYNC_TASKS" && bDispatched) return undefined;
+      return happyOffscreenResponse(message);
+    });
+
+    try {
+      const replacement = offscreenSender("new-offscreen");
+      presentOffscreen(replacement.documentId!);
+      await send({ type: "OFFSCREEN_RUNTIME_READY" }, replacement);
+      // 列表会等待 READY 触发的 hydrate，包括 B 的派发及缺失回执对账。
+      await listUnified();
+      expect(startedOffscreenFor(b)).toEqual(["OFFSCREEN_START_TASK"]);
+      const replacementSlot = queue.get(b);
+      expect(queue.running("vod")).toEqual([b]);
+      expect(queue.isWaiting(c)).toBe(true);
+      oldEnumeration.resolve([]);
+      await oldList;
+      expect(queue.running("vod")).toEqual([b]);
+      expect(queue.get(b)).toBe(replacementSlot);
+      expect(queue.isWaiting(c)).toBe(true);
+      expect(startedOffscreenFor(a)).toEqual(["OFFSCREEN_START_TASK"]);
+      expect(startedOffscreenFor(b)).toEqual(["OFFSCREEN_START_TASK"]);
+      expect(startedOffscreenFor(c)).toEqual([]);
+      expect(await getTask(a)).toEqual(before);
+    } finally {
+      oldEnumeration.resolve([]);
+      await oldList;
+    }
+  });
+});
+
+describe("HLS／DASH 派发待确认标记的持久化凭证", () => {
+  it.each(["hls", "dash"] as const)("%s 的启动 ACK、内存完成和完成写入失败都不足以清标记", async (engine) => {
+    const sender = offscreenSender("completion-offscreen");
+    presentOffscreen(sender.documentId!);
+    await send({ type: "OFFSCREEN_RUNTIME_READY" }, sender);
+    const sourceUrl = `https://cdn.test/${engine}/pending-completion.${engine === "hls" ? "m3u8" : "mpd"}`;
+    const started = engine === "hls"
+      ? await startHls(sourceUrl).then(({ ok, task }) => ({ ok, taskId: task?.id }))
+      : await startDash(sourceUrl);
+    expect(started).toMatchObject({ ok: true, taskId: expect.any(String) });
+    const taskId = started.taskId!;
+    const mark = await getStartFailureIsolation(taskId);
+    expect(mark).toMatchObject({ taskId, engine, reason: dispatchPendingReason });
+
+    const previous = (await listUnified()).find(({ task }) => task.id === taskId);
+    expect(previous?.kind).toBe(engine);
+    const completed = { ...previous!.task, status: "completed", updatedAt: Date.now() + 1 };
+    const wire = engine === "hls" ? "HLS_DOWNLOAD_UPDATED" : "DASH_DOWNLOAD_UPDATED";
+    await send({ type: wire, task: completed }, sender);
+
+    const readRaw = () => engine === "hls" ? getTask(taskId) : getDashTask(taskId);
+    const before = (await readRaw())!;
+    expect(before.status).toBe("queued");
+    const putCompleted = async () => {
+      if (engine === "hls") {
+        await hlsStorage.putTask({ ...(await getTask(taskId))!, status: "completed" });
+      } else {
+        await hlsStorage.putDashTask({ ...(await getDashTask(taskId))!, status: "completed" });
+      }
+    };
+    const rejectedWrite = new Error("completion write failed");
+    const writes = engine === "hls" ? vi.spyOn(hlsStorage, "putTask") : vi.spyOn(hlsStorage, "putDashTask");
+    try {
+      writes.mockRejectedValueOnce(rejectedWrite);
+      await expect(putCompleted()).rejects.toThrow(rejectedWrite);
+      expect((await listUnified()).find(({ task }) => task.id === taskId)?.task.status).toBe("completed");
+      expect(await readRaw()).toEqual(before);
+      expect(await getStartFailureIsolation(taskId)).toEqual(mark);
+    } finally {
+      writes.mockRestore();
+    }
+
+    await putCompleted();
+    expect((await readRaw())?.status).toBe("completed");
+    const failedRead = vi.spyOn(IDBObjectStore.prototype, "getAll").mockImplementation(() => {
+      throw new Error("completion read failed");
+    });
+    const failedGet = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(() => {
+      throw new Error("completion read failed");
+    });
+    try {
+      await listUnified();
+      expect(failedRead.mock.calls.length + failedGet.mock.calls.length).toBeGreaterThan(0);
+      expect(await getStartFailureIsolation(taskId)).toEqual(mark);
+    } finally {
+      failedRead.mockRestore();
+      failedGet.mockRestore();
+    }
+    await listUnified();
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    expect(startedOffscreenFor(taskId)).toEqual([engine === "hls" ? "OFFSCREEN_START_TASK" : "OFFSCREEN_START_DASH_TASK"]);
+  });
+
+  it.each(["hls", "dash"] as const)("%s 重启后对 queued 保留隔离且不写库，已持久完成则清理标记", async (engine) => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    const taskId = `${engine}-queued-pending`;
+    const completedId = `${engine}-completed-pending`;
+    const sourceUrl = `https://cdn.test/${engine}/hydrate-pending.${engine === "hls" ? "m3u8" : "mpd"}`;
+    for (const [id, status] of [[taskId, "queued"], [completedId, "completed"]] as const) {
+      if (engine === "hls") {
+        await putTask({ ...queuedHlsStorageTask({ taskId: id, tabId: 1, sourceUrl, startedAt: 1 }), status });
+      } else {
+        await putDashTask(recordFromDashTask({
+          id, tabId: 1, sourceUrl, status,
+          video: { total: 0, completed: 0, failed: 0, bytes: 0 }, retries: 0, startedAt: 1, updatedAt: 2,
+        }));
+      }
+      await markStartFailureIsolation(id, dispatchPendingReason, engine);
+    }
+    const mark = await getStartFailureIsolation(taskId);
+    const before = engine === "hls" ? await getTask(taskId) : await getDashTask(taskId);
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const writes = engine === "hls" ? vi.spyOn(hlsStorage, "putTask") : vi.spyOn(hlsStorage, "putDashTask");
+    try {
+      await listUnified();
+      expect(writes).not.toHaveBeenCalled();
+      expect(queue.get(taskId)).toBeUndefined();
+      expect(startedOffscreenFor(taskId)).toEqual([]);
+      expect(engine === "hls" ? await getTask(taskId) : await getDashTask(taskId)).toEqual(before);
+      expect(await getStartFailureIsolation(taskId)).toEqual(mark);
+      expect(await getStartFailureIsolation(completedId)).toBeUndefined();
+    } finally {
+      writes.mockRestore();
+    }
   });
 });
 
@@ -1001,7 +1338,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
       if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
       if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
       if (message?.type === "OFFSCREEN_START_DASH_TASK") {
-        throw new Error("dash dispatch failed");
+        return { ok: false, error: "dash dispatch failed" };
       }
       return undefined;
     });
@@ -1014,7 +1351,7 @@ describe("V0.3.3-H3 启动失败隔离标记", () => {
     spy.mockRestore();
     expect(started.ok).toBe(false);
     const taskId = (await hlsStorage.listDashTasks())[0]!.taskId;
-    expect(await getStartFailureIsolation(taskId)).toBeTruthy();
+    expect(await getStartFailureIsolation(taskId)).toMatchObject({ reason: expect.stringContaining("idb write failed") });
 
     const realPutAfter = hlsStorage.putDashTask;
     const persistSpy = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {

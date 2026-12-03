@@ -5,7 +5,7 @@ const env = vi.hoisted(() => {
     _data: {} as Record<string, unknown>,
     delayMs: 0,
     async get(key: string) {
-      const snapshot = this._data[key];
+      const snapshot = structuredClone(this._data[key]);
       if (this.delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, this.delayMs));
       }
@@ -27,7 +27,9 @@ const env = vi.hoisted(() => {
 });
 
 import {
+  START_FAILURE_ISOLATION_KEY,
   START_FAILURE_ISOLATION_UNAVAILABLE,
+  clearStartFailureIsolation,
   getStartFailureIsolation,
   loadStartFailureIsolationMap,
   markStartFailureIsolation,
@@ -42,6 +44,7 @@ describe("启动失败隔离标记", () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     env.local.delayMs = 0;
     (globalThis as unknown as { chrome: unknown }).chrome = env.chromeMock;
     await resetStartFailureIsolationForTests().catch(() => {});
@@ -69,5 +72,62 @@ describe("启动失败隔离标记", () => {
     expect(map["dash-b"]?.reason).toBe("fail-b");
     expect((await getStartFailureIsolation("hls-a"))?.engine).toBe("hls");
     expect((await getStartFailureIsolation("dash-b"))?.engine).toBe("dash");
+  });
+
+  it("仅清除观察到的匹配标记，不影响同表的其他任务", async () => {
+    await markStartFailureIsolation("hls-a", "pending", "hls");
+    await markStartFailureIsolation("dash-b", "pending", "dash");
+    const observed = (await getStartFailureIsolation("hls-a"))!;
+    const other = await getStartFailureIsolation("dash-b");
+    expect(observed).toMatchObject({ taskId: "hls-a", engine: "hls" });
+    expect(other).toBeDefined();
+
+    await clearStartFailureIsolation("hls-a", observed);
+
+    expect(await getStartFailureIsolation("hls-a")).toBeUndefined();
+    expect(await getStartFailureIsolation("dash-b")).toEqual(other);
+  });
+
+  it("同毫秒写入相同内容时，迟到的清理仍保留后写入的标记", async () => {
+    const taskId = "dash-race";
+    vi.spyOn(Date, "now").mockReturnValue(1234);
+    await markStartFailureIsolation(taskId, "pending", "dash");
+    const observed = (await getStartFailureIsolation(taskId))!;
+    expect(observed.mutationId).toBeTruthy();
+
+    await Promise.all([
+      markStartFailureIsolation(taskId, "pending", "dash"),
+      clearStartFailureIsolation(taskId, observed),
+    ]);
+
+    const current = await getStartFailureIsolation(taskId);
+    expect(current).toMatchObject({ taskId, reason: "pending", engine: "dash", updatedAt: 1234 });
+    expect(current?.mutationId).toBeTruthy();
+    expect(current?.mutationId).not.toBe(observed.mutationId);
+    await clearStartFailureIsolation(taskId, current);
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+  });
+
+  it("兼容不含 mutationId 的旧标记，但不能用它清除后写入的新标记", async () => {
+    const taskId = "legacy-hls";
+    const legacy = { taskId, engine: "hls", reason: "pending", updatedAt: 1234 };
+    env.local._data[START_FAILURE_ISOLATION_KEY] = { [taskId]: legacy };
+    const observed = (await getStartFailureIsolation(taskId))!;
+    expect(observed).toEqual(legacy);
+
+    for (const mismatch of [{ taskId: "other" }, { engine: "dash" }, { reason: "old" }, { updatedAt: 1 }]) {
+      await clearStartFailureIsolation(taskId, { ...observed, ...mismatch });
+      expect(await getStartFailureIsolation(taskId)).toEqual(legacy);
+    }
+    await clearStartFailureIsolation(taskId, observed);
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+
+    vi.spyOn(Date, "now").mockReturnValue(legacy.updatedAt);
+    await markStartFailureIsolation(taskId, legacy.reason, legacy.engine);
+    const current = await getStartFailureIsolation(taskId);
+    expect(current).toMatchObject(legacy);
+    expect(current?.mutationId).toBeTruthy();
+    await clearStartFailureIsolation(taskId, observed);
+    expect(await getStartFailureIsolation(taskId)).toEqual(current);
   });
 });

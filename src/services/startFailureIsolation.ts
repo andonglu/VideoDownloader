@@ -16,6 +16,7 @@ export type IsolatedStartFailure = {
   reason: string;
   engine?: string;
   updatedAt: number;
+  mutationId?: string;
 };
 
 type IsolationMap = Record<string, IsolatedStartFailure>;
@@ -83,16 +84,24 @@ export async function markStartFailureIsolation(
       reason,
       engine,
       updatedAt: Date.now(),
+      mutationId: crypto.randomUUID(),
     };
     await writeMap(map);
   });
 }
 
-export async function clearStartFailureIsolation(taskId: string): Promise<void> {
+export async function clearStartFailureIsolation(
+  taskId: string,
+  expected?: IsolatedStartFailure
+): Promise<void> {
   if (!taskId) return;
   await enqueueIsolationMutation(async () => {
     const map = await readMap();
-    if (!(taskId in map)) return;
+    const current = map[taskId];
+    if (!current) return;
+    if (expected && (current.taskId !== taskId || expected.taskId !== taskId ||
+        current.reason !== expected.reason || current.engine !== expected.engine ||
+        current.updatedAt !== expected.updatedAt || current.mutationId !== expected.mutationId)) return;
     delete map[taskId];
     await writeMap(map);
   });

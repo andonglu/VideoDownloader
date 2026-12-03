@@ -82,7 +82,7 @@ const env = vi.hoisted(() => {
     storage: {
       local: {
         _data: {} as Record<string, unknown>,
-        async get(key: string) { return { [key]: this._data[key] }; },
+        async get(key: string) { return { [key]: structuredClone(this._data[key]) }; },
         async set(items: Record<string, unknown>) { Object.assign(this._data, items); },
         async remove(key: string) { delete this._data[key]; },
       },
@@ -103,10 +103,17 @@ const env = vi.hoisted(() => {
 import { resetPersistedHydrateStateForTests } from "./background";
 import {
   closeHlsStorage,
+  deleteDashTask,
   deleteTaskData,
+  putDashTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
+import { recordFromDashTask } from "./types/dashStorage";
+import {
+  getStartFailureIsolation,
+  markStartFailureIsolation,
+} from "./services/startFailureIsolation";
 
 const BASE = "https://cdn.test";
 
@@ -1180,5 +1187,123 @@ describe("V0.3.3-E 终态删除保护", () => {
         taskId: "e-same-gone",
       }),
     ]);
+  });
+});
+
+const DISPATCH_PENDING = "派发结果待确认；未自动重新派发";
+
+describe.each([
+  { engine: "hls", requestType: "DELETE_HLS_DOWNLOAD", offscreenType: "OFFSCREEN_DELETE_TASK" },
+  { engine: "dash", requestType: "DELETE_DASH_DOWNLOAD", offscreenType: "OFFSCREEN_DELETE_DASH_TASK" },
+])("$engine 删除历史任务时清理派发标记", ({ engine, requestType, offscreenType }) => {
+  const taskId = `delete-isolation-${engine}`;
+  const publishDelete = { type: "UNIFIED_TASK_DELETED", taskId };
+
+  async function prepareDelete(reply?: { ok: boolean; error?: string }) {
+    env.sendMessage.mockImplementation(async (message?: unknown) => {
+      const msg = message as { type?: string; taskId?: string };
+      if (msg.type === "OFFSCREEN_PING") return { ok: true };
+      if (msg.type === offscreenType && msg.taskId === taskId) {
+        if (reply?.ok === true) {
+          if (engine === "hls") await deleteTaskData(taskId);
+          else await deleteDashTask(taskId);
+        }
+        return reply;
+      }
+      return undefined;
+    });
+
+    // hydrate 完成后再写标记，只验证删除路径，不触发其他恢复清理。
+    if (engine === "hls") await putTask(record(taskId, { status: "failed" }));
+    else await putDashTask(recordFromDashTask(dashRecord({ id: taskId, status: "failed" })));
+    expect(await getAllUnifiedTasks()).toContainEqual(
+      expect.objectContaining({ kind: engine, task: expect.objectContaining({ id: taskId }) })
+    );
+    await markStartFailureIsolation(taskId, DISPATCH_PENDING, engine);
+    const observed = await getStartFailureIsolation(taskId);
+    expect(observed).toMatchObject({ taskId, engine, reason: DISPATCH_PENDING });
+    return observed;
+  }
+
+  function requestDelete() {
+    return send({ type: requestType, taskId });
+  }
+
+  it.each([
+    { scenario: "事务拒绝", reply: { ok: false, error: "删除事务失败" }, error: "删除事务失败" },
+    { scenario: "回执丢失", reply: undefined, error: "删除未得到明确成功响应" },
+  ])("$scenario 时保留标记和任务，且不广播删除", async ({ reply, error }) => {
+    const observed = await prepareDelete(reply);
+
+    expect(await requestDelete()).toEqual({ ok: false, error });
+    expect(env.sendMessage).toHaveBeenCalledWith({ type: offscreenType, taskId });
+    expect(await getStartFailureIsolation(taskId)).toEqual(observed);
+    expect(env.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining(publishDelete));
+    expect(await getAllUnifiedTasks()).toContainEqual(
+      expect.objectContaining({ task: expect.objectContaining({ id: taskId }) })
+    );
+  });
+
+  it("收到明确成功回执后清除匹配标记并广播删除", async () => {
+    await prepareDelete({ ok: true });
+
+    expect(await requestDelete()).toEqual({ ok: true });
+    expect(env.sendMessage).toHaveBeenCalledWith({ type: offscreenType, taskId });
+    expect(await getStartFailureIsolation(taskId)).toBeUndefined();
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining(publishDelete));
+    expect((await getAllUnifiedTasks()).some(({ task }) => task.id === taskId)).toBe(false);
+  });
+
+  it("等待 Offscreen 就绪期间重写同内容的标记，迟到的删除成功不清除新标记", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(1234);
+    const observed = await prepareDelete({ ok: true });
+    let releaseEnsure!: (contexts: Partial<chrome.runtime.ExtensionContext>[]) => void;
+    const pendingEnsure = new Promise<Partial<chrome.runtime.ExtensionContext>[]>((resolve) => {
+      releaseEnsure = resolve;
+    });
+    const getContexts = env.chromeMock.runtime.getContexts;
+    getContexts.mockClear().mockImplementationOnce(() => pendingEnsure);
+
+    const deletion = requestDelete();
+    let newer: Awaited<ReturnType<typeof getStartFailureIsolation>>;
+    try {
+      await vi.waitFor(() => expect(getContexts).toHaveBeenCalledTimes(1));
+      expect(env.sendMessage).not.toHaveBeenCalledWith({ type: offscreenType, taskId });
+      await markStartFailureIsolation(taskId, DISPATCH_PENDING, engine);
+      newer = await getStartFailureIsolation(taskId);
+    } finally {
+      releaseEnsure([{}]);
+    }
+
+    expect(await deletion).toEqual({ ok: true });
+    expect(newer?.mutationId).toBeTruthy();
+    expect(newer?.mutationId).not.toBe(observed?.mutationId);
+    expect(await getStartFailureIsolation(taskId)).toEqual(newer);
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining(publishDelete));
+  });
+
+  it.each([
+    { scenario: "引擎不匹配", markerEngine: engine === "hls" ? "dash" : "hls", reason: DISPATCH_PENDING },
+    { scenario: "不是待确认派发", markerEngine: engine, reason: "启动失败状态未落盘" },
+  ])("删除成功也保留$scenario 的标记", async ({ markerEngine, reason }) => {
+    await prepareDelete({ ok: true });
+    await markStartFailureIsolation(taskId, reason, markerEngine);
+    const observed = await getStartFailureIsolation(taskId);
+    expect(observed).toMatchObject({ taskId, engine: markerEngine, reason });
+
+    expect(await requestDelete()).toEqual({ ok: true });
+    expect(await getStartFailureIsolation(taskId)).toEqual(observed);
+  });
+
+  it("写入标记清理失败不反转删除结果，也不抑制广播", async () => {
+    const observed = await prepareDelete({ ok: true });
+    const remove = vi.spyOn(env.chromeMock.storage.local, "remove")
+      .mockRejectedValueOnce(new Error("清除隔离标记失败"));
+
+    expect(await requestDelete()).toEqual({ ok: true });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(await getStartFailureIsolation(taskId)).toEqual(observed);
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining(publishDelete));
+    expect((await getAllUnifiedTasks()).some(({ task }) => task.id === taskId)).toBe(false);
   });
 });
