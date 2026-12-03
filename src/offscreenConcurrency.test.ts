@@ -124,6 +124,8 @@ import * as hlsStorage from "./services/hlsStorage";
 import {
   closeHlsStorage,
   putLiveTask,
+  getLiveTask,
+  getTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
@@ -832,7 +834,7 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
     const taskId = "f4-dash-idb-delete-fail";
     await seedDash(taskId);
 
-    vi.spyOn(hlsStorage, "deleteTaskData").mockRejectedValueOnce(
+    vi.spyOn(hlsStorage, "deleteDashTask").mockRejectedValueOnce(
       new Error("simulated dash idb delete failure")
     );
 
@@ -844,7 +846,8 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
     expect(failed.ok).toBe(false);
     expect(String(failed.error)).toContain("simulated dash idb delete failure");
 
-    // DASH 任务没有跨重启恢复，GET 只读内存。
+    // 阻止从 IndexedDB 再捞一次，证明失败后内存任务仍在。
+    vi.spyOn(hlsStorage, "listDashTasks").mockResolvedValue([]);
     const listed = (await send({
       type: "OFFSCREEN_GET_DASH_TASKS",
     })) as { tasks?: Array<{ id?: string }> };
@@ -857,7 +860,7 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
     expect(exported?.ok).toBe(true);
     expect(lastDash(taskId)?.export?.status).toBe("saved");
 
-    vi.mocked(hlsStorage.deleteTaskData).mockRestore();
+    vi.mocked(hlsStorage.deleteDashTask).mockRestore();
 
     const deleted = (await send({
       type: "OFFSCREEN_DELETE_DASH_TASK",
@@ -869,5 +872,72 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
       type: "OFFSCREEN_GET_DASH_TASKS",
     })) as { tasks?: Array<{ id?: string }> };
     expect(after.tasks?.some((task) => task.id === taskId)).toBe(false);
+  });
+});
+
+describe("Offscreen 删除前自检任务状态", () => {
+  it("已暂停的 HLS 不能删除，存储记录仍在", async () => {
+    const taskId = "guard-hls-paused";
+    await putTask({
+      ...hlsRecord(taskId),
+      status: "paused",
+    });
+    await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
+    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(deleted).toEqual({
+      ok: false,
+      error: "进行中的任务不能删除",
+    });
+    expect(lastHls(taskId)?.id).toBe(taskId);
+    expect(await getTask(taskId)).toBeDefined();
+  });
+
+  it("排队中的 HLS 不能删除，存储记录仍在", async () => {
+    const taskId = "guard-hls-queued";
+    await putTask({
+      ...hlsRecord(taskId),
+      status: "queued",
+      totalSegments: 0,
+      completedSegments: 0,
+      totalBytes: 0,
+      plan: { segments: [] },
+    });
+    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(deleted).toEqual({
+      ok: false,
+      error: "进行中的任务不能删除",
+    });
+    expect(await getTask(taskId)).toBeDefined();
+  });
+
+  it("录制中的直播不能删除", async () => {
+    const taskId = "guard-live-recording";
+    await seedLive(taskId);
+    // seed 会先恢复终态任务；换一个尚未进入内存的新 ID
+    const recordingId = "guard-live-recording-new";
+    const existing = await getLiveTask(taskId);
+    expect(existing).toBeDefined();
+    await putLiveTask({ ...existing!, taskId: recordingId, status: "recording" });
+    await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_LIVE_TASK",
+      taskId: recordingId,
+    })) as { ok?: boolean; error?: string };
+    expect(deleted).toEqual({
+      ok: false,
+      error: "进行中的任务不能删除",
+    });
   });
 });

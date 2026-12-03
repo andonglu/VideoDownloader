@@ -8,11 +8,29 @@ import {
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
 import {
+  deleteDashTask,
   deleteDirectTask,
+  deleteLiveTask,
+  deleteTaskData,
+  listDashTasks,
   listDirectTasks,
+  listLiveTasks,
+  listTasks,
   loadRecoverableTasks,
+  putDashTask,
   putDirectTask,
+  putLiveTask,
+  putTask,
 } from "./services/hlsStorage";
+import {
+  dashTaskFromRecord,
+  recordFromDashTask,
+} from "./types/dashStorage";
+import { liveTaskFromRecord } from "./types/liveStorage";
+import {
+  queuedHlsStorageTask,
+  queuedLiveStorageTask,
+} from "./services/queuedTaskRecords";
 import {
   applyChromeItemToTask,
   isDirectFreeStatus,
@@ -749,6 +767,121 @@ async function waitForOffscreenReady(): Promise<void> {
  */
 let hydrating: Promise<void> | null = null;
 
+
+export async function resetPersistedHydrateStateForTests(
+  options: { clearIdb?: boolean } = {}
+): Promise<void> {
+  const clearIdb = options.clearIdb !== false;
+  const queue = getDefaultTaskQueue();
+  const ids = [
+    ...downloadTasks.keys(),
+    ...dashTasks.keys(),
+    ...liveTasks.keys(),
+  ];
+  for (const id of ids) {
+    queue.release(id, { promote: false });
+    dispatchedTaskIds.delete(id);
+    taskStartPayloads.delete(id);
+  }
+  downloadTasks.clear();
+  dashTasks.clear();
+  liveTasks.clear();
+
+  if (clearIdb) {
+    for (const record of await listTasks().catch(() => [])) {
+      await deleteTaskData(record.taskId).catch(() => {});
+    }
+    for (const record of await listDashTasks().catch(() => [])) {
+      await deleteDashTask(record.taskId).catch(() => {});
+    }
+    for (const record of await listLiveTasks().catch(() => [])) {
+      await deleteLiveTask(record.taskId).catch(() => {});
+    }
+  }
+}
+
+async function requeuePersistedTask(
+  item: TaskQueueItem
+): Promise<void> {
+  if (getDefaultTaskQueue().isRunning(item.id) || getDefaultTaskQueue().isWaiting(item.id)) {
+    return;
+  }
+  rememberStartPayload(item);
+  const decision = getDefaultTaskQueue().request(item);
+  if (decision.admitted) {
+    await startAdmittedMaybe(decision.item);
+  }
+}
+
+async function hydrateDashTasks(): Promise<void> {
+  const records = await listDashTasks();
+
+  for (const record of records) {
+    let task = dashTaskFromRecord(record);
+    const existing = dashTasks.get(task.id);
+    if (existing && existing.updatedAt >= task.updatedAt) {
+      task = existing;
+    } else {
+      dashTasks.set(task.id, task);
+    }
+
+    if (task.status === "downloading") {
+      const paused = {
+        ...task,
+        status: "paused" as const,
+        updatedAt: Date.now(),
+      };
+      dashTasks.set(paused.id, paused);
+      await putDashTask(recordFromDashTask(paused)).catch(() => {});
+      continue;
+    }
+
+    if (task.status === "queued") {
+      await requeuePersistedTask({
+        id: task.id,
+        pool: "vod",
+        engine: "dash",
+        mode: "start",
+        tabId: task.tabId,
+        sourceUrl: task.sourceUrl,
+        videoRepresentationId: task.videoRepresentationId ?? null,
+        audioRepresentationId: task.audioRepresentationId ?? null,
+        priority: 0,
+        enqueuedAt: task.startedAt,
+      });
+    }
+  }
+}
+
+async function hydrateQueuedLiveTasks(): Promise<void> {
+  const records = await listLiveTasks();
+
+  for (const record of records) {
+    const task = liveTaskFromRecord(record);
+    if (!liveTasks.has(task.id) || record.status === "queued") {
+      const existing = liveTasks.get(task.id);
+      if (!existing || existing.updatedAt < task.updatedAt) {
+        liveTasks.set(task.id, task);
+      }
+    }
+
+    if (task.status !== "queued") continue;
+    if (dispatchedTaskIds.has(task.id)) continue;
+
+    await requeuePersistedTask({
+      id: task.id,
+      pool: "live",
+      engine: "hls-live",
+      mode: "start",
+      tabId: task.tabId,
+      sourceUrl: task.sourceUrl,
+      variantUri: record.variantUri,
+      priority: 0,
+      enqueuedAt: task.startedAt,
+    });
+  }
+}
+
 async function hydrateDownloadTasks(): Promise<void> {
   if (hydrating) return hydrating;
 
@@ -767,11 +900,23 @@ async function hydrateDownloadTasks(): Promise<void> {
         continue;
       }
 
-      downloadTasks.set(
-        record.taskId,
-        rebuildTaskSnapshot(record, segments)
-      );
-      dispatchedTaskIds.add(record.taskId);
+      const snapshot = rebuildTaskSnapshot(record, segments);
+      downloadTasks.set(record.taskId, snapshot);
+      if (snapshot.status === "queued") {
+        await requeuePersistedTask({
+          id: snapshot.id,
+          pool: "vod",
+          engine: "hls",
+          mode: "start",
+          tabId: snapshot.tabId,
+          sourceUrl: snapshot.sourceUrl,
+          variantUri: record.variantUri ?? null,
+          priority: 0,
+          enqueuedAt: snapshot.startedAt,
+        });
+      } else {
+        dispatchedTaskIds.add(record.taskId);
+      }
     }
 
     // Offscreen 若仍存活，让其重新上报实时快照，纠正由持久化记录
@@ -782,6 +927,12 @@ async function hydrateDownloadTasks(): Promise<void> {
 
     await hydrateDirectTasks().catch((error) => {
       console.warn("Direct 任务恢复失败：", error);
+    });
+    await hydrateDashTasks().catch((error) => {
+      console.warn("DASH 任务恢复失败：", error);
+    });
+    await hydrateQueuedLiveTasks().catch((error) => {
+      console.warn("直播排队任务恢复失败：", error);
     });
   })().finally(() => {
     hydrating = null;
@@ -1028,6 +1179,9 @@ function clearHlsForSource(tabId: number, sourceUrl: string): void {
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
     downloadTasks.delete(id);
+    if (neverStarted) {
+      void deleteTaskData(id).catch(() => {});
+    }
 
     if (!neverStarted) {
       void chrome.runtime
@@ -1051,6 +1205,9 @@ function clearDashForSource(tabId: number, sourceUrl: string): void {
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
     dashTasks.delete(id);
+    if (neverStarted) {
+      void deleteDashTask(id).catch(() => {});
+    }
 
     if (!neverStarted) {
       void chrome.runtime
@@ -1076,6 +1233,7 @@ function clearLiveForSource(tabId: number, sourceUrl: string): void {
 
     if (neverStarted) {
       liveTasks.delete(id);
+      void deleteLiveTask(id).catch(() => {});
       continue;
     }
 
@@ -1505,6 +1663,17 @@ async function startHlsDownload(
   };
 
   downloadTasks.set(task.id, task);
+  await putTask(
+    queuedHlsStorageTask({
+      taskId: task.id,
+      tabId,
+      sourceUrl,
+      variantUri,
+      startedAt: now,
+    })
+  ).catch((error) => {
+    console.warn("排队任务写入失败：", error);
+  });
 
   const request = {
     id: task.id,
@@ -1533,7 +1702,7 @@ async function startHlsDownload(
 
 /**
  * 启动 HLS 直播录制任务。直播占用独立槽，不会被点播任务挤掉。
- * 排队中的直播只留在内存，不写入 liveTasks 存储。
+ * 尚未启动的排队直播会写入 liveTasks，以便 Service Worker 重启后重新申请槽位。
  */
 async function startLiveRecording(
   tabId: number,
@@ -1566,6 +1735,17 @@ async function startLiveRecording(
   };
 
   liveTasks.set(task.id, task);
+  await putLiveTask(
+    queuedLiveStorageTask({
+      taskId: task.id,
+      tabId,
+      sourceUrl,
+      variantUri,
+      startedAt: now,
+    })
+  ).catch((error) => {
+    console.warn("排队直播写入失败：", error);
+  });
 
   const request = {
     id: task.id,
@@ -1610,7 +1790,9 @@ async function getLiveRecordings(): Promise<LiveRecordingTask[]> {
   const queue = getDefaultTaskQueue();
 
   for (const task of tasks) {
-    dispatchedTaskIds.add(task.id);
+    if (task.status !== "queued") {
+      dispatchedTaskIds.add(task.id);
+    }
     liveTasks.set(task.id, task);
     merged.set(task.id, task);
   }
@@ -1973,6 +2155,9 @@ async function startDashDownload(
   };
 
   dashTasks.set(taskId, task);
+  await putDashTask(recordFromDashTask(task)).catch((error) => {
+    console.warn("DASH 排队任务写入失败：", error);
+  });
 
   const request = {
     id: taskId,
@@ -2122,7 +2307,9 @@ async function getDashTasks(): Promise<DashDownloadTask[]> {
   const queue = getDefaultTaskQueue();
 
   for (const task of remote) {
-    dispatchedTaskIds.add(task.id);
+    if (task.status !== "queued") {
+      dispatchedTaskIds.add(task.id);
+    }
     dashTasks.set(task.id, task);
   }
 
@@ -2763,6 +2950,21 @@ chrome.runtime.onMessage.addListener(
     }
 
     // 查询全部引擎的统一任务列表（只读组合，不改各引擎存储）
+    if (message?.type === "E2E_IDB_DELETE_HOOK") {
+      ensureOffscreenDocument()
+        .then(() =>
+          chrome.runtime.sendMessage({
+            ...message,
+            type: "OFFSCREEN_E2E_IDB_DELETE_HOOK",
+          })
+        )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse({ installed: false, error: String(error) })
+        );
+      return true;
+    }
+
     if (message?.type === "GET_ALL_UNIFIED_TASKS") {
       const options: {
         tabId?: number;

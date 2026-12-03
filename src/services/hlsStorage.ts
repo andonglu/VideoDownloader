@@ -12,6 +12,8 @@ import type {
 } from "../types/download";
 import type { StoredLiveTask } from "../types/liveStorage";
 import type { StoredDirectTask } from "../types/directStorage";
+import type { StoredDashTask } from "../types/dashStorage";
+import { throwIfE2eIdbDeleteFail } from "./e2eIdbDeleteHook";
 
 const DB_NAME = "video-downloader-hls";
 
@@ -28,11 +30,15 @@ const DB_NAME = "video-downloader-hls";
  *
  * v3 → v4：新增 `directTasks` store 存放普通文件下载任务。
  * 不混入 `tasks`，以免 VOD 恢复把文件记录当成播放列表解析。
+ *
+ * v4 → v5：新增 `dashTasks` store 存放 DASH 任务快照（含合并 / 导出状态）。
+ * 不混入 `tasks`，以免 HLS 恢复把 MPD 当成 M3U8 解析。
  */
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const TASK_STORE = "tasks";
 const LIVE_TASK_STORE = "liveTasks";
 const DIRECT_TASK_STORE = "directTasks";
+const DASH_TASK_STORE = "dashTasks";
 const SEGMENT_STORE = "segments";
 const TASK_ID_INDEX = "taskId";
 
@@ -61,6 +67,12 @@ function openDatabase(): Promise<IDBDatabase> {
 
       if (!db.objectStoreNames.contains(DIRECT_TASK_STORE)) {
         db.createObjectStore(DIRECT_TASK_STORE, {
+          keyPath: "taskId",
+        });
+      }
+
+      if (!db.objectStoreNames.contains(DASH_TASK_STORE)) {
+        db.createObjectStore(DASH_TASK_STORE, {
           keyPath: "taskId",
         });
       }
@@ -331,6 +343,7 @@ export async function listLiveTasks(): Promise<StoredLiveTask[]> {
 export async function deleteLiveTask(
   taskId: string
 ): Promise<void> {
+  throwIfE2eIdbDeleteFail();
   const db = await openDatabase();
   const transaction = db.transaction(
     [LIVE_TASK_STORE, SEGMENT_STORE],
@@ -405,6 +418,7 @@ export async function listDirectTasks(): Promise<StoredDirectTask[]> {
 export async function deleteDirectTask(
   taskId: string
 ): Promise<void> {
+  throwIfE2eIdbDeleteFail();
   const db = await openDatabase();
   const transaction = db.transaction(
     DIRECT_TASK_STORE,
@@ -416,10 +430,116 @@ export async function deleteDirectTask(
   await transactionDone(transaction);
 }
 
+
+// ---------- DASH 任务（与 HLS VOD / Live / Direct 分开） ----------
+
+export async function putDashTask(
+  task: StoredDashTask
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DASH_TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(DASH_TASK_STORE).put(task);
+
+  await transactionDone(transaction);
+}
+
+export async function getDashTask(
+  taskId: string
+): Promise<StoredDashTask | undefined> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DASH_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredDashTask | undefined>(
+    transaction.objectStore(DASH_TASK_STORE).get(taskId)
+  );
+}
+
+export async function listDashTasks(): Promise<StoredDashTask[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DASH_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredDashTask[]>(
+    transaction.objectStore(DASH_TASK_STORE).getAll()
+  );
+}
+
+export async function deleteDashTask(
+  taskId: string
+): Promise<void> {
+  throwIfE2eIdbDeleteFail();
+
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    [DASH_TASK_STORE, SEGMENT_STORE],
+    "readwrite"
+  );
+
+  transaction.objectStore(DASH_TASK_STORE).delete(taskId);
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  const request = index.openKeyCursor(taskId);
+
+  request.onsuccess = () => {
+    const cursor = request.result;
+
+    if (!cursor) return;
+
+    transaction
+      .objectStore(SEGMENT_STORE)
+      .delete(cursor.primaryKey);
+
+    cursor.continue();
+  };
+
+  await transactionDone(transaction);
+}
+
+/**
+ * 只删除分片，保留 dashTasks 记录（例如取消后仍要出现在历史里）。
+ */
+export async function deleteDashSegments(
+  taskId: string
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    SEGMENT_STORE,
+    "readwrite"
+  );
+
+  const index = transaction
+    .objectStore(SEGMENT_STORE)
+    .index(TASK_ID_INDEX);
+
+  const request = index.openKeyCursor(taskId);
+
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) return;
+    transaction.objectStore(SEGMENT_STORE).delete(cursor.primaryKey);
+    cursor.continue();
+  };
+
+  await transactionDone(transaction);
+}
+
 /** 删除任务摘要及其全部分片 */
 export async function deleteTaskData(
   taskId: string
 ): Promise<void> {
+  throwIfE2eIdbDeleteFail();
   const db = await openDatabase();
   const transaction = db.transaction(
     [TASK_STORE, SEGMENT_STORE],
@@ -450,14 +570,15 @@ export async function deleteTaskData(
 }
 
 /**
- * 删除指定前缀任务的残留分片。
+ * 删除指定前缀、且不在 keepIds 中的残留分片。
  *
- * 供 DASH 使用：V0.3.1-C 不做跨重启恢复，任务只活在 Offscreen 内存里，
- * 因此启动时清掉上一轮遗留的 `dash-*` 分片——没有任务记录意味着没人会用它。
+ * DASH 现已有任务记录；启动时只清没有对应 `dashTasks` 记录的孤儿分片，
+ * 以免把可恢复任务的分片删掉。
  * 返回删除的分片数量。
  */
 export async function deleteSegmentsByTaskPrefix(
-  prefix: string
+  prefix: string,
+  keepIds?: ReadonlySet<string>
 ): Promise<number> {
   const db = await openDatabase();
   const transaction = db.transaction(
@@ -477,7 +598,10 @@ export async function deleteSegmentsByTaskPrefix(
 
     const value = cursor.value as StoredHlsSegment;
 
-    if (value.taskId.startsWith(prefix)) {
+    if (
+      value.taskId.startsWith(prefix) &&
+      !keepIds?.has(value.taskId)
+    ) {
       store.delete(cursor.primaryKey);
       removed += 1;
     }

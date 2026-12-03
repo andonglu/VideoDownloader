@@ -48,17 +48,36 @@ import {
   type DashTrackPlan,
 } from "./services/dashPlan";
 import {
+  deleteDashSegments,
+  deleteDashTask,
   deleteSegmentsByTaskPrefix,
   deleteLiveTask,
   deleteTaskData,
   getLiveTask,
   getSegments,
+  listDashTasks,
   listLiveTasks,
   loadRecoverableTasks,
+  putDashTask,
   putLiveTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
+import {
+  dashTaskFromRecord,
+  recordFromDashTask,
+} from "./types/dashStorage";
+import { canDeleteUnifiedTask } from "./services/taskHistory";
+import {
+  wrapDashTask,
+  wrapHlsTask,
+  wrapLiveTask,
+} from "./services/taskListView";
+import {
+  e2eArmIdbDeleteFailure,
+  e2eClearIdbDeleteFailure,
+  e2eIdbDeleteHookStatus,
+} from "./services/e2eIdbDeleteHook";
 import {
   normalizeStatus,
   rebuildRuntimeData,
@@ -1816,6 +1835,7 @@ function publishDash(
 
   dashTasks.set(runtime.taskId, runtime.task);
   broadcastDash(runtime.task);
+  persistDashSnapshot(runtime.task);
 }
 
 async function fetchManifestText(
@@ -2150,18 +2170,32 @@ function pauseDashTask(
 function resumeDashTask(
   taskId: string
 ): { ok: boolean; error?: string } {
-  const runtime = dashRuntimes.get(taskId);
+  const runtime = ensureDashRuntimeForIo(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
 
-  if (runtime.state !== "paused") {
+  if (runtime.state !== "paused" && runtime.task.status !== "paused") {
     return { ok: false, error: "任务不在暂停状态" };
   }
 
   runtime.state = "running";
   runtime.controller = new AbortController();
   publishDash(runtime, { status: "downloading" });
-  void executeDash(runtime);
+  void (async () => {
+    try {
+      if (!runtime.video) {
+        await rebuildDashTracks(runtime);
+      }
+      if (runtime.state !== "running") return;
+      await executeDash(runtime);
+    } catch (error) {
+      runtime.state = "failed";
+      publishDash(runtime, {
+        status: "failed",
+        error: errorText(error),
+      });
+    }
+  })();
 
   return { ok: true };
 }
@@ -2178,7 +2212,8 @@ async function cancelDashTask(
   publishDash(runtime, { status: "canceled" });
 
   await runtime.writeChain.catch(() => {});
-  await deleteTaskData(taskId).catch(() => {});
+  await deleteDashSegments(taskId).catch(() => {});
+  persistDashSnapshot(runtime.task, true);
 
   dashRuntimes.delete(taskId);
 
@@ -2220,7 +2255,7 @@ function setDashExportState(
 async function mergeDashTaskCore(
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const runtime = dashRuntimes.get(taskId);
+  const runtime = ensureDashRuntimeForIo(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
 
@@ -2229,8 +2264,10 @@ async function mergeDashTaskCore(
   }
 
   const video = runtime.video;
+  const videoCount =
+    video?.plan.segments.length ?? runtime.task.video.total;
 
-  if (!video) {
+  if (!videoCount) {
     return { ok: false, error: "任务缺少视频轨信息，无法合并" };
   }
 
@@ -2245,8 +2282,8 @@ async function mergeDashTaskCore(
   try {
     const result = await mergeDashProduct(
       taskId,
-      video.plan.segments.length,
-      runtime.audio?.plan.segments.length
+      videoCount,
+      runtime.audio?.plan.segments.length ?? runtime.task.audio?.total
     );
 
     dashMerged.set(taskId, result);
@@ -2301,7 +2338,7 @@ async function exportDashTaskCore(taskId: string): Promise<{
   ok: boolean;
   error?: string;
 }> {
-  const runtime = dashRuntimes.get(taskId);
+  const runtime = ensureDashRuntimeForIo(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
 
@@ -3234,6 +3271,13 @@ function restoreLiveTasks(): Promise<void> {
     for (const record of records) {
       if (liveTasks.has(record.taskId)) continue;
 
+      if (record.status === "queued") {
+        const snapshot = liveTaskFromRecord(record);
+        liveTasks.set(record.taskId, snapshot);
+        broadcastLive(snapshot);
+        continue;
+      }
+
       const terminal =
         record.status === "stopped" ||
         record.status === "failed";
@@ -3578,9 +3622,258 @@ async function exportLiveTask(
   );
 }
 
-// C 阶段遗留的 live-* 分片现在有任务记录可归属，不再清理；
-// DASH 仍是无任务记录的临时分片，启动时清掉。
-void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
+
+const lastDashPersistAt = new Map<string, number>();
+
+function persistDashSnapshot(
+  task: DashDownloadTask,
+  force = false
+): void {
+  const statusChanged =
+    force ||
+    task.status === "queued" ||
+    task.status === "paused" ||
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "canceled" ||
+    task.merge?.status === "merging" ||
+    task.merge?.status === "merged" ||
+    task.merge?.status === "failed" ||
+    task.export?.status === "saving" ||
+    task.export?.status === "saved" ||
+    task.export?.status === "failed";
+
+  const now = Date.now();
+  const last = lastDashPersistAt.get(task.id) ?? 0;
+  if (!statusChanged && now - last < 1000) return;
+  lastDashPersistAt.set(task.id, now);
+
+  void putDashTask(recordFromDashTask(task)).catch((error) => {
+    console.warn("DASH 任务写入失败：", error);
+  });
+}
+
+async function fillDashTrackFromStorage(
+  taskId: string,
+  track: DashTrackRuntime
+): Promise<void> {
+  const segments = await getSegments(taskId);
+  const hasInit = track.plan.init !== undefined;
+  const results: SegmentDownloadResult[] = [];
+
+  if (hasInit) {
+    const stored = segments.find(
+      (segment) =>
+        segment.type === track.initType &&
+        segment.uri === (track.plan.init?.uri ?? "")
+    );
+    results.push(
+      stored
+        ? {
+            uri: stored.uri,
+            range: track.plan.init?.range,
+            ok: true,
+            bytes: stored.size,
+            retries: 0,
+            outcome: "success",
+          }
+        : {
+            uri: track.plan.init?.uri ?? "",
+            range: track.plan.init?.range,
+            ok: false,
+            bytes: 0,
+            retries: 0,
+            outcome: "pending",
+          }
+    );
+  }
+
+  const media = new Map(
+    segments
+      .filter((segment) => segment.type === track.mediaType)
+      .map((segment) => [segment.index, segment])
+  );
+
+  track.plan.segments.forEach((fragment, index) => {
+    const stored = media.get(index);
+    if (stored && stored.uri === fragment.uri) {
+      results.push({
+        uri: stored.uri,
+        range: fragment.range,
+        ok: true,
+        bytes: stored.size,
+        retries: 0,
+        outcome: "success",
+      });
+    } else {
+      results.push({
+        uri: fragment.uri,
+        range: fragment.range,
+        ok: false,
+        bytes: 0,
+        retries: 0,
+        outcome: "pending",
+      });
+    }
+  });
+
+  track.results = results;
+}
+
+async function rebuildDashTracks(
+  runtime: DashRuntime
+): Promise<void> {
+  const { text, finalUrl } = await fetchManifestText(
+    runtime.task.sourceUrl
+  );
+  const manifest = parseDashManifest(text, finalUrl);
+  const plan = buildDashPlan(
+    manifest,
+    runtime.task.videoRepresentationId ?? null,
+    runtime.task.audioRepresentationId ?? null
+  );
+
+  runtime.video = createDashTrack("video", plan.video, "init", "media");
+  if (plan.audio) {
+    runtime.audio = createDashTrack(
+      "audio",
+      plan.audio,
+      "audio-init",
+      "audio"
+    );
+  }
+
+  if (runtime.video) {
+    await fillDashTrackFromStorage(runtime.taskId, runtime.video);
+  }
+  if (runtime.audio) {
+    await fillDashTrackFromStorage(runtime.taskId, runtime.audio);
+  }
+
+  runtime.task = {
+    ...runtime.task,
+    videoRepresentationId: plan.video.representationId,
+    audioRepresentationId: plan.audio?.representationId,
+    video: trackProgress(runtime.video),
+    audio: runtime.audio ? trackProgress(runtime.audio) : undefined,
+  };
+}
+
+function ensureDashRuntimeForIo(
+  taskId: string
+): DashRuntime | undefined {
+  const existing = dashRuntimes.get(taskId);
+  if (existing) return existing;
+
+  const task = dashTasks.get(taskId);
+  if (!task) return undefined;
+
+  const runtime: DashRuntime = {
+    taskId,
+    task,
+    controller: new AbortController(),
+    state:
+      task.status === "paused"
+        ? "paused"
+        : task.status === "canceled"
+          ? "canceled"
+          : task.status === "failed"
+            ? "failed"
+            : "failed",
+    writeChain: Promise.resolve(),
+  };
+  dashRuntimes.set(taskId, runtime);
+  return runtime;
+}
+
+let dashRestoring: Promise<void> | null = null;
+
+/**
+ * 从 IndexedDB 恢复 DASH 任务。
+ *
+ * 终态只恢复快照；下载中 / 已暂停的停在「已暂停」，不自动续传；
+ * 尚未启动的排队任务只回列表，由 Background 重新申请点播槽。
+ */
+function restoreDashTasks(): Promise<void> {
+  if (dashRestoring) return dashRestoring;
+
+  const run = (async () => {
+    const records = await listDashTasks();
+    const keepIds = new Set(records.map((record) => record.taskId));
+
+    for (const record of records) {
+      if (dashTasks.has(record.taskId)) continue;
+
+      const task = dashTaskFromRecord(record);
+      const active =
+        task.status === "downloading" || task.status === "paused";
+
+      if (active) {
+        task.status = "paused";
+        const runtime: DashRuntime = {
+          taskId: task.id,
+          task,
+          controller: new AbortController(),
+          state: "paused",
+          writeChain: Promise.resolve(),
+        };
+        dashRuntimes.set(task.id, runtime);
+        dashTasks.set(task.id, task);
+        persistDashSnapshot(task, true);
+        broadcastDash(task);
+        continue;
+      }
+
+      dashTasks.set(task.id, task);
+      broadcastDash(task);
+    }
+
+    await deleteSegmentsByTaskPrefix("dash-", keepIds);
+  })().finally(() => {
+    dashRestoring = null;
+  });
+
+  dashRestoring = run;
+  return run;
+}
+
+function offscreenHlsDeletable(
+  taskId: string
+): { ok: boolean; error?: string } {
+  const task = tasks.get(taskId);
+  if (!task) return { ok: true };
+  if (!canDeleteUnifiedTask(wrapHlsTask(task))) {
+    return { ok: false, error: "进行中的任务不能删除" };
+  }
+  return { ok: true };
+}
+
+function offscreenLiveDeletable(
+  taskId: string
+): { ok: boolean; error?: string } {
+  const task = liveTasks.get(taskId);
+  if (!task) return { ok: true };
+  if (!canDeleteUnifiedTask(wrapLiveTask(task))) {
+    return { ok: false, error: "进行中的任务不能删除" };
+  }
+  return { ok: true };
+}
+
+function offscreenDashDeletable(
+  taskId: string
+): { ok: boolean; error?: string } {
+  const task = dashTasks.get(taskId);
+  if (!task) return { ok: true };
+  if (!canDeleteUnifiedTask(wrapDashTask(task))) {
+    return { ok: false, error: "进行中的任务不能删除" };
+  }
+  return { ok: true };
+}
+
+// DASH 先按任务记录恢复，再清没有记录的孤儿分片。
+void restoreDashTasks().catch((error) => {
+  console.warn("DASH 任务恢复失败：", error);
+});
 
 /**
  * 删除终态历史任务：清内存、合并缓存，并调用已有存储删除。
@@ -3591,6 +3884,9 @@ async function deleteHlsHistory(
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "delete", async () => {
     await restoreTasks().catch(() => {});
+
+    const blocked = offscreenHlsDeletable(taskId);
+    if (!blocked.ok) return blocked;
 
     // Delete IndexedDB first; only then clear in-memory maps.
     // Clearing memory first would drop the task until the next restoreTasks.
@@ -3623,6 +3919,9 @@ async function deleteLiveHistory(
   return defaultTaskIoLock.run(taskId, "delete", async () => {
     await restoreLiveTasks().catch(() => {});
 
+    const blocked = offscreenLiveDeletable(taskId);
+    if (!blocked.ok) return blocked;
+
     try {
       await deleteLiveTask(taskId);
     } catch (error) {
@@ -3646,8 +3945,13 @@ async function deleteDashHistory(
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "delete", async () => {
+    await restoreDashTasks().catch(() => {});
+
+    const blocked = offscreenDashDeletable(taskId);
+    if (!blocked.ok) return blocked;
+
     try {
-      await deleteTaskData(taskId);
+      await deleteDashTask(taskId);
     } catch (error) {
       return { ok: false, error: String(error) };
     }
@@ -3681,8 +3985,10 @@ chrome.runtime.onMessage.addListener(
       // 实时状态，避免两个内存 Map 分叉；同时补恢复一次漏掉的任务。
       void restoreTasks()
         .catch(() => {})
+        .then(() => restoreDashTasks().catch(() => {}))
         .then(() => {
           for (const task of tasks.values()) broadcast(task);
+          for (const task of dashTasks.values()) broadcastDash(task);
           sendResponse({ ok: true });
         });
 
@@ -3792,8 +4098,24 @@ chrome.runtime.onMessage.addListener(
     }
 
     // Popup 重新打开时恢复 DASH 任务列表（C 阶段只活在本 Offscreen 内存）
+    if (message?.type === "OFFSCREEN_E2E_IDB_DELETE_HOOK") {
+      const action = String(message.action ?? "ping");
+      if (action === "failNext" || action === "arm") {
+        e2eArmIdbDeleteFailure(Number(message.count ?? 1));
+      } else if (action === "clear") {
+        e2eClearIdbDeleteFailure();
+      }
+      sendResponse(e2eIdbDeleteHookStatus());
+      return false;
+    }
+
     if (message?.type === "OFFSCREEN_GET_DASH_TASKS") {
-      sendResponse({ tasks: [...dashTasks.values()] });
+      void restoreDashTasks()
+        .catch(() => {})
+        .then(() => {
+          sendResponse({ tasks: [...dashTasks.values()] });
+        });
+      return true;
 
       return false;
     }

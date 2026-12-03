@@ -27,9 +27,13 @@ import {
   getTask,
   listDirectTasks,
   listTasks,
+  putDashTask,
   putDirectTask,
   putLiveTask,
   putTask,
+  listDashTasks,
+  getDashTask,
+  deleteDashTask,
   saveSegments,
 } from "./hlsStorage";
 
@@ -335,6 +339,32 @@ describe("hlsStorage", () => {
     expect((await listDirectTasks()).map((item) => item.taskId)).toEqual([
       otherId,
     ]);
+    expect(await getTask(hlsId)).toBeDefined();
+  });
+
+  it("DASH 任务可写入独立 store，删除记录时清分片且不影响 HLS", async () => {
+    const taskId = "dash-store-1";
+    const hlsId = "dash-store-hls";
+    await putTask(task(hlsId, { totalBytes: 10 }));
+    await putDashTask({
+      taskId,
+      id: taskId,
+      tabId: 1,
+      sourceUrl: "https://cdn.test/a.mpd",
+      status: "completed",
+      video: { total: 1, completed: 1, failed: 0, bytes: 8 },
+      retries: 0,
+      startedAt: 1,
+      updatedAt: 2,
+    });
+    await saveSegments([segment(taskId, "media", 0, "v0.m4s", 8)]);
+
+    expect((await listDashTasks()).map((item) => item.taskId)).toEqual([taskId]);
+    expect((await getDashTask(taskId))?.status).toBe("completed");
+
+    await deleteDashTask(taskId);
+    expect(await getDashTask(taskId)).toBeUndefined();
+    expect(await countSegments(taskId)).toBe(0);
     expect(await getTask(hlsId)).toBeDefined();
   });
 });

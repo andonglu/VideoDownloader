@@ -254,6 +254,7 @@ export function normalizeStatus(
   const raw = record.status;
 
   if (raw === "canceled") return "canceled";
+  if (raw === "queued") return "queued";
 
   const { complete } = assessRecovery(record, segments);
 

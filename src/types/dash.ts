@@ -226,8 +226,8 @@ export interface DashDownloadTask {
 /**
  * 合并状态。
  *
- * DASH 的合并 / 导出状态只挂在内存任务上，不写 IndexedDB——
- * 任务本身就不跨重启，写一半状态反而会误导恢复流程。
+ * 合并 / 导出状态随 DASH 任务写入独立的 `dashTasks` 存储，
+ * 重启后按记录恢复；已落盘的文件不会因为恢复再导一次。
  */
 export interface DashMergeState {
   status: "merging" | "merged" | "failed";

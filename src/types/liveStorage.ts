@@ -18,6 +18,7 @@ import type {
 import type {
   LiveRecordingStatus,
   LiveRecordingStopReason,
+  LiveRecordingTask,
 } from "./live";
 
 /** 一条轨道的恢复信息 */
@@ -57,4 +58,32 @@ export interface StoredLiveTask {
   stopReason?: LiveRecordingStopReason;
   startedAt: number;
   updatedAt: number;
+}
+
+
+export function liveTaskFromRecord(
+  record: StoredLiveTask
+): LiveRecordingTask {
+  return {
+    id: record.taskId,
+    tabId: record.tabId ?? 0,
+    sourceUrl: record.sourceUrl,
+    url: record.playlistUrl,
+    status: record.status,
+    kind: record.kind,
+    segments: record.segments,
+    audioSegments: record.audioSegments,
+    bytes: record.bytes,
+    lastMediaSequence: record.lastMediaSequence,
+    refreshes: record.refreshes,
+    retries: record.retries,
+    hasAudio: Boolean(record.audio),
+    merge: record.merge,
+    export: record.export,
+    audioExport: record.audioExport,
+    error: record.error,
+    stopReason: record.stopReason,
+    startedAt: record.startedAt,
+    updatedAt: record.updatedAt,
+  };
 }
