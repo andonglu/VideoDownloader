@@ -5,6 +5,8 @@
  * Q1 暂停该排队任务，关闭浏览器并用同一 userDataDir 重新打开，
  *    任务仍为 paused，且不会因为空位释放而自动开始
  * Q2 在新的用户目录中取消一个从未启动的排队任务，重启后仍为 canceled，不自动开始
+ * Q3 第三个 HLS 任务使用非默认 Variant URI 排队并暂停，关闭浏览器后继续，
+ *    仍请求原来的 Variant，且 IndexedDB 中保留该 URI
  *
  * 运行：先 npm run build，再 npm run e2e:v033:queue-persist
  *
@@ -75,11 +77,41 @@ function prefixRoutes(prefix) {
   };
 }
 
+const variantHits = { master: 0, high: 0, low: 0 };
+
+const VARIANT_MASTER = [
+  "#EXTM3U",
+  "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720",
+  "high.m3u8",
+  "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360",
+  "low.m3u8",
+  "",
+].join("\n");
+
+function countedPlaylist(key, body) {
+  return {
+    handler(req, res) {
+      variantHits[key] += 1;
+      res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
+      res.end(body);
+    },
+  };
+}
+
+const variantPrefix = "/e2e/queue-persist/target-variant";
+const lowVariantUri = `${BASE}${variantPrefix}/low.m3u8`;
+
 const routes = {
   ...prefixRoutes("/e2e/queue-persist/blocker-a"),
   ...prefixRoutes("/e2e/queue-persist/blocker-b"),
   ...prefixRoutes("/e2e/queue-persist/target-pause"),
   ...prefixRoutes("/e2e/queue-persist/target-cancel"),
+  ...prefixRoutes("/e2e/queue-persist/blocker-variant-a"),
+  ...prefixRoutes("/e2e/queue-persist/blocker-variant-b"),
+  [`${variantPrefix}/master.m3u8`]: countedPlaylist("master", VARIANT_MASTER),
+  [`${variantPrefix}/high.m3u8`]: countedPlaylist("high", PLAYLIST),
+  [`${variantPrefix}/low.m3u8`]: countedPlaylist("low", PLAYLIST),
+  [`${variantPrefix}/v1.ts`]: { handler: hangHandler },
 };
 
 const { check, finish } = createChecker();
@@ -91,15 +123,16 @@ async function activeTabId(popup) {
   });
 }
 
-async function startHls(popup, tabId, url) {
+async function startHls(popup, tabId, url, variantUri = null) {
   return popup.evaluate(
-    async ({ tabId: id, url: source }) =>
+    async ({ tabId: id, url: source, variantUri: variant }) =>
       chrome.runtime.sendMessage({
         type: "START_HLS_DOWNLOAD",
         tabId: id,
         url: source,
+        variantUri: variant,
       }),
-    { tabId, url }
+    { tabId, url, variantUri }
   );
 }
 
@@ -187,6 +220,30 @@ async function occupySlotsAndQueue(popup, testPage, targetFrag) {
   );
   const queued = await waitForStatus(popup, targetFrag, "queued", 20000);
   return { tabId, a, b, aRun, bRun, target, queued };
+}
+
+async function readHlsTaskFromIdb(session, taskId) {
+  const workers = session.context.serviceWorkers();
+  const worker = workers[workers.length - 1];
+  if (!worker) throw new Error("missing service worker");
+  return worker.evaluate(async (id) => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("video-downloader-hls");
+      req.onerror = () => reject(req.error ?? new Error("idb open failed"));
+      req.onsuccess = () => resolve(req.result);
+    });
+    try {
+      const record = await new Promise((resolve, reject) => {
+        const tx = db.transaction("tasks", "readonly");
+        const get = tx.objectStore("tasks").get(id);
+        get.onerror = () => reject(get.error ?? new Error("idb get failed"));
+        get.onsuccess = () => resolve(get.result ?? null);
+      });
+      return record;
+    } finally {
+      db.close();
+    }
+  }, taskId);
 }
 
 async function relaunch(userDataDir) {
@@ -346,9 +403,182 @@ async function runCancelCase() {
   }
 }
 
+async function runVariantRestartCase() {
+  const userDataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "vd-e2e-queue-variant-")
+  );
+  variantHits.master = 0;
+  variantHits.high = 0;
+  variantHits.low = 0;
+  let session;
+  try {
+    session = await launchExtension({
+      dist: DIST,
+      browsersPath: path.join(ROOT, ".pw-browsers"),
+      userDataDir,
+    });
+    const testPage = await session.context.newPage();
+    await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
+    let popup = await openPopup(session.context, session.extensionId);
+    await refreshFrom(popup, testPage);
+    const tabId = await activeTabId(popup);
+    if (!tabId) throw new Error("missing tabId");
+
+    const a = await startHls(
+      popup,
+      tabId,
+      `${BASE}/e2e/queue-persist/blocker-variant-a/index.m3u8`
+    );
+    const b = await startHls(
+      popup,
+      tabId,
+      `${BASE}/e2e/queue-persist/blocker-variant-b/index.m3u8`
+    );
+    const aRun = await waitUntilDownloading(popup, "blocker-variant-a");
+    const bRun = await waitUntilDownloading(popup, "blocker-variant-b");
+    const target = await startHls(
+      popup,
+      tabId,
+      `${BASE}${variantPrefix}/master.m3u8`,
+      lowVariantUri
+    );
+    const queued = await waitForStatus(popup, "target-variant", "queued", 20000);
+    check(
+      "Q3a",
+      "两个点播槽占用后，带非默认 Variant 的任务保持 queued",
+      a?.ok === true &&
+        b?.ok === true &&
+        aRun?.task?.status === "downloading" &&
+        bRun?.task?.status === "downloading" &&
+        target?.ok === true &&
+        queued?.task?.status === "queued",
+      JSON.stringify({ a, b, aRun: aRun?.task, bRun: bRun?.task, target, queued: queued?.task, hits: { ...variantHits } })
+    );
+
+    const listed = findByUrl(await listAll(popup), "target-variant");
+    const taskId = listed?.task?.id ?? queued?.task?.id ?? target?.task?.id;
+    const pauseTabId = listed?.task?.tabId ?? tabId;
+    let paused = { ok: false, error: "not attempted" };
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      paused = await controlHls(popup, "PAUSE_HLS_DOWNLOAD", taskId, pauseTabId);
+      if (paused?.ok === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    const afterPause = await waitForStatus(popup, "target-variant", "paused", 10000);
+    const storedBefore = await readHlsTaskFromIdb(session, taskId);
+    check(
+      "Q3b",
+      "暂停后 IndexedDB 仍保存非默认 Variant URI",
+      paused?.ok === true &&
+        afterPause?.task?.status === "paused" &&
+        (afterPause?.task?.total ?? 0) === 0 &&
+        storedBefore?.variantUri === lowVariantUri,
+      JSON.stringify({ paused, taskId, afterPause: afterPause?.task, storedBefore, hits: { ...variantHits } })
+    );
+
+    await popup.close().catch(() => {});
+    await testPage.close().catch(() => {});
+    await session.context.close();
+    const hitsBeforeRestart = { ...variantHits };
+    session = await relaunch(userDataDir);
+
+    const page2 = await session.context.newPage();
+    await page2.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
+    popup = await openPopup(session.context, session.extensionId);
+    await refreshFrom(popup, page2);
+    const afterRestart = await waitForStatus(popup, "target-variant", "paused", 20000);
+    const storedAfter = await readHlsTaskFromIdb(session, taskId);
+    check(
+      "Q3c",
+      "浏览器重启后任务仍暂停，IndexedDB 仍保存原 Variant URI",
+      afterRestart?.task?.id === taskId &&
+        afterRestart?.task?.status === "paused" &&
+        (afterRestart?.task?.total ?? 0) === 0 &&
+        storedAfter?.variantUri === lowVariantUri,
+      JSON.stringify({ taskId, afterRestart: afterRestart?.task, storedAfter, hits: { ...variantHits } })
+    );
+
+    const resumeTabId = afterRestart?.task?.tabId ?? pauseTabId;
+    const requestHits = { master: 0, high: 0, low: 0 };
+    session.context.on("request", (req) => {
+      const url = req.url();
+      if (url.includes(`${variantPrefix}/master.m3u8`)) requestHits.master += 1;
+      if (url.includes(`${variantPrefix}/high.m3u8`)) requestHits.high += 1;
+      if (url.includes(`${variantPrefix}/low.m3u8`)) requestHits.low += 1;
+    });
+
+    // 重启后原先占用槽位的任务可能仍在下载或被重新入队，先停掉它们再继续目标任务。
+    const beforeResume = await listAll(popup);
+    for (const item of beforeResume) {
+      const url = String(item.task?.sourceUrl ?? "");
+      if (!url.includes("blocker-variant-")) continue;
+      if (item.task?.status === "paused" || item.task?.status === "canceled") continue;
+      await controlHls(
+        popup,
+        "PAUSE_HLS_DOWNLOAD",
+        item.task?.id,
+        item.task?.tabId ?? resumeTabId
+      );
+    }
+    const blockersPaused = await Promise.all(
+      ["blocker-variant-a", "blocker-variant-b"].map((frag) =>
+        waitForStatus(popup, frag, "paused", 15000)
+      )
+    );
+
+    let resumed = { ok: false, error: "not attempted" };
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      resumed = await controlHls(popup, "RESUME_HLS_DOWNLOAD", taskId, resumeTabId);
+      if (resumed?.ok === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+
+    const startWait = Date.now();
+    let started = afterRestart;
+    while (Date.now() - startWait < 25000) {
+      started = findByUrl(await listAll(popup), "target-variant") ?? started;
+      if (variantHits.low > hitsBeforeRestart.low || requestHits.low > 0) break;
+      if (started?.task?.status === "failed") break;
+      if (
+        started?.task?.status === "queued" &&
+        Date.now() - startWait > 2000
+      ) {
+        // 可能仍被占槽，再尝试继续一次。
+        await controlHls(popup, "RESUME_HLS_DOWNLOAD", taskId, resumeTabId);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    check(
+      "Q3d",
+      "重启后继续仍请求原来的非默认 Variant，而不是默认高清轨道",
+      resumed?.ok === true &&
+        (variantHits.low > hitsBeforeRestart.low || requestHits.low > 0) &&
+        variantHits.high === hitsBeforeRestart.high &&
+        requestHits.high === 0,
+      JSON.stringify({
+        resumed,
+        started: started?.task,
+        blockersPaused: blockersPaused.map((item) => item?.task),
+        beforeResume: beforeResume.map((item) => ({
+          url: item.task?.sourceUrl,
+          status: item.task?.status,
+          id: item.task?.id,
+        })),
+        hitsBeforeRestart,
+        hits: { ...variantHits },
+        requestHits,
+      })
+    );
+    await shoot(popup, path.join(ARTIFACTS, "v033-queue-persist-variant.png"));
+  } finally {
+    await session?.context.close().catch(() => {});
+  }
+}
+
 try {
   await runPauseCase();
   await runCancelCase();
+  await runVariantRestartCase();
 } catch (error) {
   check("QX", "脚本执行", false, String(error));
 } finally {

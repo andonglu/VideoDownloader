@@ -16,6 +16,7 @@ import {
   listDirectTasks,
   listLiveTasks,
   listTasks,
+  getLiveTask,
   getSegments,
   getTask,
   loadRecoverableTasks,
@@ -828,6 +829,19 @@ async function hydrateDashTasks(): Promise<void> {
       dashTasks.set(task.id, task);
     }
 
+    rememberStartPayload({
+      id: task.id,
+      pool: "vod",
+      engine: "dash",
+      mode: "start",
+      tabId: task.tabId,
+      sourceUrl: task.sourceUrl,
+      videoRepresentationId: task.videoRepresentationId ?? null,
+      audioRepresentationId: task.audioRepresentationId ?? null,
+      priority: 0,
+      enqueuedAt: task.startedAt,
+    });
+
     if (task.status === "downloading") {
       const paused = {
         ...task,
@@ -868,6 +882,18 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
       }
     }
 
+    rememberStartPayload({
+      id: task.id,
+      pool: "live",
+      engine: "hls-live",
+      mode: "start",
+      tabId: task.tabId,
+      sourceUrl: task.sourceUrl,
+      variantUri: record.variantUri,
+      priority: 0,
+      enqueuedAt: task.startedAt,
+    });
+
     if (task.status !== "queued") continue;
     if (dispatchedTaskIds.has(task.id)) continue;
 
@@ -901,6 +927,17 @@ async function hydrateDownloadTasks(): Promise<void> {
 
       const snapshot = rebuildTaskSnapshot(record, segments);
       downloadTasks.set(record.taskId, snapshot);
+      rememberStartPayload({
+        id: snapshot.id,
+        pool: "vod",
+        engine: "hls",
+        mode: "start",
+        tabId: snapshot.tabId,
+        sourceUrl: snapshot.sourceUrl,
+        variantUri: record.variantUri ?? null,
+        priority: 0,
+        enqueuedAt: snapshot.startedAt,
+      });
       if (snapshot.status === "queued") {
         await requeuePersistedTask({
           id: snapshot.id,
@@ -920,8 +957,8 @@ async function hydrateDownloadTasks(): Promise<void> {
       // 否则用户继续时会走 resume，而 Offscreen 里并没有这份任务。
       const neverStartedRecord =
         !record.plan &&
-        record.totalSegments === 0 &&
-        segments.length === 0;
+        (record.totalSegments ?? 0) === 0 &&
+        (segments?.length ?? 0) === 0;
       if (
         neverStartedRecord &&
         (snapshot.status === "paused" ||
@@ -1044,13 +1081,14 @@ async function persistNeverStartedHls(
     updatedAt: Date.now(),
   };
   const saved = payloadFor(task.id);
+  const previous = await getTask(task.id).catch(() => undefined);
   try {
     await putTask(
       queuedHlsStorageTask({
         taskId: task.id,
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
-        variantUri: saved?.variantUri ?? null,
+        variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
         status,
@@ -1097,13 +1135,14 @@ async function persistNeverStartedLive(
     updatedAt: Date.now(),
   };
   const saved = payloadFor(task.id);
+  const previous = await getLiveTask(task.id).catch(() => undefined);
   try {
     await putLiveTask(
       queuedLiveStorageTask({
         taskId: task.id,
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
-        variantUri: saved?.variantUri ?? null,
+        variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
         status,
@@ -1121,32 +1160,52 @@ async function persistNeverStartedLive(
 async function markQueueItemFailed(
   item: TaskQueueItem,
   error: unknown
-): Promise<void> {
+): Promise<{ persistError?: string }> {
   const message = persistErrorMessage(error);
+  const persistFailed = (persistError: string, applyMemory: () => void) => {
+    // 不伪造「失败状态已落盘」。内存改为 failed，避免本会话仍显示排队；
+    // 槽位已由调用方释放。完整浏览器重启后，若 IDB 仍是 queued，仍可能被自动拉起——见测试说明。
+    applyMemory();
+    return { persistError };
+  };
 
   if (item.engine === "hls") {
     const task = downloadTasks.get(item.id);
-    if (!task) return;
+    if (!task) return {};
     const result = await persistNeverStartedHls(task, "failed", message);
     if (!result.ok) {
-      console.warn("启动失败状态写入失败：", result.error);
+      return persistFailed(result.error ?? "任务失败状态写入失败", () => {
+        downloadTasks.set(item.id, {
+          ...task,
+          status: "failed",
+          error: `${message}；失败状态未能保存：${result.error}`,
+          updatedAt: Date.now(),
+        });
+      });
     }
-    return;
+    return {};
   }
 
   if (item.engine === "dash") {
     const task = dashTasks.get(item.id);
-    if (!task) return;
+    if (!task) return {};
     const result = await persistNeverStartedDash(task, "failed", message);
     if (!result.ok) {
-      console.warn("启动失败状态写入失败：", result.error);
+      return persistFailed(result.error ?? "任务失败状态写入失败", () => {
+        dashTasks.set(item.id, {
+          ...task,
+          status: "failed",
+          error: `${message}；失败状态未能保存：${result.error}`,
+          updatedAt: Date.now(),
+        });
+      });
     }
-    return;
+    return {};
   }
 
   if (item.engine === "direct") {
     const direct = directTasks.get(item.id);
-    if (!direct) return;
+    if (!direct) return {};
     const updated = {
       ...direct,
       status: "failed" as const,
@@ -1157,19 +1216,35 @@ async function markQueueItemFailed(
       await persistDirectTask(updated, true);
       upsertDirectTask(updated, false);
     } catch (persistError) {
-      console.warn("启动失败状态写入失败：", persistError);
+      const detail = persistErrorMessage(persistError);
+      upsertDirectTask(
+        {
+          ...updated,
+          error: `${message}；失败状态未能保存：${detail}`,
+        },
+        false
+      );
+      return { persistError: detail };
     }
-    return;
+    return {};
   }
 
   const task = liveTasks.get(item.id);
-  if (!task) return;
+  if (!task) return {};
   const result = await persistNeverStartedLive(task, "failed", {
     error: message,
   });
   if (!result.ok) {
-    console.warn("启动失败状态写入失败：", result.error);
+    return persistFailed(result.error ?? "任务失败状态写入失败", () => {
+      liveTasks.set(item.id, {
+        ...task,
+        status: "failed",
+        error: `${message}；失败状态未能保存：${result.error}`,
+        updatedAt: Date.now(),
+      });
+    });
   }
+  return {};
 }
 
 async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
@@ -1261,8 +1336,13 @@ async function startAdmitted(item: TaskQueueItem): Promise<void> {
     const next = getDefaultTaskQueue().release(item.id, {
       promote: true,
     });
-    await markQueueItemFailed(item, error);
+    const marked = await markQueueItemFailed(item, error);
     void startAdmittedMaybe(next);
+    if (marked.persistError) {
+      throw new Error(
+        `${persistErrorMessage(error)}；失败状态未能保存：${marked.persistError}`
+      );
+    }
     throw error;
   }
 }
@@ -1282,7 +1362,26 @@ function rememberStartPayload(item: TaskQueueItem): void {
 }
 
 function startOrResumeMode(taskId: string): "start" | "resume" {
-  return wasNeverStarted(taskId) ? "start" : "resume";
+  if (wasNeverStarted(taskId)) return "start";
+  // 浏览器重启后 Offscreen 已不在。从未真正下过片的任务若被误记入
+  // dispatched，继续时仍应走 start，才能带上恢复出的 Variant / 音轨。
+  const hls = downloadTasks.get(taskId);
+  if (hls && (hls.total ?? 0) === 0 && (hls.completed ?? 0) === 0) {
+    return "start";
+  }
+  const dash = dashTasks.get(taskId);
+  if (
+    dash &&
+    (dash.video?.total ?? 0) === 0 &&
+    (dash.video?.completed ?? 0) === 0
+  ) {
+    return "start";
+  }
+  const live = liveTasks.get(taskId);
+  if (live && (live.segments ?? 0) === 0) {
+    return "start";
+  }
+  return "resume";
 }
 
 function payloadFor(taskId: string): TaskQueueItem | undefined {
@@ -1784,17 +1883,20 @@ async function startHlsDownload(
   };
 
   downloadTasks.set(task.id, task);
-  await putTask(
-    queuedHlsStorageTask({
-      taskId: task.id,
-      tabId,
-      sourceUrl,
-      variantUri,
-      startedAt: now,
-    })
-  ).catch((error) => {
-    console.warn("排队任务写入失败：", error);
-  });
+  try {
+    await putTask(
+      queuedHlsStorageTask({
+        taskId: task.id,
+        tabId,
+        sourceUrl,
+        variantUri,
+        startedAt: now,
+      })
+    );
+  } catch (error) {
+    downloadTasks.delete(task.id);
+    throw new Error(`任务记录写入失败：${persistErrorMessage(error)}`);
+  }
 
   const request = {
     id: task.id,
@@ -1856,17 +1958,20 @@ async function startLiveRecording(
   };
 
   liveTasks.set(task.id, task);
-  await putLiveTask(
-    queuedLiveStorageTask({
-      taskId: task.id,
-      tabId,
-      sourceUrl,
-      variantUri,
-      startedAt: now,
-    })
-  ).catch((error) => {
-    console.warn("排队直播写入失败：", error);
-  });
+  try {
+    await putLiveTask(
+      queuedLiveStorageTask({
+        taskId: task.id,
+        tabId,
+        sourceUrl,
+        variantUri,
+        startedAt: now,
+      })
+    );
+  } catch (error) {
+    liveTasks.delete(task.id);
+    throw new Error(`任务记录写入失败：${persistErrorMessage(error)}`);
+  }
 
   const request = {
     id: task.id,
@@ -1942,6 +2047,7 @@ async function controlLiveRecording(
   taskId: string,
   priority = 0
 ): Promise<{ ok: boolean; error?: string }> {
+  await hydrateDownloadTasks();
   const queue = getDefaultTaskQueue();
   const local = liveTasks.get(taskId);
 
@@ -2013,7 +2119,10 @@ async function controlLiveRecording(
         mode: startOrResumeMode(taskId),
         tabId: local.tabId,
         sourceUrl: local.sourceUrl,
-        variantUri: saved?.variantUri ?? null,
+        variantUri:
+          saved?.variantUri ??
+          (await getLiveTask(taskId).catch(() => undefined))?.variantUri ??
+          null,
         priority,
       });
 
@@ -2201,7 +2310,10 @@ async function controlHlsDownload(
       mode: startOrResumeMode(taskId),
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
-      variantUri: saved?.variantUri ?? null,
+      variantUri:
+        saved?.variantUri ??
+        (await getTask(taskId).catch(() => undefined))?.variantUri ??
+        null,
       priority,
     });
 
@@ -2274,9 +2386,12 @@ async function startDashDownload(
   };
 
   dashTasks.set(taskId, task);
-  await putDashTask(recordFromDashTask(task)).catch((error) => {
-    console.warn("DASH 排队任务写入失败：", error);
-  });
+  try {
+    await putDashTask(recordFromDashTask(task));
+  } catch (error) {
+    dashTasks.delete(taskId);
+    throw new Error(`任务记录写入失败：${persistErrorMessage(error)}`);
+  }
 
   const request = {
     id: taskId,
@@ -2320,6 +2435,7 @@ async function controlDashDownload(
 ): Promise<{ ok: boolean; error?: string }> {
   if (!taskId) return { ok: false, error: "缺少任务 ID" };
 
+  await hydrateDownloadTasks();
   const queue = getDefaultTaskQueue();
   const local = dashTasks.get(taskId);
 

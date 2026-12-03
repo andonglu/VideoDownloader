@@ -487,3 +487,227 @@ describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
     expect(item?.task.status).toBe("queued");
   });
 });
+
+describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
+  it("HLS 非默认 Variant 排队暂停后，重启继续仍使用原 Variant URI", async () => {
+    // 并发为 0 时任务只会入队、不会被派发，便于单独验证重启后继续。
+    resetDefaultTaskQueue({ vodConcurrency: 0 });
+    const variantUri = "https://cdn.test/hls/720p.m3u8";
+    const second = await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 1,
+      url: "https://cdn.test/hls/master.m3u8",
+      variantUri,
+    }) as { ok?: boolean; task?: { id: string; status: string } };
+    expect(second.ok).toBe(true);
+    expect(second.task?.status).toBe("queued");
+
+    const paused = await send({
+      type: "PAUSE_HLS_DOWNLOAD",
+      taskId: second.task?.id,
+      tabId: 1,
+    }) as { ok?: boolean };
+    expect(paused).toEqual({ ok: true });
+    expect((await getTask(second.task!.id))?.variantUri).toBe(variantUri);
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await listUnified();
+
+    expect((await getTask(second.task!.id))?.variantUri).toBe(variantUri);
+    const resumed = await send({
+      type: "RESUME_HLS_DOWNLOAD",
+      taskId: second.task?.id,
+      tabId: 1,
+    }) as { ok?: boolean; error?: string };
+    expect(resumed).toEqual({ ok: true });
+
+    const start = env.chromeMock.runtime.sendMessage.mock.calls
+      .map((call) => call[0] as { type?: string; taskId?: string; variantUri?: string | null })
+      .find((message) => message.type === "OFFSCREEN_START_TASK" && message.taskId === second.task?.id);
+    expect(start?.variantUri).toBe(variantUri);
+  });
+
+  it("Live variantUri 在暂停重启后继续时仍然沿用", async () => {
+    resetDefaultTaskQueue({ liveConcurrency: 0 });
+    const variantUri = "https://cdn.test/live/720p.m3u8";
+    const second = await send({
+      type: "START_LIVE_RECORDING",
+      tabId: 8,
+      url: "https://cdn.test/live/master.m3u8",
+      variantUri,
+    }) as { ok?: boolean; task?: { id: string; status: string } };
+    expect(second.ok).toBe(true);
+    expect(second.task?.status).toBe("queued");
+
+    expect((await send({
+      type: "PAUSE_LIVE_RECORDING",
+      taskId: second.task?.id,
+    }) as { ok?: boolean }).ok).toBe(true);
+    expect((await getLiveTask(second.task!.id))?.variantUri).toBe(variantUri);
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ liveConcurrency: 1 });
+    await listUnified();
+
+    expect((await getLiveTask(second.task!.id))?.variantUri).toBe(variantUri);
+    const resumed = await send({
+      type: "RESUME_LIVE_RECORDING",
+      taskId: second.task?.id,
+    }) as { ok?: boolean; error?: string };
+    expect(resumed).toEqual({ ok: true });
+
+    const start = env.chromeMock.runtime.sendMessage.mock.calls
+      .map((call) => call[0] as { type?: string; taskId?: string; variantUri?: string | null })
+      .find((message) => message.type === "OFFSCREEN_START_LIVE" && message.taskId === second.task?.id);
+    expect(start?.variantUri).toBe(variantUri);
+  });
+
+  it("DASH 清晰度与音轨 ID 在暂停重启后继续时仍然沿用", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 0 });
+    const second = await send({
+      type: "START_DASH_DOWNLOAD",
+      tabId: 1,
+      url: "https://cdn.test/dash/movie.mpd",
+      videoRepresentationId: "video-720",
+      audioRepresentationId: "audio-it",
+    }) as { ok?: boolean; taskId?: string };
+    expect(second.ok).toBe(true);
+    expect((await getDashTask(second.taskId!))?.videoRepresentationId).toBe("video-720");
+    expect((await getDashTask(second.taskId!))?.audioRepresentationId).toBe("audio-it");
+
+    expect((await send({
+      type: "PAUSE_DASH_DOWNLOAD",
+      taskId: second.taskId,
+    }) as { ok?: boolean }).ok).toBe(true);
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await listUnified();
+
+    const stored = await getDashTask(second.taskId!);
+    expect(stored?.videoRepresentationId).toBe("video-720");
+    expect(stored?.audioRepresentationId).toBe("audio-it");
+    const resumed = await send({
+      type: "RESUME_DASH_DOWNLOAD",
+      taskId: second.taskId,
+    }) as { ok?: boolean; error?: string };
+    expect(resumed).toEqual({ ok: true });
+
+    const start = env.chromeMock.runtime.sendMessage.mock.calls
+      .map((call) => call[0] as {
+        type?: string;
+        taskId?: string;
+        videoRepresentationId?: string | null;
+        audioRepresentationId?: string | null;
+      })
+      .find((message) => message.type === "OFFSCREEN_START_DASH_TASK" && message.taskId === second.taskId);
+    expect(start?.videoRepresentationId).toBe("video-720");
+    expect(start?.audioRepresentationId).toBe("audio-it");
+  });
+
+  it("HLS 初始写入失败时不入队，返回错误，重启也不会发明任务", async () => {
+    const spy = vi.spyOn(hlsStorage, "putTask").mockRejectedValueOnce(
+      new Error("idb unavailable")
+    );
+    const started = await startHls("https://cdn.test/hls/put-fail.m3u8");
+    spy.mockRestore();
+
+    expect(started.ok).toBe(false);
+    expect(String(started.error ?? "")).toContain("任务记录写入失败");
+    expect(String(started.error ?? "")).toContain("idb unavailable");
+    expect(await hlsStorage.listTasks()).toHaveLength(0);
+
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const tasks = await listUnified();
+    expect(tasks.some((entry) => (entry.task.sourceUrl ?? "").includes("put-fail.m3u8"))).toBe(false);
+  });
+
+  it("DASH 初始写入失败时不入队，返回错误，重启也不会发明任务", async () => {
+    const spy = vi.spyOn(hlsStorage, "putDashTask").mockRejectedValueOnce(
+      new Error("idb unavailable")
+    );
+    const started = await startDash("https://cdn.test/dash/put-fail.mpd");
+    spy.mockRestore();
+
+    expect(started.ok).toBe(false);
+    expect(String(started.error ?? "")).toContain("任务记录写入失败");
+    expect(await hlsStorage.listDashTasks()).toHaveLength(0);
+
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const tasks = await listUnified();
+    expect(tasks.some((entry) => (entry.task.sourceUrl ?? "").includes("dash/put-fail.mpd"))).toBe(false);
+  });
+
+  it("Live 初始写入失败时不入队，返回错误，重启也不会发明任务", async () => {
+    const spy = vi.spyOn(hlsStorage, "putLiveTask").mockRejectedValueOnce(
+      new Error("idb unavailable")
+    );
+    const started = await startLive("https://cdn.test/live/put-fail.m3u8");
+    spy.mockRestore();
+
+    expect(started.ok).toBe(false);
+    expect(String(started.error ?? "")).toContain("任务记录写入失败");
+    expect(await hlsStorage.listLiveTasks()).toHaveLength(0);
+
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const tasks = await listUnified();
+    expect(tasks.some((entry) => (entry.task.sourceUrl ?? "").includes("live/put-fail.m3u8"))).toBe(false);
+  });
+
+  it("启动派发失败且 failed 状态写入也失败时，本会话显示失败并返回持久化错误，IDB 仍为 queued", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_TASK") {
+        throw new Error("offscreen dispatch failed");
+      }
+      return undefined;
+    });
+
+    const realPutTask = hlsStorage.putTask;
+    const spy = vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.status === "failed") {
+        throw new Error("idb write failed");
+      }
+      return realPutTask(record);
+    });
+
+    const started = await startHls("https://cdn.test/hls/fail-persist-failed.m3u8");
+    spy.mockRestore();
+
+    expect(started.ok).toBe(false);
+    expect(String(started.error ?? "")).toContain("offscreen dispatch failed");
+    expect(String(started.error ?? "")).toContain("失败状态未能保存");
+    expect(String(started.error ?? "")).toContain("idb write failed");
+
+    const rows = await hlsStorage.listTasks();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("queued");
+    const taskId = rows[0]!.taskId;
+
+    const item = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(item?.task.status).toBe("failed");
+
+    // 完整重启后内存清空，IDB 仍是 queued，无法与「尚未启动的正常排队」区分，
+    // 因此会被重新入队。这是 failed 状态未能落盘时的残留风险。
+    env.chromeMock.runtime.sendMessage.mockClear();
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      return undefined;
+    });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    const afterRestart = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(["queued", "failed", "starting"]).toContain(afterRestart?.task.status);
+    expect((await getTask(taskId))?.status).toBe("queued");
+  });
+});
