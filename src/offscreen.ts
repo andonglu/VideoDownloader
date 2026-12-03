@@ -3588,79 +3588,81 @@ void deleteSegmentsByTaskPrefix("dash-").catch(() => {});
  */
 async function deleteHlsHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }>  {
+): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "delete", async () => {
-  await restoreTasks().catch(() => {});
+    await restoreTasks().catch(() => {});
 
-  const runtime = runtimes.get(taskId);
+    // Delete IndexedDB first; only then clear in-memory maps.
+    // Clearing memory first would drop the task until the next restoreTasks.
+    try {
+      await deleteTaskData(taskId);
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
 
-  if (runtime) {
-    runtime.gen += 1;
-    runtime.controller?.abort();
-    runtime.controller = null;
-    runtimes.delete(taskId);
-  }
+    const runtime = runtimes.get(taskId);
 
-  merged.delete(taskId);
-  mergedAudio.delete(taskId);
-  tasks.delete(taskId);
+    if (runtime) {
+      runtime.gen += 1;
+      runtime.controller?.abort();
+      runtime.controller = null;
+      runtimes.delete(taskId);
+    }
 
-  try {
-    await deleteTaskData(taskId);
-  } catch (error) {
-    return { ok: false, error: String(error) };
-  }
+    merged.delete(taskId);
+    mergedAudio.delete(taskId);
+    tasks.delete(taskId);
 
-  return { ok: true };
+    return { ok: true };
   });
 }
 
 async function deleteLiveHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }>  {
+): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "delete", async () => {
-  await restoreLiveTasks().catch(() => {});
+    await restoreLiveTasks().catch(() => {});
 
-  const runtime = liveRuntimes.get(taskId);
+    try {
+      await deleteLiveTask(taskId);
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
 
-  if (runtime) {
-    runtime.controller.abort();
-    liveRuntimes.delete(taskId);
-  }
+    const runtime = liveRuntimes.get(taskId);
 
-  liveTasks.delete(taskId);
+    if (runtime) {
+      runtime.controller.abort();
+      liveRuntimes.delete(taskId);
+    }
 
-  try {
-    await deleteLiveTask(taskId);
-  } catch (error) {
-    return { ok: false, error: String(error) };
-  }
+    liveTasks.delete(taskId);
 
-  return { ok: true };
+    return { ok: true };
   });
 }
 
 async function deleteDashHistory(
   taskId: string
-): Promise<{ ok: boolean; error?: string }>  {
+): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "delete", async () => {
-  const runtime = dashRuntimes.get(taskId);
+    try {
+      await deleteTaskData(taskId);
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
 
-  if (runtime) {
-    runtime.controller.abort();
-    await runtime.writeChain.catch(() => {});
-    dashRuntimes.delete(taskId);
-  }
+    const runtime = dashRuntimes.get(taskId);
 
-  dashTasks.delete(taskId);
+    if (runtime) {
+      runtime.controller.abort();
+      await runtime.writeChain.catch(() => {});
+      dashRuntimes.delete(taskId);
+    }
 
-  try {
-    await deleteTaskData(taskId);
-  } catch (error) {
-    return { ok: false, error: String(error) };
-  }
+    dashTasks.delete(taskId);
 
-  return { ok: true };
+    return { ok: true };
   });
 }
 

@@ -91,6 +91,8 @@
 - **任务锁同类操作并发（V0.3.3-F2）**：同一任务的两个独立合并或导出请求不再允许重叠。HLS / DASH / Live 的合并与导出拆成不抢锁的 Core 函数；外部入口只获取一次锁并覆盖「合并后自动导出」整条链。第二个独立请求立即返回「任务正在合并或导出」，避免重复落盘。新增单元测试与真实浏览器双重点击「重新导出」验收（`e2e/v033f2-export.mjs`）。
 - **自动导出失败时合并入口改为返回失败（V0.3.3-F3）**：HLS / DASH / Live 的 `merge*()` 在自动导出失败时不再忽略导出结果而返回成功。调用方会收到失败结果；已合并产物保留，仍可「重新导出」或「重试保存」。
 - **Offscreen 删除消息补异常兜底（V0.3.3-F3）**：HLS / Live / DASH 删除入口在删除函数拒绝时也会 `sendResponse({ ok: false, error })`，避免 Background 一直等不到删除响应。
+- **E2E 删除拒绝断言收紧（V0.3.3-F4）**：`e2e/v033f3-lock.mjs` 的 L2 / L3 必须拿到真实任务 ID，并校验删除接口返回的互斥错误「进行中的任务不能删除」（浏览器删除入口在保存/合并中由 Background 先拒绝；与 Offscreen 任务锁文案不同），不再把 `missing-task-id` 或超时当成通过。新增 `npm run e2e:v033f3:lock`。
+- **IndexedDB 删除失败时立即保留内存任务（V0.3.3-F4）**：HLS / Live / DASH 删除改为先执行数据库删除，成功后再清理 Offscreen 内存。数据库删除失败时调用方仍收到 `{ ok: false, error }`，内存中的任务保持可操作，无需等待下一次恢复流程。
 - **播放自检写回后报错**：`playback-browser.mjs --write` 在成功写回后仍引用
   已参数化删除的 `PLAYBACK_JSON` 常量，导致浏览器播放已通过但脚本以
   `ReferenceError` 退出。改为打印当前输入路径 `playbackJson`。
@@ -114,7 +116,7 @@
 
 ### 说明
 
-- 单测 253 例（V0.3.2-G 新增 3 例：测试服务器 Range / HEAD；V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
+- 单测 342 例（V0.3.3-F3 / F4 入口与删除失败恢复用例计入后的本次 verify 结果；旧文 253 例已过时。V0.3.2-G 新增 3 例：测试服务器 Range / HEAD；V0.3.2-A 新增 19 例：hlsLive 16 + 解析器 3；
   V0.3.2-B 新增 14 例：hlsLiveSegments；C 新增 1 例：forgetSegment；
   D 新增 3 例：PAUSE / RESUME / 终态免疫；E 新增 4 例：liveMerge）；
   `node e2e/v031d.mjs` 5/5（单轨合并、落盘字节、失败路径、

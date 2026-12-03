@@ -120,6 +120,7 @@ vi.mock("./services/taskIoLock", async (importOriginal) => {
 });
 
 import "./offscreen";
+import * as hlsStorage from "./services/hlsStorage";
 import {
   closeHlsStorage,
   putLiveTask,
@@ -720,5 +721,153 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     expect(result.timedOut).toBeUndefined();
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain("simulated delete crash");
+  });
+});
+
+describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", () => {
+  it("HLS 数据库删除失败时返回失败，内存任务无需再次恢复即可导出，随后仍可删除", async () => {
+    const taskId = "f4-hls-idb-delete-fail";
+    await seedHls(taskId);
+    const prepared = (await send({
+      type: "OFFSCREEN_MERGE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(prepared?.ok).toBe(true);
+    expect(lastHls(taskId)?.export?.status).toBe("saved");
+
+    vi.spyOn(hlsStorage, "deleteTaskData").mockRejectedValueOnce(
+      new Error("simulated idb delete failure")
+    );
+
+    const failed = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(failed.ok).toBe(false);
+    expect(String(failed.error)).toContain("simulated idb delete failure");
+
+    // 阻止后续入口通过 restoreTasks 从 IndexedDB 把任务捞回来，
+    // 以此证明任务仍留在本次调用后的内存里。
+    vi.spyOn(hlsStorage, "loadRecoverableTasks").mockResolvedValue([]);
+
+    env.sent.length = 0;
+    const synced = (await send({ type: "OFFSCREEN_SYNC_TASKS" })) as {
+      ok?: boolean;
+    };
+    expect(synced?.ok).toBe(true);
+    expect(lastHls(taskId)?.id).toBe(taskId);
+
+    const exported = (await send({
+      type: "OFFSCREEN_EXPORT_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(exported?.ok).toBe(true);
+    expect(lastHls(taskId)?.export?.status).toBe("saved");
+
+    vi.mocked(hlsStorage.deleteTaskData).mockRestore();
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(deleted?.ok).toBe(true);
+
+    env.sent.length = 0;
+    await send({ type: "OFFSCREEN_SYNC_TASKS" });
+    expect(lastHls(taskId)).toBeUndefined();
+  });
+
+  it("Live 数据库删除失败时返回失败，内存任务无需再次恢复即可使用，随后仍可删除", async () => {
+    const taskId = "f4-live-idb-delete-fail";
+    await seedLive(taskId);
+    const prepared = (await send({
+      type: "OFFSCREEN_MERGE_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(prepared?.ok).toBe(true);
+    expect(lastLive(taskId)?.export?.status).toBe("saved");
+
+    vi.spyOn(hlsStorage, "deleteLiveTask").mockRejectedValueOnce(
+      new Error("simulated live idb delete failure")
+    );
+
+    const failed = (await send({
+      type: "OFFSCREEN_DELETE_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(failed.ok).toBe(false);
+    expect(String(failed.error)).toContain("simulated live idb delete failure");
+
+    vi.spyOn(hlsStorage, "listLiveTasks").mockResolvedValue([]);
+
+    const listed = (await send({
+      type: "OFFSCREEN_GET_LIVE_TASKS",
+    })) as { tasks?: Array<{ id?: string }> };
+    expect(listed.tasks?.some((task) => task.id === taskId)).toBe(true);
+
+    const exported = (await send({
+      type: "OFFSCREEN_EXPORT_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(exported?.ok).toBe(true);
+    expect(lastLive(taskId)?.export?.status).toBe("saved");
+
+    vi.mocked(hlsStorage.deleteLiveTask).mockRestore();
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_LIVE_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(deleted?.ok).toBe(true);
+
+    const after = (await send({
+      type: "OFFSCREEN_GET_LIVE_TASKS",
+    })) as { tasks?: Array<{ id?: string }> };
+    expect(after.tasks?.some((task) => task.id === taskId)).toBe(false);
+  });
+
+  it("DASH 数据库删除失败时返回失败，内存任务仍可立即导出，随后仍可删除", async () => {
+    const taskId = "f4-dash-idb-delete-fail";
+    await seedDash(taskId);
+
+    vi.spyOn(hlsStorage, "deleteTaskData").mockRejectedValueOnce(
+      new Error("simulated dash idb delete failure")
+    );
+
+    const failed = (await send({
+      type: "OFFSCREEN_DELETE_DASH_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+
+    expect(failed.ok).toBe(false);
+    expect(String(failed.error)).toContain("simulated dash idb delete failure");
+
+    // DASH 任务没有跨重启恢复，GET 只读内存。
+    const listed = (await send({
+      type: "OFFSCREEN_GET_DASH_TASKS",
+    })) as { tasks?: Array<{ id?: string }> };
+    expect(listed.tasks?.some((task) => task.id === taskId)).toBe(true);
+
+    const exported = (await send({
+      type: "OFFSCREEN_EXPORT_DASH_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(exported?.ok).toBe(true);
+    expect(lastDash(taskId)?.export?.status).toBe("saved");
+
+    vi.mocked(hlsStorage.deleteTaskData).mockRestore();
+
+    const deleted = (await send({
+      type: "OFFSCREEN_DELETE_DASH_TASK",
+      taskId,
+    })) as { ok?: boolean; error?: string };
+    expect(deleted?.ok).toBe(true);
+
+    const after = (await send({
+      type: "OFFSCREEN_GET_DASH_TASKS",
+    })) as { tasks?: Array<{ id?: string }> };
+    expect(after.tasks?.some((task) => task.id === taskId)).toBe(false);
   });
 });

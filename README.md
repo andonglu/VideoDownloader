@@ -104,3 +104,5 @@ npm run verify
 ```
 
 `npm run verify` 会依次执行类型检查、单元测试和构建。加载扩展请使用构建得到的 `dist` 目录，方法见上文「安装」。
+
+浏览器验收删除与合并/导出互斥：先 `npm run build`，再执行 `npm run e2e:v033f3:lock`。

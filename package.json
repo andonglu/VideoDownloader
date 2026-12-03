@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify": "npm run typecheck && npm test && npm run build",
+    "e2e:v033f3:lock": "node e2e/v033f3-lock.mjs",
     "e2e:media:generate": "node e2e/media/generate.mjs",
     "e2e:media:verify": "node e2e/media/verify.mjs samples",
     "e2e:media": "node e2e/media/e2e.mjs",

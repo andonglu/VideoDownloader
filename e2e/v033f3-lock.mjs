@@ -271,7 +271,9 @@ try {
   const afterMerge = await popup.evaluate(readCardStateFn, FRAG);
 
   const deleteRejected =
+    Boolean(taskId) &&
     deleteWhileMerge?.ok === false &&
+    deleteWhileMerge?.error === "进行中的任务不能删除" &&
     deleteWhileMerge?.timedOut !== true &&
     afterMerge != null;
 
@@ -332,14 +334,19 @@ try {
   );
   const afterExport = await popup.evaluate(readCardStateFn, FRAG);
 
+  const deleteRejected2 =
+    Boolean(taskId2) &&
+    deleteWhileExport?.ok === false &&
+    deleteWhileExport?.error === "进行中的任务不能删除" &&
+    deleteWhileExport?.timedOut !== true;
+
   check(
     "L3",
     "重新导出过程中删除被拒绝，任务仍在且删除响应未挂起",
     hookInstalled &&
       reexportClick === "clicked" &&
       reSaving &&
-      deleteWhileExport?.ok === false &&
-      deleteWhileExport?.timedOut !== true &&
+      deleteRejected2 &&
       reSaved &&
       afterExport?.exportStatus === "saved" &&
       deleteMs2 < 15000,
