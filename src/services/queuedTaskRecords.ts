@@ -1,16 +1,21 @@
 /**
  * 尚未交给引擎启动的排队任务的持久化快照。
  * 只写各引擎已有的 store，不另开一份队列库。
+ * 暂停 / 取消 / 停止 / 启动失败时也复用同一份形状，只改 status。
  */
 import { createRecordingState } from "./hlsLive";
 import {
   createHlsLiveSegmentIndex,
   serializeHlsLiveSegmentIndex,
 } from "./hlsLiveSegments";
-import type { HlsStorageTask } from "../types/download";
+import type { HlsDownloadStatus, HlsStorageTask } from "../types/download";
 import type { StoredLiveTask } from "../types/liveStorage";
 import type { DashDownloadTask } from "../types/dash";
 import { recordFromDashTask, type StoredDashTask } from "../types/dashStorage";
+import type {
+  LiveRecordingStatus,
+  LiveRecordingStopReason,
+} from "../types/live";
 
 export function queuedHlsStorageTask(input: {
   taskId: string;
@@ -19,6 +24,8 @@ export function queuedHlsStorageTask(input: {
   variantUri?: string | null;
   startedAt: number;
   updatedAt?: number;
+  status?: HlsDownloadStatus;
+  error?: string;
 }): HlsStorageTask {
   const now = input.updatedAt ?? input.startedAt;
   return {
@@ -27,7 +34,8 @@ export function queuedHlsStorageTask(input: {
     sourceUrl: input.sourceUrl,
     variantUri: input.variantUri ?? null,
     playlistUrl: input.sourceUrl,
-    status: "queued",
+    status: input.status ?? "queued",
+    error: input.error,
     format: "ts",
     totalSegments: 0,
     completedSegments: 0,
@@ -44,6 +52,9 @@ export function queuedLiveStorageTask(input: {
   variantUri?: string | null;
   startedAt: number;
   updatedAt?: number;
+  status?: LiveRecordingStatus;
+  error?: string;
+  stopReason?: LiveRecordingStopReason;
 }): StoredLiveTask {
   const now = input.updatedAt ?? input.startedAt;
   const index = serializeHlsLiveSegmentIndex(
@@ -55,7 +66,7 @@ export function queuedLiveStorageTask(input: {
     sourceUrl: input.sourceUrl,
     playlistUrl: input.sourceUrl,
     variantUri: input.variantUri ?? null,
-    status: "queued",
+    status: input.status ?? "queued",
     kind: "undetermined",
     recording: createRecordingState(),
     video: {
@@ -75,6 +86,8 @@ export function queuedLiveStorageTask(input: {
     refreshes: 0,
     retries: 0,
     hasAudio: false,
+    error: input.error,
+    stopReason: input.stopReason,
     startedAt: input.startedAt,
     updatedAt: now,
   };

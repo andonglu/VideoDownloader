@@ -16,6 +16,8 @@ import {
   listDirectTasks,
   listLiveTasks,
   listTasks,
+  getSegments,
+  getTask,
   loadRecoverableTasks,
   putDashTask,
   putDirectTask,
@@ -40,7 +42,6 @@ import {
   recordFromDirectTask,
 } from "./types/directStorage";
 import {
-  normalizeStatus,
   rebuildTaskSnapshot,
 } from "./services/hlsRecovery";
 
@@ -762,8 +763,10 @@ async function waitForOffscreenReady(): Promise<void> {
  *
  * Service Worker 每次启动内存 Map 都是空的，这里以持久化记录为准重新填充，
  * 使 Popup 在 Service Worker 重启 / 浏览器重启后仍能读到任务列表。
- * 已有更新（例如 Offscreen 的实时广播）不会被更旧的记录覆盖；已取消的
- * 任务不恢复。多次调用幂等，不会产生重复任务。
+ * 已有更新（例如 Offscreen 的实时广播）不会被更旧的记录覆盖。
+ * 从未启动就被暂停 / 取消 / 失败的记录按该状态恢复，不会重新入队或自动开始；
+ * 已启动后取消的 HLS 任务仍会删除存储，因此不会出现在列表中。
+ * 多次调用幂等，不会产生重复任务。
  */
 let hydrating: Promise<void> | null = null;
 
@@ -889,10 +892,6 @@ async function hydrateDownloadTasks(): Promise<void> {
     const records = await loadRecoverableTasks();
 
     for (const { task: record, segments } of records) {
-      if (normalizeStatus(record, segments) === "canceled") {
-        continue;
-      }
-
       const existing = downloadTasks.get(record.taskId);
 
       // 内存中的快照更新（例如正在下载的实时进度）时不覆盖
@@ -914,9 +913,25 @@ async function hydrateDownloadTasks(): Promise<void> {
           priority: 0,
           enqueuedAt: snapshot.startedAt,
         });
-      } else {
-        dispatchedTaskIds.add(record.taskId);
+        continue;
       }
+
+      // 从未启动就暂停 / 取消 / 失败的记录不能记入 dispatched，
+      // 否则用户继续时会走 resume，而 Offscreen 里并没有这份任务。
+      const neverStartedRecord =
+        !record.plan &&
+        record.totalSegments === 0 &&
+        segments.length === 0;
+      if (
+        neverStartedRecord &&
+        (snapshot.status === "paused" ||
+          snapshot.status === "canceled" ||
+          snapshot.status === "failed")
+      ) {
+        continue;
+      }
+
+      dispatchedTaskIds.add(record.taskId);
     }
 
     // Offscreen 若仍存活，让其重新上报实时快照，纠正由持久化记录
@@ -971,6 +986,29 @@ function emptyDashProgress(): DashDownloadTask["video"] {
   return { total: 0, completed: 0, failed: 0, bytes: 0 };
 }
 
+
+function shouldIgnoreLateEngineUpdate(
+  current: { status: string } | undefined,
+  incomingStatus: string,
+  taskId: string
+): boolean {
+  if (!current) return false;
+  if (current.status === "canceled" || current.status === "failed" || current.status === "stopped") {
+    return incomingStatus !== current.status;
+  }
+  if (
+    current.status === "paused" &&
+    !dispatchedTaskIds.has(taskId) &&
+    (incomingStatus === "downloading" ||
+      incomingStatus === "queued" ||
+      incomingStatus === "starting" ||
+      incomingStatus === "recording")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function onEngineStatus(
   engine: "hls" | "dash" | "hls-live" | "direct",
   taskId: string,
@@ -990,64 +1028,147 @@ function onEngineStatus(
   void startAdmittedMaybe(next);
 }
 
-function markQueueItemFailed(
+function persistErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function persistNeverStartedHls(
+  task: HlsDownloadTask,
+  status: "paused" | "canceled" | "failed",
+  error?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const updated: HlsDownloadTask = {
+    ...task,
+    status,
+    error,
+    updatedAt: Date.now(),
+  };
+  const saved = payloadFor(task.id);
+  try {
+    await putTask(
+      queuedHlsStorageTask({
+        taskId: task.id,
+        tabId: task.tabId,
+        sourceUrl: task.sourceUrl,
+        variantUri: saved?.variantUri ?? null,
+        startedAt: task.startedAt,
+        updatedAt: updated.updatedAt,
+        status,
+        error,
+      })
+    );
+  } catch (persistError) {
+    return { ok: false, error: persistErrorMessage(persistError) };
+  }
+  downloadTasks.set(task.id, updated);
+  return { ok: true };
+}
+
+async function persistNeverStartedDash(
+  task: DashDownloadTask,
+  status: "paused" | "canceled" | "failed",
+  error?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const updated: DashDownloadTask = {
+    ...task,
+    status,
+    error,
+    updatedAt: Date.now(),
+  };
+  try {
+    await putDashTask(recordFromDashTask(updated));
+  } catch (persistError) {
+    return { ok: false, error: persistErrorMessage(persistError) };
+  }
+  dashTasks.set(task.id, updated);
+  return { ok: true };
+}
+
+async function persistNeverStartedLive(
+  task: LiveRecordingTask,
+  status: "paused" | "stopped" | "failed",
+  extra: { error?: string; stopReason?: LiveRecordingTask["stopReason"] } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const updated: LiveRecordingTask = {
+    ...task,
+    status,
+    error: extra.error,
+    stopReason: extra.stopReason ?? task.stopReason,
+    updatedAt: Date.now(),
+  };
+  const saved = payloadFor(task.id);
+  try {
+    await putLiveTask(
+      queuedLiveStorageTask({
+        taskId: task.id,
+        tabId: task.tabId,
+        sourceUrl: task.sourceUrl,
+        variantUri: saved?.variantUri ?? null,
+        startedAt: task.startedAt,
+        updatedAt: updated.updatedAt,
+        status,
+        error: extra.error,
+        stopReason: updated.stopReason,
+      })
+    );
+  } catch (persistError) {
+    return { ok: false, error: persistErrorMessage(persistError) };
+  }
+  liveTasks.set(task.id, updated);
+  return { ok: true };
+}
+
+async function markQueueItemFailed(
   item: TaskQueueItem,
   error: unknown
-): void {
-  const message =
-    error instanceof Error ? error.message : String(error);
-  const now = Date.now();
+): Promise<void> {
+  const message = persistErrorMessage(error);
 
   if (item.engine === "hls") {
     const task = downloadTasks.get(item.id);
-    if (task) {
-      downloadTasks.set(item.id, {
-        ...task,
-        status: "failed",
-        error: message,
-        updatedAt: now,
-      });
+    if (!task) return;
+    const result = await persistNeverStartedHls(task, "failed", message);
+    if (!result.ok) {
+      console.warn("启动失败状态写入失败：", result.error);
     }
     return;
   }
 
   if (item.engine === "dash") {
     const task = dashTasks.get(item.id);
-    if (task) {
-      dashTasks.set(item.id, {
-        ...task,
-        status: "failed",
-        error: message,
-        updatedAt: now,
-      });
+    if (!task) return;
+    const result = await persistNeverStartedDash(task, "failed", message);
+    if (!result.ok) {
+      console.warn("启动失败状态写入失败：", result.error);
     }
     return;
   }
 
   if (item.engine === "direct") {
     const direct = directTasks.get(item.id);
-    if (direct) {
-      upsertDirectTask(
-        {
-          ...direct,
-          status: "failed",
-          error: message,
-          updatedAt: now,
-        },
-        true
-      );
+    if (!direct) return;
+    const updated = {
+      ...direct,
+      status: "failed" as const,
+      error: message,
+      updatedAt: Date.now(),
+    };
+    try {
+      await persistDirectTask(updated, true);
+      upsertDirectTask(updated, false);
+    } catch (persistError) {
+      console.warn("启动失败状态写入失败：", persistError);
     }
     return;
   }
 
   const task = liveTasks.get(item.id);
-  if (task) {
-    liveTasks.set(item.id, {
-      ...task,
-      status: "failed",
-      error: message,
-      updatedAt: now,
-    });
+  if (!task) return;
+  const result = await persistNeverStartedLive(task, "failed", {
+    error: message,
+  });
+  if (!result.ok) {
+    console.warn("启动失败状态写入失败：", result.error);
   }
 }
 
@@ -1140,7 +1261,7 @@ async function startAdmitted(item: TaskQueueItem): Promise<void> {
     const next = getDefaultTaskQueue().release(item.id, {
       promote: true,
     });
-    markQueueItemFailed(item, error);
+    await markQueueItemFailed(item, error);
     void startAdmittedMaybe(next);
     throw error;
   }
@@ -1827,12 +1948,9 @@ async function controlLiveRecording(
   try {
     if (action === "pause") {
       if (local && wasNeverStarted(taskId)) {
+        const result = await persistNeverStartedLive(local, "paused");
+        if (!result.ok) return result;
         queue.release(taskId, { promote: false });
-        liveTasks.set(taskId, {
-          ...local,
-          status: "paused",
-          updatedAt: Date.now(),
-        });
         return { ok: true };
       }
 
@@ -1852,13 +1970,11 @@ async function controlLiveRecording(
 
     if (action === "stop") {
       if (local && wasNeverStarted(taskId)) {
-        queue.release(taskId, { promote: false });
-        liveTasks.set(taskId, {
-          ...local,
-          status: "stopped",
+        const result = await persistNeverStartedLive(local, "stopped", {
           stopReason: "user",
-          updatedAt: Date.now(),
         });
+        if (!result.ok) return result;
+        queue.release(taskId, { promote: false });
         return { ok: true };
       }
 
@@ -2005,13 +2121,22 @@ async function controlHlsDownload(
   tabId: number,
   priority = 0
 ): Promise<{ ok: boolean; error?: string }> {
+  void tabId;
   // Service Worker 重启后内存快照为空，这里先以 IndexedDB 为准补齐，
   // 否则恢复出的任务无法暂停 / 继续 / 取消 / 合并 / 导出。
   await hydrateDownloadTasks().catch(() => {});
 
-  const task = downloadTasks.get(taskId);
+  let task = downloadTasks.get(taskId);
+  if (!task) {
+    const record = await getTask(taskId).catch(() => undefined);
+    if (record) {
+      const segments = await getSegments(taskId).catch(() => []);
+      task = rebuildTaskSnapshot(record, segments);
+      downloadTasks.set(taskId, task);
+    }
+  }
 
-  if (!task || (Number.isInteger(tabId) && task.tabId !== tabId)) {
+  if (!task) {
     return { ok: false, error: "任务不存在" };
   }
 
@@ -2019,12 +2144,9 @@ async function controlHlsDownload(
 
   if (type === "PAUSE_HLS_DOWNLOAD") {
     if (wasNeverStarted(taskId)) {
+      const result = await persistNeverStartedHls(task, "paused");
+      if (!result.ok) return result;
       queue.release(taskId, { promote: false });
-      downloadTasks.set(taskId, {
-        ...task,
-        status: "paused",
-        updatedAt: Date.now(),
-      });
       return { ok: true };
     }
 
@@ -2045,12 +2167,9 @@ async function controlHlsDownload(
 
   if (type === "CANCEL_HLS_DOWNLOAD") {
     if (wasNeverStarted(taskId)) {
+      const result = await persistNeverStartedHls(task, "canceled");
+      if (!result.ok) return result;
       queue.release(taskId, { promote: false });
-      downloadTasks.set(taskId, {
-        ...task,
-        status: "canceled",
-        updatedAt: Date.now(),
-      });
       return { ok: true };
     }
 
@@ -2206,24 +2325,18 @@ async function controlDashDownload(
 
   if (type === "PAUSE_DASH_DOWNLOAD") {
     if (local && wasNeverStarted(taskId)) {
+      const result = await persistNeverStartedDash(local, "paused");
+      if (!result.ok) return result;
       queue.release(taskId, { promote: false });
-      dashTasks.set(taskId, {
-        ...local,
-        status: "paused",
-        updatedAt: Date.now(),
-      });
       return { ok: true };
     }
   }
 
   if (type === "CANCEL_DASH_DOWNLOAD") {
     if (local && wasNeverStarted(taskId)) {
+      const result = await persistNeverStartedDash(local, "canceled");
+      if (!result.ok) return result;
       queue.release(taskId, { promote: false });
-      dashTasks.set(taskId, {
-        ...local,
-        status: "canceled",
-        updatedAt: Date.now(),
-      });
       return { ok: true };
     }
   }
@@ -2724,8 +2837,20 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as LiveRecordingTask | undefined;
 
       if (task?.id) {
+        const current = liveTasks.get(task.id);
+        if (shouldIgnoreLateEngineUpdate(current, task.status, task.id) && current) {
+          if (current.status === "paused" || current.status === "stopped" || current.status === "failed") {
+            void persistNeverStartedLive(current, current.status, {
+              error: current.error,
+              stopReason: current.stopReason,
+            });
+          }
+          return false;
+        }
         liveTasks.set(task.id, task);
-        dispatchedTaskIds.add(task.id);
+        if (task.status !== "queued") {
+          dispatchedTaskIds.add(task.id);
+        }
         onEngineStatus("hls-live", task.id, task.status);
       }
 
@@ -3022,8 +3147,17 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as HlsDownloadTask | undefined;
 
       if (task?.id) {
+        const current = downloadTasks.get(task.id);
+        if (shouldIgnoreLateEngineUpdate(current, task.status, task.id) && current) {
+          if (current.status === "paused" || current.status === "canceled" || current.status === "failed") {
+            void persistNeverStartedHls(current, current.status);
+          }
+          return false;
+        }
         downloadTasks.set(task.id, task);
-        dispatchedTaskIds.add(task.id);
+        if (task.status !== "queued") {
+          dispatchedTaskIds.add(task.id);
+        }
         onEngineStatus("hls", task.id, task.status);
       }
 
@@ -3034,8 +3168,17 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as DashDownloadTask | undefined;
 
       if (task?.id) {
+        const current = dashTasks.get(task.id);
+        if (shouldIgnoreLateEngineUpdate(current, task.status, task.id) && current) {
+          if (current.status === "paused" || current.status === "canceled" || current.status === "failed") {
+            void persistNeverStartedDash(current, current.status);
+          }
+          return false;
+        }
         dashTasks.set(task.id, task);
-        dispatchedTaskIds.add(task.id);
+        if (task.status !== "queued") {
+          dispatchedTaskIds.add(task.id);
+        }
         onEngineStatus("dash", task.id, task.status);
       }
 

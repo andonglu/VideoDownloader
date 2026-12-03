@@ -215,14 +215,18 @@ try {
   check(
     "I0",
     "下载完成并进入可删除状态",
-    started === "clicked" &&
+    detected &&
+      started === "clicked" &&
       completed &&
       mergeClick === "clicked" &&
       autoSaved &&
       ready?.hasDelete === true &&
       ready?.hasReexport === true,
-    JSON.stringify({ started, completed, mergeClick, autoSaved, ready })
+    JSON.stringify({ detected, started, completed, mergeClick, autoSaved, ready })
   );
+  if (!detected) {
+    throw new Error("样本卡片未出现，后续删除失败验收无效");
+  }
 
   const taskId = await getTaskId(popup, FRAG);
   const ping = await hook(popup, "ping");

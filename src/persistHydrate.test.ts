@@ -11,12 +11,16 @@ vi.setConfig({ testTimeout: 20_000 });
 import type { UnifiedDownloadTask } from "./types/task";
 import {
   closeHlsStorage,
+  getDashTask,
+  getLiveTask,
+  getTask,
   listDashTasks,
   listLiveTasks,
   putDashTask,
   putLiveTask,
   putTask,
 } from "./services/hlsStorage";
+import * as hlsStorage from "./services/hlsStorage";
 import { queuedHlsStorageTask, queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import { recordFromDashTask } from "./types/dashStorage";
 import { resetDefaultTaskQueue } from "./services/taskQueue";
@@ -86,7 +90,14 @@ async function listUnified(): Promise<UnifiedDownloadTask[]> {
 
 beforeEach(async () => {
   resetDefaultTaskQueue({ vodConcurrency: 2, liveConcurrency: 2 });
-  env.chromeMock.runtime.sendMessage.mockClear();
+  env.chromeMock.runtime.sendMessage.mockReset();
+  env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+    if (message?.type === "OFFSCREEN_PING") return { ok: true };
+    if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+    if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+    if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+    return undefined;
+  });
   env.chromeMock.offscreen.createDocument.mockClear();
   await resetPersistedHydrateStateForTests();
 });
@@ -221,5 +232,258 @@ describe("DASH 与排队任务跨重启恢复", () => {
     expect((await listLiveTasks()).map((row) => row.taskId)).toContain(
       "live-wait-1"
     );
+  });
+});
+
+async function startHls(url: string, tabId = 1) {
+  return send({
+    type: "START_HLS_DOWNLOAD",
+    tabId,
+    url,
+    variantUri: null,
+  }) as Promise<{ ok?: boolean; task?: { id: string; status: string }; error?: string }>;
+}
+
+async function startDash(url: string, tabId = 1) {
+  return send({
+    type: "START_DASH_DOWNLOAD",
+    tabId,
+    url,
+  }) as Promise<{ ok?: boolean; taskId?: string; error?: string }>;
+}
+
+async function startLive(url: string, tabId = 8) {
+  return send({
+    type: "START_LIVE_RECORDING",
+    tabId,
+    url,
+    variantUri: null,
+  }) as Promise<{ ok?: boolean; task?: { id: string; status: string }; error?: string }>;
+}
+
+function startedOffscreenFor(taskId: string): string[] {
+  const types = new Set([
+    "OFFSCREEN_START_TASK",
+    "OFFSCREEN_START_DASH_TASK",
+    "OFFSCREEN_START_LIVE",
+    "OFFSCREEN_RESUME_TASK",
+    "OFFSCREEN_RESUME_DASH_TASK",
+    "OFFSCREEN_RESUME_LIVE",
+  ]);
+  return env.chromeMock.runtime.sendMessage.mock.calls
+    .map((call) => call[0] as { type?: string; taskId?: string })
+    .filter((message) => types.has(message.type ?? "") && message.taskId === taskId)
+    .map((message) => message.type ?? "");
+}
+
+describe("排队任务暂停 / 取消 / 停止后跨重启保持状态", () => {
+  it("HLS 排队后暂停，重启保持暂停且不自动开始", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    const first = await startHls("https://cdn.test/hls-hold.m3u8");
+    const second = await startHls("https://cdn.test/hls-pause.m3u8");
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.task?.status).toBe("queued");
+
+    const paused = await send({
+      type: "PAUSE_HLS_DOWNLOAD",
+      taskId: second.task?.id,
+      tabId: 1,
+    }) as { ok?: boolean; error?: string };
+    expect(paused).toEqual({ ok: true });
+    expect((await getTask(second.task!.id))?.status).toBe("paused");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.task?.id);
+    expect(item?.kind).toBe("hls");
+    expect(item?.task.status).toBe("paused");
+    expect((await getTask(second.task!.id))?.status).toBe("paused");
+    expect(startedOffscreenFor(second.task!.id)).toHaveLength(0);
+  });
+
+  it("HLS 排队后取消，重启保持取消且不自动开始", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await startHls("https://cdn.test/hls-hold-cancel.m3u8");
+    const second = await startHls("https://cdn.test/hls-cancel.m3u8");
+    expect(second.task?.status).toBe("queued");
+
+    const canceled = await send({
+      type: "CANCEL_HLS_DOWNLOAD",
+      taskId: second.task?.id,
+      tabId: 1,
+    }) as { ok?: boolean };
+    expect(canceled).toEqual({ ok: true });
+    expect((await getTask(second.task!.id))?.status).toBe("canceled");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.task?.id);
+    expect(item?.kind).toBe("hls");
+    expect(item?.task.status).toBe("canceled");
+    expect((await getTask(second.task!.id))?.status).toBe("canceled");
+    expect(startedOffscreenFor(second.task!.id)).toHaveLength(0);
+  });
+
+  it("DASH 排队后暂停，重启保持暂停且不自动开始", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    const first = await startDash("https://cdn.test/dash-hold.mpd");
+    const second = await startDash("https://cdn.test/dash-pause.mpd");
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+
+    const queued = await getDashTask(second.taskId!);
+    expect(queued?.status).toBe("queued");
+
+    const paused = await send({
+      type: "PAUSE_DASH_DOWNLOAD",
+      taskId: second.taskId,
+    }) as { ok?: boolean };
+    expect(paused).toEqual({ ok: true });
+    expect((await getDashTask(second.taskId!))?.status).toBe("paused");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.taskId);
+    expect(item?.kind).toBe("dash");
+    expect(item?.task.status).toBe("paused");
+    expect((await getDashTask(second.taskId!))?.status).toBe("paused");
+    expect(startedOffscreenFor(second.taskId!)).toHaveLength(0);
+  });
+
+  it("DASH 排队后取消，重启保持取消且不自动开始", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await startDash("https://cdn.test/dash-hold-cancel.mpd");
+    const second = await startDash("https://cdn.test/dash-cancel.mpd");
+    expect((await getDashTask(second.taskId!))?.status).toBe("queued");
+
+    const canceled = await send({
+      type: "CANCEL_DASH_DOWNLOAD",
+      taskId: second.taskId,
+    }) as { ok?: boolean };
+    expect(canceled).toEqual({ ok: true });
+    expect((await getDashTask(second.taskId!))?.status).toBe("canceled");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.taskId);
+    expect(item?.kind).toBe("dash");
+    expect(item?.task.status).toBe("canceled");
+    expect((await getDashTask(second.taskId!))?.status).toBe("canceled");
+    expect(startedOffscreenFor(second.taskId!)).toHaveLength(0);
+  });
+
+  it("Live 排队后暂停，重启保持暂停且不自动开始", async () => {
+    resetDefaultTaskQueue({ liveConcurrency: 1 });
+    const first = await startLive("https://cdn.test/live-hold.m3u8");
+    const second = await startLive("https://cdn.test/live-pause.m3u8");
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.task?.status).toBe("queued");
+
+    const paused = await send({
+      type: "PAUSE_LIVE_RECORDING",
+      taskId: second.task?.id,
+    }) as { ok?: boolean };
+    expect(paused).toEqual({ ok: true });
+    expect((await getLiveTask(second.task!.id))?.status).toBe("paused");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.task?.id);
+    expect(item?.kind).toBe("hls-live");
+    expect(item?.task.status).toBe("paused");
+    expect((await getLiveTask(second.task!.id))?.status).toBe("paused");
+    expect(startedOffscreenFor(second.task!.id)).toHaveLength(0);
+  });
+
+  it("Live 排队后停止，重启保持停止且不自动开始", async () => {
+    resetDefaultTaskQueue({ liveConcurrency: 1 });
+    await startLive("https://cdn.test/live-hold-stop.m3u8");
+    const second = await startLive("https://cdn.test/live-stop.m3u8");
+    expect(second.task?.status).toBe("queued");
+
+    const stopped = await send({
+      type: "STOP_LIVE_RECORDING",
+      taskId: second.task?.id,
+    }) as { ok?: boolean };
+    expect(stopped).toEqual({ ok: true });
+    expect((await getLiveTask(second.task!.id))?.status).toBe("stopped");
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.task?.id);
+    expect(item?.kind).toBe("hls-live");
+    expect(item?.task.status).toBe("stopped");
+    expect((await getLiveTask(second.task!.id))?.status).toBe("stopped");
+    expect(startedOffscreenFor(second.task!.id)).toHaveLength(0);
+  });
+
+  it("队列已分配但派发失败时写入 failed，重启后不会再启动", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      if (message?.type === "OFFSCREEN_START_TASK") {
+        throw new Error("offscreen dispatch failed");
+      }
+      return undefined;
+    });
+
+    const started = await startHls("https://cdn.test/hls-dispatch-fail.m3u8");
+    expect(started.ok).toBe(false);
+
+    const rows = await hlsStorage.listTasks();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("failed");
+    const taskId = rows[0]!.taskId;
+
+    env.chromeMock.runtime.sendMessage.mockClear();
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message: { type?: string }) => {
+      if (message?.type === "OFFSCREEN_PING") return { ok: true };
+      if (message?.type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_GET_LIVE_TASKS") return { tasks: [] };
+      if (message?.type === "OFFSCREEN_SYNC_TASKS") return { ok: true };
+      return undefined;
+    });
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+
+    const item = (await listUnified()).find((entry) => entry.task.id === taskId);
+    expect(item?.kind).toBe("hls");
+    expect(item?.task.status).toBe("failed");
+    expect((await getTask(taskId))?.status).toBe("failed");
+    expect(startedOffscreenFor(taskId)).toHaveLength(0);
+  });
+
+  it("排队暂停写入 IndexedDB 失败时返回失败，内存与数据库仍为 queued", async () => {
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await startHls("https://cdn.test/hls-hold-persist-fail.m3u8");
+    const second = await startHls("https://cdn.test/hls-persist-fail.m3u8");
+    expect(second.task?.status).toBe("queued");
+
+    const spy = vi.spyOn(hlsStorage, "putTask").mockRejectedValueOnce(
+      new Error("idb write failed")
+    );
+    const paused = await send({
+      type: "PAUSE_HLS_DOWNLOAD",
+      taskId: second.task?.id,
+      tabId: 1,
+    }) as { ok?: boolean; error?: string };
+    spy.mockRestore();
+
+    expect(paused.ok).toBe(false);
+    expect(String(paused.error ?? "")).toContain("idb write failed");
+    expect((await getTask(second.task!.id))?.status).toBe("queued");
+
+    const item = (await listUnified()).find((entry) => entry.task.id === second.task?.id);
+    expect(item?.task.status).toBe("queued");
   });
 });

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>V0.3.3-H 排队暂停取消跨重启</title>
+</head>
+<body>
+  <h2>排队任务暂停 / 取消后重启不应自动开始</h2>
+  <pre id="result">加载中…</pre>
+  <script>
+    const urls = [
+      "/e2e/queue-persist/blocker-a/index.m3u8",
+      "/e2e/queue-persist/blocker-b/index.m3u8",
+      "/e2e/queue-persist/target-pause/index.m3u8",
+      "/e2e/queue-persist/target-cancel/index.m3u8",
+    ];
+    Promise.all(urls.map((url) => fetch(url).then((r) => r.text())))
+      .then((texts) => {
+        document.getElementById("result").textContent = texts.join("\n---\n");
+      })
+      .catch((err) => {
+        document.getElementById("result").textContent = String(err);
+      });
+  </script>
+</body>
+</html>
