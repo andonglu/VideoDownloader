@@ -18,6 +18,7 @@ import {
 import type { DashDownloadTask } from "../types/dash";
 import type { HlsDownloadTask } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
+import type { DirectDownloadTask } from "../types/task";
 
 export function engineKindLabel(kind: DownloadEngineKind): string {
   switch (kind) {
@@ -62,6 +63,12 @@ export function wrapLiveTask(task: LiveRecordingTask): UnifiedDownloadTask {
   return { kind: "hls-live", task };
 }
 
+export function wrapDirectTask(
+  task: DirectDownloadTask
+): UnifiedDownloadTask {
+  return { kind: "direct", task };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object";
 }
@@ -71,13 +78,13 @@ function hasTaskIdentity(value: unknown): value is { id: string } {
 }
 
 /**
- * 校验 Background 返回的判别联合条目。Direct 与脏记录一律丢弃。
+ * 校验 Background 返回的判别联合条目。脏记录丢弃，Direct 现在会保留。
  */
 export function asUnifiedTask(value: unknown): UnifiedDownloadTask | null {
   if (!isRecord(value)) return null;
 
   const kind = value.kind;
-  if (!isDownloadEngineKind(kind) || kind === "direct") return null;
+  if (!isDownloadEngineKind(kind)) return null;
   if (!hasTaskIdentity(value.task)) return null;
 
   if (kind === "hls") {
@@ -86,6 +93,10 @@ export function asUnifiedTask(value: unknown): UnifiedDownloadTask | null {
 
   if (kind === "dash") {
     return { kind, task: value.task as DashDownloadTask };
+  }
+
+  if (kind === "direct") {
+    return { kind, task: value.task as DirectDownloadTask };
   }
 
   return { kind: "hls-live", task: value.task as LiveRecordingTask };
@@ -134,7 +145,7 @@ export function upsertUnifiedTask(
 }
 
 const HEADLINE: Record<
-  Exclude<DownloadEngineKind, "direct">,
+  DownloadEngineKind,
   Record<TaskListPhase, string>
 > = {
   hls: {
@@ -167,6 +178,16 @@ const HEADLINE: Record<
     merging: "正在合并",
     exporting: "正在保存",
   },
+  direct: {
+    queued: "准备下载",
+    running: "下载中",
+    paused: "已暂停",
+    completed: "下载完成",
+    failed: "下载失败",
+    canceled: "已取消",
+    merging: "正在合并",
+    exporting: "正在保存",
+  },
 };
 
 /**
@@ -174,17 +195,6 @@ const HEADLINE: Record<
  * 详细进度仍由各引擎原有状态组件负责。
  */
 export function unifiedStatusHeadline(item: UnifiedDownloadTask): string {
-  if (item.kind === "direct") {
-    const phase = toTaskListPhase(item);
-    if (phase === "running") return "下载中";
-    if (phase === "queued") return "准备下载";
-    if (phase === "paused") return "已暂停";
-    if (phase === "completed") return "下载完成";
-    if (phase === "failed") return "下载失败";
-    if (phase === "canceled") return "已取消";
-    return "下载中";
-  }
-
   return HEADLINE[item.kind][toTaskListPhase(item)];
 }
 

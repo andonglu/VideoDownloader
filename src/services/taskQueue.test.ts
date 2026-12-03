@@ -215,3 +215,24 @@ describe("resetDefaultTaskQueue", () => {
     expect(restored.size("vod").running).toBe(0);
   });
 });
+
+describe("Direct 占用点播槽", () => {
+  it("Direct 与 HLS / DASH 共享点播上限，不占用直播槽", () => {
+    const queue = new TaskQueue({ vodConcurrency: 2, liveConcurrency: 1 });
+    const hls = queue.request(req("hls-1", "hls"));
+    const dash = queue.request(req("dash-1", "dash"));
+    const direct = queue.request(req("file-1", "direct"));
+    const live = queue.request(req("live-1", "hls-live"));
+
+    expect(hls.admitted).toBe(true);
+    expect(dash.admitted).toBe(true);
+    expect(direct.queued).toBe(true);
+    expect(direct.item.pool).toBe("vod");
+    expect(live.admitted).toBe(true);
+    expect(queue.size("vod")).toEqual({ running: 2, waiting: 1, cap: 2 });
+    expect(queue.size("live")).toEqual({ running: 1, waiting: 0, cap: 1 });
+
+    expect(queue.release("hls-1")?.id).toBe("file-1");
+    expect(queue.isRunning("file-1")).toBe(true);
+  });
+});

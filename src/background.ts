@@ -7,7 +7,20 @@ import {
 
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
-import { loadRecoverableTasks } from "./services/hlsStorage";
+import {
+  deleteDirectTask,
+  listDirectTasks,
+  loadRecoverableTasks,
+  putDirectTask,
+} from "./services/hlsStorage";
+import {
+  applyChromeItemToTask,
+  isDirectFreeStatus,
+} from "./services/directChrome";
+import {
+  directTaskFromRecord,
+  recordFromDirectTask,
+} from "./types/directStorage";
 import {
   normalizeStatus,
   rebuildTaskSnapshot,
@@ -28,6 +41,7 @@ import {
   type TaskQueueItem,
 } from "./services/taskQueue";
 import type {
+  DirectDownloadTask,
   DownloadEngineKind,
   UnifiedDownloadTask,
 } from "./types/task";
@@ -43,6 +57,9 @@ const liveTasks = new Map<string, LiveRecordingTask>();
 
 // DASH 任务内存快照，含尚未交给 Offscreen 的排队占位
 const dashTasks = new Map<string, DashDownloadTask>();
+
+// Direct 文件下载任务（chrome.downloads + 扩展历史）
+const directTasks = new Map<string, DirectDownloadTask>();
 
 // Offscreen Document 路径
 const OFFSCREEN_PATH = "offscreen.html";
@@ -762,6 +779,10 @@ async function hydrateDownloadTasks(): Promise<void> {
     void chrome.runtime
       .sendMessage({ type: "OFFSCREEN_SYNC_TASKS" })
       .catch(() => {});
+
+    await hydrateDirectTasks().catch((error) => {
+      console.warn("Direct 任务恢复失败：", error);
+    });
   })().finally(() => {
     hydrating = null;
   });
@@ -800,7 +821,7 @@ function emptyDashProgress(): DashDownloadTask["video"] {
 }
 
 function onEngineStatus(
-  engine: "hls" | "dash" | "hls-live",
+  engine: "hls" | "dash" | "hls-live" | "direct",
   taskId: string,
   status: string
 ): void {
@@ -852,6 +873,22 @@ function markQueueItemFailed(
     return;
   }
 
+  if (item.engine === "direct") {
+    const direct = directTasks.get(item.id);
+    if (direct) {
+      upsertDirectTask(
+        {
+          ...direct,
+          status: "failed",
+          error: message,
+          updatedAt: now,
+        },
+        true
+      );
+    }
+    return;
+  }
+
   const task = liveTasks.get(item.id);
   if (task) {
     liveTasks.set(item.id, {
@@ -864,7 +901,9 @@ function markQueueItemFailed(
 }
 
 async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
-  await ensureOffscreenDocument();
+  if (item.engine !== "direct") {
+    await ensureOffscreenDocument();
+  }
 
   if (item.engine === "hls") {
     if (item.mode === "resume") {
@@ -896,6 +935,25 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         videoRepresentationId: item.videoRepresentationId ?? null,
         audioRepresentationId: item.audioRepresentationId ?? null,
       });
+    }
+  } else if (item.engine === "direct") {
+    const current = directTasks.get(item.id);
+    if (
+      item.mode === "resume" &&
+      current &&
+      typeof current.chromeDownloadId === "number"
+    ) {
+      await chrome.downloads.resume(current.chromeDownloadId);
+      upsertDirectTask(
+        {
+          ...current,
+          status: "downloading",
+          updatedAt: Date.now(),
+        },
+        true
+      );
+    } else {
+      await startDirectChromeDownload(item);
     }
   } else if (item.mode === "resume") {
     await chrome.runtime.sendMessage({
@@ -1034,6 +1092,390 @@ function clearLiveForSource(tabId: number, sourceUrl: string): void {
 /**
  * 启动一个 HLS 分片下载任务，并在获得点播槽后转交给 Offscreen。
  */
+
+function broadcastDirectTask(task: DirectDownloadTask): void {
+  void chrome.runtime
+    .sendMessage({
+      type: "DIRECT_DOWNLOAD_UPDATED",
+      task,
+    })
+    .catch(() => {});
+}
+
+const chromeDownloadIndex = new Map<number, string>();
+
+let lastDirectPersistAt = new Map<string, number>();
+
+async function persistDirectTask(
+  task: DirectDownloadTask,
+  force = false
+): Promise<void> {
+  const now = Date.now();
+  const last = lastDirectPersistAt.get(task.id) ?? 0;
+  const statusChanged = force || isDirectFreeStatus(task.status) || task.status === "queued";
+  if (!statusChanged && now - last < 1000) return;
+  lastDirectPersistAt.set(task.id, now);
+  await putDirectTask(recordFromDirectTask(task));
+}
+
+function rememberChromeId(task: DirectDownloadTask): void {
+  if (typeof task.chromeDownloadId === "number") {
+    chromeDownloadIndex.set(task.chromeDownloadId, task.id);
+  }
+}
+
+function findDirectByChromeId(
+  downloadId: number
+): DirectDownloadTask | undefined {
+  const taskId = chromeDownloadIndex.get(downloadId);
+  if (taskId) {
+    const task = directTasks.get(taskId);
+    if (task) return task;
+  }
+
+  for (const task of directTasks.values()) {
+    if (task.chromeDownloadId === downloadId) return task;
+  }
+
+  return undefined;
+}
+
+function upsertDirectTask(task: DirectDownloadTask, persist = true): void {
+  directTasks.set(task.id, task);
+  rememberChromeId(task);
+  broadcastDirectTask(task);
+  if (persist) {
+    void persistDirectTask(task).catch((error) => {
+      console.warn("Direct 任务持久化失败：", error);
+    });
+  }
+}
+
+async function startDirectChromeDownload(
+  item: TaskQueueItem
+): Promise<void> {
+  const task = directTasks.get(item.id);
+  if (!task) {
+    throw new Error("任务不存在");
+  }
+
+  const leaf =
+    task.filename && task.filename.includes(".")
+      ? task.filename
+      : fileNameFromUrl(task.sourceUrl, "file");
+
+  const downloadId = await chrome.downloads.download({
+    url: task.sourceUrl,
+    filename: `VideoDownloader/${leaf}`,
+    saveAs: false,
+    conflictAction: "uniquify",
+  });
+
+  const updated: DirectDownloadTask = {
+    ...task,
+    chromeDownloadId: downloadId,
+    filename: leaf,
+    status: "downloading",
+    updatedAt: Date.now(),
+  };
+  upsertDirectTask(updated, true);
+  await persistDirectTask(updated, true);
+}
+
+export async function resetDirectDownloadStateForTests(): Promise<void> {
+  const queue = getDefaultTaskQueue();
+  for (const task of [...directTasks.values()]) {
+    queue.release(task.id, { promote: false });
+    if (typeof task.chromeDownloadId === "number") {
+      chromeDownloadIndex.delete(task.chromeDownloadId);
+    }
+    dispatchedTaskIds.delete(task.id);
+    taskStartPayloads.delete(task.id);
+  }
+  directTasks.clear();
+  lastDirectPersistAt.clear();
+
+  const leftovers = await listDirectTasks().catch(() => []);
+  for (const record of leftovers) {
+    await deleteDirectTask(record.taskId).catch(() => {});
+  }
+}
+
+async function hydrateDirectTasks(): Promise<void> {
+  const records = await listDirectTasks();
+  const queue = getDefaultTaskQueue();
+
+  for (const record of records) {
+    let task = directTaskFromRecord(record);
+    const existing = directTasks.get(task.id);
+
+    if (existing && existing.updatedAt >= task.updatedAt) {
+      task = existing;
+    } else {
+      directTasks.set(task.id, task);
+      rememberChromeId(task);
+    }
+
+    if (typeof task.chromeDownloadId === "number") {
+      const items = await chrome.downloads.search({
+        id: task.chromeDownloadId,
+      });
+      const item = items[0];
+
+      if (item) {
+        const updated = applyChromeItemToTask(task, item);
+        upsertDirectTask(updated, true);
+        await persistDirectTask(updated, true);
+
+        if (updated.status === "downloading") {
+          const decision = queue.request({
+            id: updated.id,
+            pool: "vod",
+            engine: "direct",
+            mode: "resume",
+            tabId: updated.tabId,
+            sourceUrl: updated.sourceUrl,
+          });
+          if (decision.admitted) {
+            dispatchedTaskIds.add(updated.id);
+          }
+        }
+        continue;
+      }
+
+      if (
+        updatedOrCurrentIsActive(task)
+      ) {
+        const failed: DirectDownloadTask = {
+          ...task,
+          status: "failed",
+          error: "下载记录已丢失",
+          updatedAt: Date.now(),
+        };
+        upsertDirectTask(failed, true);
+        await persistDirectTask(failed, true);
+      }
+      continue;
+    }
+
+    if (task.status === "queued" || task.status === "downloading") {
+      const queued: DirectDownloadTask = {
+        ...task,
+        status: "queued",
+        updatedAt: Date.now(),
+      };
+      upsertDirectTask(queued, true);
+      rememberStartPayload({
+        id: queued.id,
+        pool: "vod",
+        engine: "direct",
+        mode: "start",
+        tabId: queued.tabId,
+        sourceUrl: queued.sourceUrl,
+        priority: 0,
+        enqueuedAt: queued.startedAt,
+      });
+      const decision = queue.request({
+        id: queued.id,
+        pool: "vod",
+        engine: "direct",
+        mode: "start",
+        tabId: queued.tabId,
+        sourceUrl: queued.sourceUrl,
+      });
+      if (decision.admitted) {
+        await startAdmittedMaybe(decision.item);
+      }
+    }
+  }
+}
+
+function updatedOrCurrentIsActive(task: DirectDownloadTask): boolean {
+  return task.status === "queued" || task.status === "downloading" || task.status === "paused";
+}
+
+function createDirectTaskId(now = Date.now()): string {
+  return `file-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function startDirectDownload(
+  tabId: number,
+  sourceUrl: string,
+  kind: "file" | "unknown" | "hls" | "dash" = "file"
+): Promise<DirectDownloadTask> {
+  await hydrateDirectTasks().catch(() => {});
+
+  const now = Date.now();
+  const filename = fileNameFromUrl(sourceUrl, kind);
+  const task: DirectDownloadTask = {
+    id: createDirectTaskId(now),
+    tabId,
+    sourceUrl,
+    status: "queued",
+    bytes: 0,
+    filename,
+    startedAt: now,
+    updatedAt: now,
+  };
+
+  upsertDirectTask(task, true);
+  await persistDirectTask(task, true);
+
+  const request = {
+    id: task.id,
+    pool: "vod" as const,
+    engine: "direct" as const,
+    mode: "start" as const,
+    tabId,
+    sourceUrl,
+    priority: 0,
+  };
+  rememberStartPayload({
+    ...request,
+    priority: 0,
+    enqueuedAt: now,
+  });
+
+  const decision = getDefaultTaskQueue().request(request);
+  if (decision.admitted) {
+    await startAdmitted(decision.item);
+    return directTasks.get(task.id) ?? task;
+  }
+
+  return directTasks.get(task.id) ?? task;
+}
+
+async function controlDirectDownload(
+  type: string,
+  taskId: string
+): Promise<{ ok: boolean; error?: string }> {
+  await hydrateDirectTasks().catch(() => {});
+  const task = directTasks.get(taskId);
+  if (!task) return { ok: false, error: "任务不存在" };
+
+  const queue = getDefaultTaskQueue();
+
+  if (type === "CANCEL_DIRECT_DOWNLOAD") {
+    if (typeof task.chromeDownloadId === "number") {
+      try {
+        await chrome.downloads.cancel(task.chromeDownloadId);
+      } catch {
+        // 浏览器记录可能已不在，下面仍把扩展任务标为取消
+      }
+    } else {
+      const next = queue.release(taskId, { promote: true });
+      void startAdmittedMaybe(next);
+    }
+    const updated: DirectDownloadTask = {
+      ...task,
+      status: "canceled",
+      error: undefined,
+      updatedAt: Date.now(),
+    };
+    upsertDirectTask(updated, true);
+    await persistDirectTask(updated, true);
+    onEngineStatus("direct", taskId, "canceled");
+    return { ok: true };
+  }
+
+  if (type === "PAUSE_DIRECT_DOWNLOAD") {
+    if (task.status === "queued" && typeof task.chromeDownloadId !== "number") {
+      return { ok: false, error: "排队中的任务请取消，或等待开始后再暂停" };
+    }
+    if (typeof task.chromeDownloadId !== "number") {
+      return { ok: false, error: "当前状态无法暂停" };
+    }
+    try {
+      await chrome.downloads.pause(task.chromeDownloadId);
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
+    const updated: DirectDownloadTask = {
+      ...task,
+      status: "paused",
+      updatedAt: Date.now(),
+    };
+    upsertDirectTask(updated, true);
+    await persistDirectTask(updated, true);
+    onEngineStatus("direct", taskId, "paused");
+    return { ok: true };
+  }
+
+  if (type === "RESUME_DIRECT_DOWNLOAD") {
+    if (task.status !== "paused") {
+      return { ok: false, error: "当前状态无法继续" };
+    }
+    if (typeof task.chromeDownloadId !== "number") {
+      return { ok: false, error: "当前状态无法继续" };
+    }
+
+    const request = {
+      id: task.id,
+      pool: "vod" as const,
+      engine: "direct" as const,
+      mode: "resume" as const,
+      tabId: task.tabId,
+      sourceUrl: task.sourceUrl,
+      priority: 0,
+    };
+    const decision = queue.request(request);
+    if (!decision.admitted) {
+      const queued: DirectDownloadTask = {
+        ...task,
+        status: "queued",
+        updatedAt: Date.now(),
+      };
+      upsertDirectTask(queued, true);
+      await persistDirectTask(queued, true);
+      return { ok: true };
+    }
+
+    try {
+      await chrome.downloads.resume(task.chromeDownloadId);
+    } catch (error) {
+      const next = queue.release(taskId, { promote: true });
+      void startAdmittedMaybe(next);
+      return { ok: false, error: String(error) };
+    }
+
+    const updated: DirectDownloadTask = {
+      ...task,
+      status: "downloading",
+      updatedAt: Date.now(),
+    };
+    upsertDirectTask(updated, true);
+    await persistDirectTask(updated, true);
+    dispatchedTaskIds.add(taskId);
+    return { ok: true };
+  }
+
+  return { ok: false, error: "未知操作" };
+}
+
+async function onChromeDownloadChanged(
+  delta: chrome.downloads.DownloadDelta
+): Promise<void> {
+  const current = findDirectByChromeId(delta.id);
+  if (!current) return;
+
+  let item: chrome.downloads.DownloadItem | undefined;
+  try {
+    const items = await chrome.downloads.search({ id: delta.id });
+    item = items[0];
+  } catch {
+    return;
+  }
+  if (!item) return;
+
+  const updated = applyChromeItemToTask(current, item);
+  upsertDirectTask(updated, true);
+  await persistDirectTask(
+    updated,
+    updated.status !== current.status || isDirectFreeStatus(updated.status)
+  );
+  onEngineStatus("direct", updated.id, updated.status);
+}
+
 async function startHlsDownload(
   tabId: number,
   sourceUrl: string,
@@ -1700,9 +2142,9 @@ async function getDashTasks(): Promise<DashDownloadTask[]> {
 }
 
 
-type HistoryDeleteKind = "hls" | "dash" | "live";
+type HistoryDeleteKind = "hls" | "dash" | "live" | "direct";
 
-const DELETE_OFFSCREEN: Record<HistoryDeleteKind, string> = {
+const DELETE_OFFSCREEN: Record<Exclude<HistoryDeleteKind, "direct">, string> = {
   hls: "OFFSCREEN_DELETE_TASK",
   live: "OFFSCREEN_DELETE_LIVE_TASK",
   dash: "OFFSCREEN_DELETE_DASH_TASK",
@@ -1735,6 +2177,18 @@ async function lookupUnifiedForDelete(
       hls: [task],
       live: [],
       dash: [],
+    })[0];
+  }
+
+  if (kind === "direct") {
+    await hydrateDirectTasks().catch(() => {});
+    const task = directTasks.get(taskId);
+    if (!task) return undefined;
+    return collectUnifiedTasks({
+      hls: [],
+      live: [],
+      dash: [],
+      direct: [task],
     })[0];
   }
 
@@ -1783,6 +2237,26 @@ async function deleteHistoryTask(
 
   if (!canDeleteUnifiedTask(item)) {
     return { ok: false, error: "进行中的任务不能删除" };
+  }
+
+  if (kind === "direct") {
+    try {
+      await deleteDirectTask(taskId);
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
+
+    const current = directTasks.get(taskId);
+    getDefaultTaskQueue().release(taskId, { promote: false });
+    directTasks.delete(taskId);
+    lastDirectPersistAt.delete(taskId);
+    if (typeof current?.chromeDownloadId === "number") {
+      chromeDownloadIndex.delete(current.chromeDownloadId);
+    }
+    dispatchedTaskIds.delete(taskId);
+    taskStartPayloads.delete(taskId);
+    broadcastTaskDeleted(kind, taskId, item.task.sourceUrl);
+    return { ok: true };
   }
 
   await ensureOffscreenDocument();
@@ -2074,14 +2548,17 @@ chrome.runtime.onMessage.addListener(
     if (
       message?.type === "DELETE_HLS_DOWNLOAD" ||
       message?.type === "DELETE_LIVE_RECORDING" ||
-      message?.type === "DELETE_DASH_DOWNLOAD"
+      message?.type === "DELETE_DASH_DOWNLOAD" ||
+      message?.type === "DELETE_DIRECT_DOWNLOAD"
     ) {
       const kind =
         message.type === "DELETE_LIVE_RECORDING"
           ? "live"
           : message.type === "DELETE_DASH_DOWNLOAD"
             ? "dash"
-            : "hls";
+            : message.type === "DELETE_DIRECT_DOWNLOAD"
+              ? "direct"
+              : "hls";
 
       deleteHistoryTask(kind, String(message.taskId ?? ""))
         .then(sendResponse)
@@ -2315,7 +2792,10 @@ chrome.runtime.onMessage.addListener(
           ]);
 
           sendResponse({
-            tasks: collectUnifiedTasks({ hls, live, dash }, options),
+            tasks: collectUnifiedTasks(
+              { hls, live, dash, direct: [...directTasks.values()] },
+              options
+            ),
           });
         })
         .catch(() => {
@@ -2325,6 +2805,7 @@ chrome.runtime.onMessage.addListener(
                 hls: [...downloadTasks.values()],
                 live: [...liveTasks.values()],
                 dash: [],
+                direct: [...directTasks.values()],
               },
               options
             ),
@@ -2359,7 +2840,23 @@ chrome.runtime.onMessage.addListener(
       return false;
     }
 
-    // 下载视频
+    if (
+      message?.type === "PAUSE_DIRECT_DOWNLOAD" ||
+      message?.type === "RESUME_DIRECT_DOWNLOAD" ||
+      message?.type === "CANCEL_DIRECT_DOWNLOAD"
+    ) {
+      controlDirectDownload(
+        String(message.type),
+        String(message.taskId ?? "")
+      )
+        .then(sendResponse)
+        .catch((error) =>
+          sendResponse({ ok: false, error: String(error) })
+        );
+      return true;
+    }
+
+    // 下载视频（普通文件走 chrome.downloads，并进入统一列表与点播队列）
     if (message?.type === "DOWNLOAD_VIDEO") {
       const url = String(message.url ?? "");
       const kind = message.kind;
@@ -2382,16 +2879,17 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
 
-      chrome.downloads.download({
-        url,
-        filename: `VideoDownloader/${fileNameFromUrl(url, kind)}`,
-        saveAs: false,
-        conflictAction: "uniquify",
-      })
-        .then((downloadId) => {
+      const tabId = Number.isInteger(Number(message.tabId))
+        ? Number(message.tabId)
+        : sender.tab?.id ?? -1;
+
+      startDirectDownload(tabId, url, kind)
+        .then((task) => {
           sendResponse({
             ok: true,
-            downloadId,
+            taskId: task.id,
+            downloadId: task.chromeDownloadId,
+            queued: task.status === "queued",
           });
         })
         .catch((err: unknown) => {
@@ -2407,6 +2905,10 @@ chrome.runtime.onMessage.addListener(
     return false;
   }
 );
+
+chrome.downloads.onChanged.addListener((delta) => {
+  void onChromeDownloadChanged(delta);
+});
 
 // 标签页关闭时清理该标签页的检测缓存
 chrome.tabs.onRemoved.addListener((tabId) => {

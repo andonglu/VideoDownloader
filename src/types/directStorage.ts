@@ -1,0 +1,57 @@
+/**
+ * Direct 任务的 IndexedDB 记录。
+ *
+ * 与 HLS `tasks`、Live `liveTasks` 分开存放，避免点播恢复流程
+ * 把普通文件记录当成播放列表任务解析。
+ */
+import type { DirectDownloadTask } from "./task";
+
+export interface StoredDirectTask {
+  taskId: string;
+  tabId: number;
+  sourceUrl: string;
+  status: DirectDownloadTask["status"];
+  bytes: number;
+  totalBytes?: number;
+  chromeDownloadId?: number;
+  filename?: string;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export function directTaskFromRecord(
+  record: StoredDirectTask
+): DirectDownloadTask {
+  return {
+    id: record.taskId,
+    tabId: record.tabId,
+    sourceUrl: record.sourceUrl,
+    status: record.status,
+    bytes: record.bytes,
+    totalBytes: record.totalBytes,
+    chromeDownloadId: record.chromeDownloadId,
+    filename: record.filename,
+    error: record.error,
+    startedAt: record.startedAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+export function recordFromDirectTask(
+  task: DirectDownloadTask
+): StoredDirectTask {
+  return {
+    taskId: task.id,
+    tabId: task.tabId,
+    sourceUrl: task.sourceUrl,
+    status: task.status,
+    bytes: task.bytes,
+    totalBytes: task.totalBytes,
+    chromeDownloadId: task.chromeDownloadId,
+    filename: task.filename,
+    error: task.error,
+    startedAt: task.startedAt,
+    updatedAt: task.updatedAt,
+  };
+}

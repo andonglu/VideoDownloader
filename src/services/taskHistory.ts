@@ -2,7 +2,7 @@
  * 终态历史任务的删除 / 重新导出判定。
  *
  * 只根据已有任务状态判断，不打开 IndexedDB，也不改各引擎控制流。
- * Direct 不进入扩展历史，因此一律不可删除、不可重新导出。
+ * Direct 没有合并步骤，因此不可重新导出；终态后可以按任务 ID 删除。
  */
 import {
   toTaskListPhase,
@@ -28,7 +28,6 @@ export function isTerminalHistoryPhase(
 export function canDeleteUnifiedTask(
   item: UnifiedDownloadTask
 ): boolean {
-  if (item.kind === "direct") return false;
   return isTerminalHistoryPhase(item);
 }
 

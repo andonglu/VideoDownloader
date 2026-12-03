@@ -1,15 +1,14 @@
 /**
  * 统一下载任务视图。
  *
- * 这是一层只读包装：用判别联合挂上已经存在的 HLS / DASH / Live 任务对象，
- * 不复制字段，也不改变各引擎的存储与控制协议。阶段 A 只提供模型与读取，
- * 不改 Popup，不计算速度 / ETA。
+ * 这是一层只读包装：用判别联合挂上已经存在的 HLS / DASH / Live / Direct
+ * 任务对象，不复制字段，也不把四种引擎的存储合并成一份。
  */
 import type { DashDownloadTask } from "./dash";
 import type { HlsDownloadTask } from "./download";
 import type { LiveRecordingTask } from "./live";
 
-/** 下载引擎种类。direct 仅为类型预留，阶段 A 不进入统一列表。 */
+/** 下载引擎种类。 */
 export type DownloadEngineKind =
   | "direct"
   | "hls"
@@ -26,11 +25,11 @@ export const DOWNLOAD_ENGINE_KINDS = [
 /**
  * 普通文件下载的规划类型。
  *
- * 今天 Direct 只走 `chrome.downloads`，扩展内没有任务对象。
- * 本接口先占位，阶段 A 不写入、不持久化、不出现在 `GET_ALL_UNIFIED_TASKS`。
+ * 普通文件仍由 `chrome.downloads` 传输，但任务会进入统一列表与点播队列，
+ * 并写入独立的 `directTasks` 存储。
  */
 export interface DirectDownloadTask {
-  /** 建议将来使用 `file-${chromeDownloadId}`，或暂用 downloadId 字符串 */
+  /** `file-` 前缀的扩展任务 ID，与 `chromeDownloadId` 分开 */
   id: string;
 
   tabId: number;
@@ -40,6 +39,7 @@ export interface DirectDownloadTask {
   status:
     | "queued"
     | "downloading"
+    | "paused"
     | "completed"
     | "failed"
     | "canceled";
@@ -113,7 +113,7 @@ export interface GetAllUnifiedTasksMessage {
   /** 缺省不过滤。现有 GET_DOWNLOAD_TASKS 的 tab 过滤在此变为显式选项。 */
   tabId?: number;
 
-  /** 缺省全部引擎。本阶段即使传入 "direct" 也不会得到条目。 */
+  /** 缺省全部引擎，含 Direct。 */
   kinds?: DownloadEngineKind[];
 }
 
@@ -204,6 +204,8 @@ export function toTaskListPhase(
         return "queued";
       case "downloading":
         return "running";
+      case "paused":
+        return "paused";
       case "completed":
         return "completed";
       case "failed":

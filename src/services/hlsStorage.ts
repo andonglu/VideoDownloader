@@ -11,6 +11,7 @@ import type {
   StoredHlsSegment,
 } from "../types/download";
 import type { StoredLiveTask } from "../types/liveStorage";
+import type { StoredDirectTask } from "../types/directStorage";
 
 const DB_NAME = "video-downloader-hls";
 
@@ -24,10 +25,14 @@ const DB_NAME = "video-downloader-hls";
  * v2 → v3（V0.3.2-D）：新增 `liveTasks` store 存放直播录制任务。
  * 与 HLS VOD 任务分开，避免恢复流程按 VOD 语义解析直播记录。
  * 已有 store 与数据不动。
+ *
+ * v3 → v4：新增 `directTasks` store 存放普通文件下载任务。
+ * 不混入 `tasks`，以免 VOD 恢复把文件记录当成播放列表解析。
  */
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const TASK_STORE = "tasks";
 const LIVE_TASK_STORE = "liveTasks";
+const DIRECT_TASK_STORE = "directTasks";
 const SEGMENT_STORE = "segments";
 const TASK_ID_INDEX = "taskId";
 
@@ -50,6 +55,12 @@ function openDatabase(): Promise<IDBDatabase> {
 
       if (!db.objectStoreNames.contains(LIVE_TASK_STORE)) {
         db.createObjectStore(LIVE_TASK_STORE, {
+          keyPath: "taskId",
+        });
+      }
+
+      if (!db.objectStoreNames.contains(DIRECT_TASK_STORE)) {
+        db.createObjectStore(DIRECT_TASK_STORE, {
           keyPath: "taskId",
         });
       }
@@ -345,6 +356,62 @@ export async function deleteLiveTask(
 
     cursor.continue();
   };
+
+  await transactionDone(transaction);
+}
+
+// ---------- Direct 文件下载任务（与 HLS VOD / Live 分开） ----------
+
+export async function putDirectTask(
+  task: StoredDirectTask
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DIRECT_TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(DIRECT_TASK_STORE).put(task);
+
+  await transactionDone(transaction);
+}
+
+export async function getDirectTask(
+  taskId: string
+): Promise<StoredDirectTask | undefined> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DIRECT_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredDirectTask | undefined>(
+    transaction.objectStore(DIRECT_TASK_STORE).get(taskId)
+  );
+}
+
+export async function listDirectTasks(): Promise<StoredDirectTask[]> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DIRECT_TASK_STORE,
+    "readonly"
+  );
+
+  return requestToPromise<StoredDirectTask[]>(
+    transaction.objectStore(DIRECT_TASK_STORE).getAll()
+  );
+}
+
+export async function deleteDirectTask(
+  taskId: string
+): Promise<void> {
+  const db = await openDatabase();
+  const transaction = db.transaction(
+    DIRECT_TASK_STORE,
+    "readwrite"
+  );
+
+  transaction.objectStore(DIRECT_TASK_STORE).delete(taskId);
 
   await transactionDone(transaction);
 }

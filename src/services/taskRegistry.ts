@@ -1,13 +1,14 @@
 /**
  * 统一任务列表的只读组合层。
  *
- * 调用方先用现有读取路径拿到 HLS / Live / DASH 数组，再交给
+ * 调用方先用现有读取路径拿到 HLS / Live / DASH / Direct 数组，再交给
  * `collectUnifiedTasks` 包装、过滤、排序。这里不打开 IndexedDB，
  * 也不改变各引擎的恢复与控制流。
  */
 import {
   DOWNLOAD_ENGINE_KINDS,
   type DownloadEngineKind,
+  type DirectDownloadTask,
   type UnifiedDownloadTask,
   unifiedTaskId,
   unifiedTaskTabId,
@@ -22,7 +23,7 @@ export interface ListUnifiedTasksOptions {
   /** 缺省不过滤。与 GET_DOWNLOAD_TASKS 不同，这里是显式选项，对三种引擎一视同仁。 */
   tabId?: number;
 
-  /** 缺省全部。本阶段即使包含 "direct" 也不会产生条目。 */
+  /** 缺省全部引擎，含 Direct。 */
   kinds?: DownloadEngineKind[];
 }
 
@@ -30,6 +31,7 @@ export interface UnifiedTaskSources {
   hls?: Iterable<unknown>;
   dash?: Iterable<unknown>;
   live?: Iterable<unknown>;
+  direct?: Iterable<unknown>;
 }
 
 const KIND_SET = new Set<string>(DOWNLOAD_ENGINE_KINDS);
@@ -83,6 +85,15 @@ function wrapLive(value: unknown): UnifiedDownloadTask | null {
   return { kind: "hls-live", task: value as LiveRecordingTask };
 }
 
+function wrapDirect(value: unknown): UnifiedDownloadTask | null {
+  if (!hasTaskIdentity(value)) {
+    warnSkip("direct", value);
+    return null;
+  }
+
+  return { kind: "direct", task: value as DirectDownloadTask };
+}
+
 function wantedKinds(
   kinds?: DownloadEngineKind[]
 ): Set<DownloadEngineKind> | null {
@@ -99,7 +110,7 @@ function wantedKinds(
 /**
  * 把现有引擎任务包装为统一列表。
  *
- * 不采集 Direct。排序默认 `updatedAt` 降序，相同时按 `id` 升序保证稳定。
+ * 排序默认 `updatedAt` 降序，相同时按 `id` 升序保证稳定。
  * 无法包装的脏记录会被跳过并写入警告，其余条目照常返回。
  */
 export function collectUnifiedTasks(
@@ -129,6 +140,13 @@ export function collectUnifiedTasks(
   if (include("hls-live")) {
     for (const value of sources.live ?? []) {
       const item = wrapLive(value);
+      if (item) items.push(item);
+    }
+  }
+
+  if (include("direct")) {
+    for (const value of sources.direct ?? []) {
+      const item = wrapDirect(value);
       if (item) items.push(item);
     }
   }

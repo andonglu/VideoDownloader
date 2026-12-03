@@ -150,19 +150,49 @@ describe("canDeleteUnifiedTask", () => {
     ).toBe(false);
   });
 
-  it("Direct 不可删除", () => {
+  it("Direct 终态可删除，进行中不可删除", () => {
+    const base = {
+      id: "file-1",
+      tabId: 1,
+      sourceUrl: "https://cdn.test/a.mp4",
+      bytes: 1,
+      startedAt: 1,
+      updatedAt: 2,
+    };
     expect(
       canDeleteUnifiedTask({
         kind: "direct",
-        task: {
-          id: "file-1",
-          tabId: 1,
-          sourceUrl: "https://cdn.test/a.mp4",
-          status: "completed",
-          bytes: 1,
-          startedAt: 1,
-          updatedAt: 2,
-        },
+        task: { ...base, status: "completed" },
+      })
+    ).toBe(true);
+    expect(
+      canDeleteUnifiedTask({
+        kind: "direct",
+        task: { ...base, status: "failed" },
+      })
+    ).toBe(true);
+    expect(
+      canDeleteUnifiedTask({
+        kind: "direct",
+        task: { ...base, status: "canceled" },
+      })
+    ).toBe(true);
+    expect(
+      canDeleteUnifiedTask({
+        kind: "direct",
+        task: { ...base, status: "downloading" },
+      })
+    ).toBe(false);
+    expect(
+      canDeleteUnifiedTask({
+        kind: "direct",
+        task: { ...base, status: "queued" },
+      })
+    ).toBe(false);
+    expect(
+      canDeleteUnifiedTask({
+        kind: "direct",
+        task: { ...base, status: "paused" },
       })
     ).toBe(false);
   });

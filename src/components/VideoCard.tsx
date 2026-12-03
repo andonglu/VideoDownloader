@@ -14,6 +14,7 @@ import type {
   DashRepresentation,
 } from "../types/dash";
 import type { HlsDownloadTask, HlsDownloadAction } from "../types/download";
+import type { DirectDownloadTask } from "../types/task";
 import type {
   LiveRecordingAction,
   LiveRecordingTask,
@@ -25,6 +26,7 @@ import {
 } from "../services/hlsLive";
 import {
   wrapDashTask,
+  wrapDirectTask,
   wrapHlsTask,
   wrapLiveTask,
 } from "../services/taskListView";
@@ -1120,6 +1122,113 @@ export function HlsDownloadStatus({
               key={action.key}
               type="button"
               className={`hls-download-action hls-download-${action.key}`}
+              onClick={() => onAction(task, action.key)}
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+export type DirectDownloadAction = "pause" | "resume" | "cancel" | "delete";
+
+function actionsForDirect(task: DirectDownloadTask): {
+  key: DirectDownloadAction;
+  label: string;
+}[] {
+  const actions: { key: DirectDownloadAction; label: string }[] = [];
+  if (task.status === "downloading") {
+    actions.push({ key: "pause", label: "暂停" });
+    actions.push({ key: "cancel", label: "取消" });
+  } else if (task.status === "paused") {
+    actions.push({ key: "resume", label: "继续" });
+    actions.push({ key: "cancel", label: "取消" });
+  } else if (task.status === "queued") {
+    actions.push({ key: "cancel", label: "取消" });
+  }
+  if (canDeleteUnifiedTask(wrapDirectTask(task))) {
+    actions.push({ key: "delete", label: "删除" });
+  }
+  return actions;
+}
+
+export function DirectDownloadStatus({
+  task,
+  onAction,
+}: {
+  task: DirectDownloadTask;
+  onAction: (task: DirectDownloadTask, action: DirectDownloadAction) => void;
+}) {
+  const item = wrapDirectTask(task);
+  const sizeText =
+    task.totalBytes
+      ? "（" + formatBytes(task.bytes) + " / " + formatBytes(task.totalBytes) + "）"
+      : task.bytes > 0
+        ? "（" + formatBytes(task.bytes) + "）"
+        : "";
+  let text: string;
+  switch (task.status) {
+    case "queued":
+      text = "等待下载空位…";
+      break;
+    case "downloading":
+      text = "正在下载" + (task.filename ? " " + task.filename : "") + sizeText;
+      break;
+    case "paused":
+      text =
+        "已暂停" +
+        (task.filename ? " " + task.filename : "") +
+        (task.bytes > 0 ? "（" + formatBytes(task.bytes) + "）" : "");
+      break;
+    case "completed":
+      text =
+        "下载完成" +
+        (task.filename ? " " + task.filename : "") +
+        (task.bytes > 0 ? "（" + formatBytes(task.bytes) + "）" : "");
+      break;
+    case "canceled":
+      text = "已取消";
+      break;
+    default:
+      text = "下载失败：" + normalizeErrorMessage(task.error);
+  }
+
+  const percent =
+    task.totalBytes && task.totalBytes > 0
+      ? Math.min(100, Math.round((task.bytes / task.totalBytes) * 100))
+      : 0;
+  const actions = actionsForDirect(task);
+
+  return (
+    <div
+      className="hls-download direct-download"
+      data-task-status={task.status}
+      data-task-filename={task.filename ?? ""}
+      data-chrome-download-id={
+        typeof task.chromeDownloadId === "number"
+          ? String(task.chromeDownloadId)
+          : ""
+      }
+      {...taskProgressDataAttrs(item)}
+    >
+      <div className="hls-download-text">{text}</div>
+      <TaskProgressMeta item={item} />
+      {task.totalBytes && task.totalBytes > 0 ? (
+        <div className="hls-download-bar">
+          <i style={{ width: `${percent}%` }} />
+        </div>
+      ) : null}
+      {actions.length > 0 && (
+        <div className="hls-download-actions">
+          {actions.map((action) => (
+            <button
+              key={action.key}
+              type="button"
+              className={`hls-download-action hls-download-${action.key} direct-download-${action.key}`}
               onClick={() => onAction(task, action.key)}
             >
               {action.label}

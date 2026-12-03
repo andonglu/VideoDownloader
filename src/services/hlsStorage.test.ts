@@ -17,13 +17,17 @@ import type { StoredLiveTask } from "../types/liveStorage";
 import {
   closeHlsStorage,
   countSegments,
+  deleteDirectTask,
   deleteLiveTask,
   deleteTaskData,
+  getDirectTask,
   getLiveTask,
   getSegments,
   getStoredBytes,
   getTask,
+  listDirectTasks,
   listTasks,
+  putDirectTask,
   putLiveTask,
   putTask,
   saveSegments,
@@ -96,6 +100,21 @@ function liveRecord(
     startedAt: 1,
     updatedAt: 2,
     ...patch,
+  };
+}
+
+function directRecord(taskId: string, status: "queued" | "completed" = "completed") {
+  return {
+    taskId,
+    tabId: 1,
+    sourceUrl: "https://cdn.test/clip.mp4",
+    status,
+    bytes: status === "completed" ? 64 : 0,
+    totalBytes: 64,
+    chromeDownloadId: status === "completed" ? 9 : undefined,
+    filename: "clip.mp4",
+    startedAt: 1,
+    updatedAt: 2,
   };
 }
 
@@ -290,5 +309,32 @@ describe("hlsStorage", () => {
     expect(await countSegments(taskId)).toBe(0);
     expect(await getLiveTask(taskId)).toBeUndefined();
     expect(await countSegments(otherId)).toBe(1);
+  });
+
+  it("Direct 任务可写入、列出，并按任务 ID 删除且不影响其它记录", async () => {
+    const taskId = "direct-keep";
+    const otherId = "direct-other";
+    const hlsId = "direct-hls-neighbor";
+
+    await putTask(task(hlsId, { totalBytes: 10 }));
+    await putDirectTask(directRecord(taskId));
+    await putDirectTask(directRecord(otherId, "queued"));
+
+    const listed = await listDirectTasks();
+    const ids = listed.map((item) => item.taskId).sort();
+    expect(ids).toEqual([otherId, taskId].sort());
+    expect(await getDirectTask(taskId)).toMatchObject({
+      taskId,
+      status: "completed",
+      filename: "clip.mp4",
+    });
+
+    await deleteDirectTask(taskId);
+
+    expect(await getDirectTask(taskId)).toBeUndefined();
+    expect((await listDirectTasks()).map((item) => item.taskId)).toEqual([
+      otherId,
+    ]);
+    expect(await getTask(hlsId)).toBeDefined();
   });
 });

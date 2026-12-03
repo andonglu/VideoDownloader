@@ -8,8 +8,10 @@ import {
 import { VideoList } from "./components/VideoList";
 import {
   DashDownloadStatus,
+  DirectDownloadStatus,
   HlsDownloadStatus,
   LiveRecordingStatus,
+  type DirectDownloadAction,
 } from "./components/VideoCard";
 import {
   acceptUnifiedTasks,
@@ -18,6 +20,7 @@ import {
   unifiedTaskListKey,
   upsertUnifiedTask,
   wrapDashTask,
+  wrapDirectTask,
   wrapHlsTask,
   wrapLiveTask,
 } from "./services/taskListView";
@@ -53,7 +56,11 @@ import type {
   LiveRecordingUpdatedMessage,
 } from "./types/live";
 
-import { unifiedTaskId, type UnifiedDownloadTask } from "./types/task";
+import {
+  unifiedTaskId,
+  type DirectDownloadTask,
+  type UnifiedDownloadTask,
+} from "./types/task";
 import { removeTaskById } from "./services/taskHistory";
 
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
@@ -281,7 +288,7 @@ export default function App() {
     []
   );
 
-  // 拉取全部下载任务（与当前标签页无关）：HLS + Live + 仍存活的 DASH
+  // 拉取全部下载任务（与当前标签页无关）：HLS + Live + DASH + Direct
   const refreshGlobalTasks = useCallback(async () => {
     try {
       const res = (await chrome.runtime.sendMessage({
@@ -618,6 +625,22 @@ export default function App() {
   }, [upsertLiveTask, upsertGlobalTask]);
 
   useEffect(() => {
+    const listener = (message: {
+      type?: string;
+      task?: DirectDownloadTask;
+    }) => {
+      if (message.type !== "DIRECT_DOWNLOAD_UPDATED" || !message.task) {
+        return;
+      }
+      upsertGlobalTask(wrapDirectTask(message.task));
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [upsertGlobalTask]);
+
+  useEffect(() => {
     const listener = (
       message: { type?: string; kind?: string; taskId?: string; sourceUrl?: string }
     ) => {
@@ -749,16 +772,23 @@ export default function App() {
           return;
         }
 
-        const result = await chrome.runtime.sendMessage({
+        const result = (await chrome.runtime.sendMessage({
           type: "DOWNLOAD_VIDEO",
           url: video.url,
           kind: video.kind,
-        });
+          tabId: currentTabId,
+        })) as {
+          ok?: boolean;
+          error?: string;
+          queued?: boolean;
+        };
 
         if (!result?.ok) {
           setStatus(result?.error ?? "下载失败");
+        } else if (result.queued) {
+          setStatus("已加入下载队列，点播空位出来后会自动开始。");
         } else {
-          setStatus("已开始下载，请到浏览器下载列表查看。");
+          setStatus("已开始下载，可在下方「下载任务（全部）」中查看进度。");
         }
       } catch (err) {
         setStatus(`下载失败：${String(err)}`);
@@ -865,6 +895,32 @@ export default function App() {
           tabId: task.tabId,
         })) as { ok?: boolean; error?: string };
 
+        if (!res?.ok) {
+          setStatus(res?.error ?? "操作失败");
+        }
+      } catch (err) {
+        setStatus(`操作失败：${String(err)}`);
+      }
+    },
+    []
+  );
+
+  const controlDirectTask = useCallback(
+    async (task: DirectDownloadTask, action: DirectDownloadAction) => {
+      const type =
+        action === "pause"
+          ? "PAUSE_DIRECT_DOWNLOAD"
+          : action === "resume"
+            ? "RESUME_DIRECT_DOWNLOAD"
+            : action === "delete"
+              ? "DELETE_DIRECT_DOWNLOAD"
+              : "CANCEL_DIRECT_DOWNLOAD";
+      setStatus(null);
+      try {
+        const res = (await chrome.runtime.sendMessage({
+          type,
+          taskId: task.id,
+        })) as { ok?: boolean; error?: string };
         if (!res?.ok) {
           setStatus(res?.error ?? "操作失败");
         }
@@ -1020,6 +1076,13 @@ export default function App() {
                   <DashDownloadStatus
                     task={item.task}
                     onAction={controlDashTask}
+                  />
+                )}
+
+                {item.kind === "direct" && (
+                  <DirectDownloadStatus
+                    task={item.task}
+                    onAction={controlDirectTask}
                   />
                 )}
               </div>

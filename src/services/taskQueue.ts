@@ -1,12 +1,12 @@
 /**
- * 跨引擎任务级队列：点播（HLS + DASH）与直播分池限流。
+ * 跨引擎任务级队列：点播（HLS + DASH + Direct）与直播分池限流。
  *
  * 这是内存队列，不写 IndexedDB，也不改变各引擎的分片级并发。
- * Direct 不进入本队列。
+ * Direct 占用点播槽，不占用直播槽。
  */
 export type QueuePool = "vod" | "live";
 
-export type QueueEngine = "hls" | "dash" | "hls-live";
+export type QueueEngine = "hls" | "dash" | "direct" | "hls-live";
 
 export type QueueMode = "start" | "resume";
 

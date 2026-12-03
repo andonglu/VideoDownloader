@@ -2,7 +2,7 @@
  * V0.3.3-A：统一任务包装与只读列表组合。
  *
  * 验证判别联合不复制原对象、排序与过滤、空引擎、脏记录跳过，
- * 以及 Direct 不会出现在列表中。
+ * 以及 Direct 从独立源进入统一列表。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -213,7 +213,7 @@ describe("collectUnifiedTasks", () => {
     expect(warn).toHaveBeenCalled();
   });
 
-  it("即使传入 Direct 对象也不会从本函数产出 direct 条目", () => {
+  it("从 direct 源采集条目，并按 updatedAt 参与排序", () => {
     const direct: DirectDownloadTask = {
       id: "file-1",
       tabId: 3,
@@ -225,12 +225,13 @@ describe("collectUnifiedTasks", () => {
     };
 
     const tasks = collectUnifiedTasks({
-      hls: [direct],
+      hls: [hlsTask({ id: "dl-hls-1", updatedAt: 10 })],
+      direct: [direct],
     });
 
-    // 误塞进 hls 源会被当成 HLS 包装（调用方不应这样做），
-    // 但本函数没有 direct 采集入口，因此不会出现 kind === "direct"。
-    expect(tasks.every((item) => item.kind !== "direct")).toBe(true);
+    expect(tasks[0]).toEqual({ kind: "direct", task: direct });
+    expect(tasks.some((item) => item.kind === "direct")).toBe(true);
+    expect(tasks.map((item) => item.kind)).toEqual(["direct", "hls"]);
   });
 });
 

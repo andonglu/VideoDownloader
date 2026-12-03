@@ -112,7 +112,7 @@ describe("acceptUnifiedTasks", () => {
     expect(accepted![0].task).toBe(live.task);
   });
 
-  it("非法快照返回 null；脏记录与 Direct 会被跳过", () => {
+  it("非法快照返回 null；脏记录被跳过，Direct 会保留", () => {
     expect(acceptUnifiedTasks(undefined)).toBeNull();
     expect(acceptUnifiedTasks({ tasks: [] })).toBeNull();
 
@@ -133,10 +133,13 @@ describe("acceptUnifiedTasks", () => {
 
     const accepted = acceptUnifiedTasks([dirty, direct, hls, null]);
 
-    expect(accepted).toHaveLength(1);
-    expect(accepted![0].kind).toBe("hls");
-    expect(accepted![0].task).toBe(hls.task);
-    expect(accepted!.some((item) => item.kind === "direct")).toBe(false);
+    expect(accepted).toHaveLength(2);
+    expect(accepted!.some((item) => item.kind === "direct")).toBe(true);
+    expect(accepted!.some((item) => item.kind === "hls")).toBe(true);
+    expect(accepted!.map((item) => item.task.id).sort()).toEqual([
+      "file-1",
+      hls.task.id,
+    ].sort());
   });
 });
 
