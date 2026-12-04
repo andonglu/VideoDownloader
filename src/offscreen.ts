@@ -255,6 +255,12 @@ interface TaskRuntime {
   /** 当前执行流程的中断控制器 */
   controller: AbortController | null;
 
+  /** 本轮执行流程；退出（暂停 / 取消 / 删除）需等它结束 */
+  active: Promise<void> | null;
+
+  /** 已开始的关键写入（首次元数据提交等），退出前必须等待 */
+  commits: Set<Promise<unknown>>;
+
   /**
    * 任务元数据是否已成功写入 IndexedDB。
    *
@@ -590,8 +596,54 @@ function enqueueSegment(
   runtime: TaskRuntime,
   item: PendingSegment
 ): void {
+  // 取消后存储即将被清理，迟到分片不能再落库，否则会留下孤儿分片
+  if (runtime.state === "canceled") return;
+
   runtime.pending.push(item);
   void drainPending(runtime);
+}
+
+/**
+ * 登记一次退出前必须等待的关键写入。
+ *
+ * 首次元数据提交发生在 execute 之前，active 覆盖不到；暂停 / 取消 / 删除
+ * 需要等待它结束，避免「退出已提交、旧写入又把任务写回来」。
+ */
+function trackCommit<T>(
+  runtime: TaskRuntime,
+  work: Promise<T>
+): Promise<T> {
+  const tracked = work.finally(() => {
+    runtime.commits.delete(tracked);
+  });
+
+  runtime.commits.add(tracked);
+
+  return tracked;
+}
+
+/** 等待所有已开始的关键写入结束；期间新增的写入继续等待 */
+async function settleCommits(runtime: TaskRuntime): Promise<void> {
+  while (runtime.commits.size > 0) {
+    await Promise.allSettled([...runtime.commits]);
+  }
+}
+
+/** 启动一轮执行，并把它登记为退出屏障要等待的在途流程 */
+function launchExecute(runtime: TaskRuntime): void {
+  const run = execute(runtime);
+
+  runtime.active = run;
+
+  // execute 内部已捕获异常；这里再兜底，避免未处理拒绝
+  void run.then(
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    },
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    }
+  );
 }
 
 /**
@@ -1227,6 +1279,8 @@ async function startTask(message: StartTaskMessage) {
       state: "idle",
       gen: 0,
       controller: null,
+      active: null,
+      commits: new Set(),
       initialized: false,
     });
 
@@ -1261,9 +1315,15 @@ async function startTask(message: StartTaskMessage) {
     // 写入失败时不能启动下载：分片将无法归属到任务，故直接置为失败并
     // 保留 runtime，用户点击「重试」可重新初始化存储。
     try {
-      await writeInitialSummary(runtime);
+      await trackCommit(runtime, writeInitialSummary(runtime));
     } catch (error) {
-      if (runtimes.get(message.taskId) !== runtime) return;
+      if (
+        runtimes.get(message.taskId) !== runtime ||
+        stateOf(runtime) !== "idle"
+      ) {
+        return;
+      }
+
       runtime.state = "paused";
 
       update(message.taskId, {
@@ -1274,7 +1334,13 @@ async function startTask(message: StartTaskMessage) {
       return;
     }
 
-    if (runtimes.get(message.taskId) === runtime) void execute(runtime);
+    // 首次提交期间可能已被暂停 / 取消：只有仍待启动时才进入执行
+    if (
+      runtimes.get(message.taskId) === runtime &&
+      stateOf(runtime) === "idle"
+    ) {
+      launchExecute(runtime);
+    }
   } catch (error) {
     if (tasks.get(message.taskId) !== base) return;
     update(message.taskId, {
@@ -1363,6 +1429,8 @@ async function restoreTasks(): Promise<void> {
           state: status === "completed" ? "idle" : "paused",
           gen: 0,
           controller: null,
+          active: null,
+          commits: new Set(),
           // 恢复自 IndexedDB：任务记录已存在，无需再次初始化存储
           initialized: true,
         });
@@ -1380,11 +1448,14 @@ async function restoreTasks(): Promise<void> {
   return run;
 }
 
-/** 暂停：中断在途请求，保留已下载分片 */
-function pauseTask(taskId: string): {
+/**
+ * 暂停：先禁止新工作并中断在途请求，再等待已开始的关键写入结束，
+ * 最后提交「已暂停」终态，避免恢复后状态回跳或分片摘要缺写。
+ */
+async function pauseTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-} {
+}> {
   const runtime = runtimes.get(taskId);
   const task = tasks.get(taskId);
 
@@ -1392,7 +1463,13 @@ function pauseTask(taskId: string): {
     return { ok: false, error: "任务不存在" };
   }
 
-  if (runtime.state !== "running") {
+  if (runtime.state === "paused") {
+    return { ok: true };
+  }
+
+  // running 以外，仅允许首次元数据提交尚未完成的窗口内暂停；
+  // 已完成 / 已失败任务的 idle 不应被改写为暂停。
+  if (runtime.state !== "running" && runtime.initialized) {
     return { ok: false, error: "当前状态无法暂停" };
   }
 
@@ -1403,6 +1480,35 @@ function pauseTask(taskId: string): {
   runtime.controller = null;
 
   update(taskId, { status: "paused" });
+
+  // 屏障：等待本轮执行与已开始的首次元数据提交结束
+  if (runtime.active) {
+    await runtime.active.catch(() => {});
+  }
+
+  await settleCommits(runtime);
+
+  // 等待期间可能被取消 / 继续：只有仍属于本次暂停才提交终态
+  if (
+    runtimes.get(taskId) !== runtime ||
+    tasks.get(taskId)?.status !== "paused" ||
+    stateOf(runtime) !== "paused"
+  ) {
+    return { ok: true };
+  }
+
+  if (runtime.initialized) {
+    try {
+      await writeSummary(
+        runtime,
+        videoSummary(runtime),
+        audioSummary(runtime),
+        "paused"
+      );
+    } catch (error) {
+      console.warn("暂停终态持久化失败：", error);
+    }
+  }
 
   return { ok: true };
 }
@@ -1437,9 +1543,11 @@ async function resumeTask(taskId: string): Promise<{
   // 首次任务元数据可能因存储故障未写入（见 startTask）。重试时先重新
   // 初始化存储，写入失败就不再启动下载，保持可重试的失败态，避免产生
   // 无法归属到任务的分片记录。
+  const gen = runtime.gen;
+
   if (!runtime.initialized) {
     try {
-      await writeInitialSummary(runtime);
+      await trackCommit(runtime, writeInitialSummary(runtime));
     } catch (error) {
       update(taskId, {
         status: "failed",
@@ -1450,22 +1558,30 @@ async function resumeTask(taskId: string): Promise<{
     }
   }
 
-  if (runtimes.get(taskId) !== runtime || tasks.get(taskId) !== task) {
+  // 初始化写入期间可能被暂停 / 取消：旧轮次不得启动新一轮执行
+  if (
+    runtimes.get(taskId) !== runtime ||
+    tasks.get(taskId) !== task ||
+    runtime.gen !== gen
+  ) {
     return { ok: false, error: "任务状态已变化，无法继续" };
   }
 
   update(taskId, { status: "downloading", error: undefined });
 
-  void execute(runtime);
+  launchExecute(runtime);
 
   return { ok: true };
 }
 
-/** 取消：中断并释放任务运行期数据 */
-function cancelTask(taskId: string): {
+/**
+ * 取消：先禁止新工作并等待已开始的关键写入与落库事务结束，
+ * 再清理 IndexedDB，确保取消之后不会有迟到分片写回。
+ */
+async function cancelTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
-} {
+}> {
   const task = tasks.get(taskId);
 
   if (!task) {
@@ -1480,8 +1596,6 @@ function cancelTask(taskId: string): {
 
     runtime.controller?.abort();
     runtime.controller = null;
-
-    runtimes.delete(taskId);
   }
 
   // 取消即丢弃已合并产物，避免占用内存
@@ -1493,16 +1607,32 @@ function cancelTask(taskId: string): {
     error: undefined,
   });
 
-  // 取消即清理该任务在 IndexedDB 中的分片与摘要。
-  // 先等在途落库结束，避免删除之后又被写回。
-  const inflight = runtime?.draining ?? Promise.resolve();
+  if (runtime) {
+    // 屏障：执行流程结束 → 首次提交结束 → 已开始的落库事务结束
+    if (runtime.active) {
+      await runtime.active.catch(() => {});
+    }
 
-  void inflight
-    .catch(() => {})
-    .then(() => deleteTaskData(taskId))
-    .catch((error) => {
-      console.warn("清理分片存储失败：", error);
-    });
+    await settleCommits(runtime);
+
+    // 尚未开始写入的队列直接丢弃，释放内存中的分片 Blob
+    runtime.pending.length = 0;
+
+    if (runtime.draining) {
+      await runtime.draining.catch(() => {});
+    }
+  }
+
+  // 取消即清理该任务在 IndexedDB 中的分片与摘要。
+  try {
+    await deleteTaskData(taskId);
+  } catch (error) {
+    console.warn("清理分片存储失败：", error);
+  }
+
+  if (runtime) {
+    runtimes.delete(taskId);
+  }
 
   return { ok: true };
 }
@@ -1842,11 +1972,21 @@ interface DashRuntime {
   task: DashDownloadTask;
   controller: AbortController;
   state: "running" | "paused" | "canceled" | "failed";
+
+  /** 轮次代号：暂停 / 取消 / 新一轮执行会自增，旧轮次不得再提交状态 */
+  gen: number;
+
+  /** 本轮执行流程；退出（暂停 / 取消 / 删除）需等它结束 */
+  active: Promise<void> | null;
+
   video?: DashTrackRuntime;
   audio?: DashTrackRuntime;
 
   /** 分片落库串行链：保证写序，完成前等待全部写完 */
   writeChain: Promise<void>;
+
+  /** 任务快照落库串行链：退出前需等待已开始的快照写入 */
+  snapshotChain: Promise<void>;
 
   storageError?: string;
 }
@@ -1892,7 +2032,23 @@ function publishDash(
 
   dashTasks.set(runtime.taskId, runtime.task);
   broadcastDash(runtime.task);
-  persistDashSnapshot(runtime.task);
+  persistDashSnapshot(runtime.task, false, runtime);
+}
+
+/** 启动一轮 DASH 执行，并登记为退出屏障要等待的在途流程 */
+function launchDashExecute(runtime: DashRuntime): void {
+  const run = executeDash(runtime);
+
+  runtime.active = run;
+
+  void run.then(
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    },
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    }
+  );
 }
 
 async function fetchManifestText(
@@ -1970,7 +2126,8 @@ function persistDashSegment(
 ): void {
   const blob = result.blob;
 
-  if (!blob) return;
+  // 取消后存储即将被清理，迟到分片不能再落库，否则会留下孤儿分片
+  if (!blob || runtime.state === "canceled") return;
 
   runtime.writeChain = runtime.writeChain
     .then(async () => {
@@ -1998,7 +2155,8 @@ function persistDashSegment(
 /** 下载一条轨道；返回是否全部分片成功 */
 async function runDashTrack(
   runtime: DashRuntime,
-  track: DashTrackRuntime
+  track: DashTrackRuntime,
+  gen: number
 ): Promise<boolean> {
   const hasInit = track.plan.init !== undefined;
 
@@ -2042,7 +2200,9 @@ async function runDashTrack(
     previous: track.results,
     onProgress: (progress: HlsDownloadProgress) => {
       track.retries = progress.retries;
-      publishDash(runtime);
+      if (runtime.gen === gen && runtime.state === "running") {
+        publishDash(runtime);
+      }
     },
     onSegment: (result, index) => {
       track.results[index] = result;
@@ -2076,7 +2236,9 @@ async function runDashTrack(
         );
       }
 
-      publishDash(runtime);
+      if (runtime.gen === gen && runtime.state === "running") {
+        publishDash(runtime);
+      }
     },
   });
 
@@ -2086,18 +2248,20 @@ async function runDashTrack(
 }
 
 async function executeDash(runtime: DashRuntime): Promise<void> {
+  const gen = ++runtime.gen;
+
   const tracks = [runtime.video, runtime.audio].filter(
     (track): track is DashTrackRuntime => track !== undefined
   );
 
   const okFlags = await Promise.all(
-    tracks.map((track) => runDashTrack(runtime, track))
+    tracks.map((track) => runDashTrack(runtime, track, gen))
   );
 
   await runtime.writeChain;
 
-  // 暂停 / 取消由控制函数改状态，这里不再覆盖
-  if (runtime.state !== "running") return;
+  // 暂停 / 取消由控制函数改状态，旧轮次也不得再提交终态
+  if (runtime.state !== "running" || runtime.gen !== gen) return;
 
   if (runtime.storageError) {
     runtime.state = "failed";
@@ -2157,7 +2321,10 @@ async function startDashTask(
     },
     controller: new AbortController(),
     state: "running",
+    gen: 0,
+    active: null,
     writeChain: Promise.resolve(),
+    snapshotChain: Promise.resolve(),
   };
 
   // 清单解析期间已接纳派发，但仍保留磁盘上的排队记录，供冷启动重新派发。
@@ -2171,7 +2338,7 @@ async function startDashTask(
       message.sourceUrl
     );
 
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || runtime.state !== "running") return;
     const manifest = parseDashManifest(text, finalUrl);
 
     const plan = buildDashPlan(
@@ -2202,9 +2369,9 @@ async function startDashTask(
       audioRepresentationId: plan.audio?.representationId,
     });
 
-    void executeDash(runtime);
+    launchDashExecute(runtime);
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || runtime.state === "canceled") return;
     runtime.state = "failed";
     publishDash(runtime, {
       status: "failed",
@@ -2213,27 +2380,48 @@ async function startDashTask(
   }
 }
 
-function pauseDashTask(
+/**
+ * 暂停：先禁止新工作并中断在途请求，再等待本轮执行与已开始的分片 / 快照
+ * 写入结束，最后确认「已暂停」终态，保证恢复后不回跳到下载中。
+ */
+async function pauseDashTask(
   taskId: string
-): { ok: boolean; error?: string } {
+): Promise<{ ok: boolean; error?: string }> {
   const runtime = dashRuntimes.get(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
+
+  if (runtime.state === "paused") return { ok: true };
 
   if (runtime.state !== "running") {
     return { ok: false, error: "任务不在下载中" };
   }
 
+  runtime.gen += 1;
   runtime.state = "paused";
   runtime.controller.abort();
+
   publishDash(runtime, { status: "paused" });
+
+  // 屏障：执行流程结束（含在途分片回调）→ 分片写入 → 快照写入
+  if (runtime.active) {
+    await runtime.active.catch(() => {});
+  }
+
+  await runtime.writeChain.catch(() => {});
+
+  if (runtime.state === "paused") {
+    publishDash(runtime, { status: "paused" });
+  }
+
+  await runtime.snapshotChain.catch(() => {});
 
   return { ok: true };
 }
 
-function resumeDashTask(
+async function resumeDashTask(
   taskId: string
-): { ok: boolean; error?: string } {
+): Promise<{ ok: boolean; error?: string }> {
   const runtime = ensureDashRuntimeForIo(taskId);
 
   if (!runtime) return { ok: false, error: "任务不存在" };
@@ -2245,17 +2433,25 @@ function resumeDashTask(
     return { ok: false, error: "当前状态无法继续" };
   }
 
+  const gen = ++runtime.gen;
+
   runtime.state = "running";
   runtime.controller = new AbortController();
   publishDash(runtime, { status: "downloading", error: undefined });
-  void (async () => {
+
+  const run = (async () => {
     try {
       if (!runtime.video) {
         await rebuildDashTracks(runtime);
       }
-      if (runtime.state !== "running") return;
+
+      // 初始化期间可能被暂停 / 取消：旧轮次不得启动执行
+      if (runtime.state !== "running" || runtime.gen !== gen) return;
+
       await executeDash(runtime);
     } catch (error) {
+      if (runtime.state !== "running" || runtime.gen !== gen) return;
+
       runtime.state = "failed";
       publishDash(runtime, {
         status: "failed",
@@ -2263,6 +2459,17 @@ function resumeDashTask(
       });
     }
   })();
+
+  runtime.active = run;
+
+  void run.then(
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    },
+    () => {
+      if (runtime.active === run) runtime.active = null;
+    }
+  );
 
   return { ok: true };
 }
@@ -2274,13 +2481,26 @@ async function cancelDashTask(
 
   if (!runtime) return { ok: false, error: "任务不存在" };
 
+  runtime.gen += 1;
   runtime.state = "canceled";
   runtime.controller.abort();
   publishDash(runtime, { status: "canceled" });
 
+  // 屏障：本轮执行结束 → 在途分片写入 → 已开始的任务快照写入
+  if (runtime.active) {
+    await runtime.active.catch(() => {});
+  }
+
   await runtime.writeChain.catch(() => {});
-  await deleteDashSegments(taskId).catch(() => {});
-  persistDashSnapshot(runtime.task, true);
+  await runtime.snapshotChain.catch(() => {});
+
+  await deleteDashSegments(taskId).catch((error) => {
+    console.warn("DASH 分片清理失败：", error);
+  });
+
+  // 取消不删除任务记录，显式提交「已取消」终态
+  persistDashSnapshot(runtime.task, true, runtime);
+  await runtime.snapshotChain.catch(() => {});
 
   dashRuntimes.delete(taskId);
 
@@ -3795,7 +4015,8 @@ const lastDashPersistAt = new Map<string, number>();
 
 function persistDashSnapshot(
   task: DashDownloadTask,
-  force = false
+  force = false,
+  runtime?: DashRuntime
 ): void {
   const statusChanged =
     force ||
@@ -3816,9 +4037,13 @@ function persistDashSnapshot(
   if (!statusChanged && now - last < 1000) return;
   lastDashPersistAt.set(task.id, now);
 
-  void putDashTask(recordFromDashTask(task)).catch((error) => {
+  const write = putDashTask(recordFromDashTask(task)).catch((error) => {
     console.warn("DASH 任务写入失败：", error);
   });
+
+  if (runtime) {
+    runtime.snapshotChain = runtime.snapshotChain.then(() => write);
+  }
 }
 
 async function fillDashTrackFromStorage(
@@ -3948,7 +4173,10 @@ function ensureDashRuntimeForIo(
           : task.status === "failed"
             ? "failed"
             : "failed",
+    gen: 0,
+    active: null,
     writeChain: Promise.resolve(),
+    snapshotChain: Promise.resolve(),
   };
   dashRuntimes.set(taskId, runtime);
   return runtime;
@@ -3983,7 +4211,10 @@ function restoreDashTasks(): Promise<void> {
           task,
           controller: new AbortController(),
           state: "paused",
+          gen: 0,
+          active: null,
           writeChain: Promise.resolve(),
+          snapshotChain: Promise.resolve(),
         };
         dashRuntimes.set(task.id, runtime);
         dashTasks.set(task.id, task);
@@ -4059,20 +4290,45 @@ async function deleteHlsHistory(
     const blocked = offscreenHlsDeletable(taskId);
     if (!blocked.ok) return blocked;
 
+    // 退出提交屏障：先阻断迟到写入，再等已开始的关键写入与落库事务结束，
+    // 避免删除之后又被旧轮次写回任务记录或孤儿分片。
+    const runtime = runtimes.get(taskId);
+    const priorState = runtime?.state ?? null;
+
+    if (runtime) {
+      runtime.gen += 1;
+      runtime.state = "canceled";
+
+      runtime.controller?.abort();
+      runtime.controller = null;
+
+      if (runtime.active) {
+        await runtime.active.catch(() => {});
+      }
+
+      await settleCommits(runtime);
+
+      runtime.pending.length = 0;
+
+      if (runtime.draining) {
+        await runtime.draining.catch(() => {});
+      }
+    }
+
     // Delete IndexedDB first; only then clear in-memory maps.
     // Clearing memory first would drop the task until the next restoreTasks.
     try {
       await deleteTaskData(taskId);
     } catch (error) {
+      // 删除失败时恢复可操作状态，任务仍可继续 / 重试 / 再次删除
+      if (runtime && priorState) {
+        runtime.state = priorState;
+      }
+
       return { ok: false, error: String(error) };
     }
 
-    const runtime = runtimes.get(taskId);
-
     if (runtime) {
-      runtime.gen += 1;
-      runtime.controller?.abort();
-      runtime.controller = null;
       runtimes.delete(taskId);
     }
 
@@ -4121,17 +4377,36 @@ async function deleteDashHistory(
     const blocked = offscreenDashDeletable(taskId);
     if (!blocked.ok) return blocked;
 
+    // 退出提交屏障：先阻断迟到写入，再等执行 / 分片写入 / 快照写入结束，
+    // 避免删除之后又被旧轮次写回任务记录。
+    const runtime = dashRuntimes.get(taskId);
+    const priorState = runtime?.state ?? null;
+
+    if (runtime) {
+      runtime.gen += 1;
+      runtime.state = "canceled";
+      runtime.controller.abort();
+
+      if (runtime.active) {
+        await runtime.active.catch(() => {});
+      }
+
+      await runtime.writeChain.catch(() => {});
+      await runtime.snapshotChain.catch(() => {});
+    }
+
     try {
       await deleteDashTask(taskId);
     } catch (error) {
+      // 删除失败时恢复可操作状态，任务仍可继续 / 重试 / 再次删除
+      if (runtime && priorState) {
+        runtime.state = priorState;
+      }
+
       return { ok: false, error: String(error) };
     }
 
-    const runtime = dashRuntimes.get(taskId);
-
     if (runtime) {
-      runtime.controller.abort();
-      await runtime.writeChain.catch(() => {});
       dashRuntimes.delete(taskId);
     }
 
@@ -4369,8 +4644,16 @@ chrome.runtime.onMessage.addListener(
 
       void restoreTasks()
         .catch(() => {})
-        .then(() => {
-          sendResponse(message.type === "OFFSCREEN_PAUSE_TASK" ? pauseTask(taskId) : cancelTask(taskId));
+        .then(async () => {
+          const result =
+            message.type === "OFFSCREEN_PAUSE_TASK"
+              ? await pauseTask(taskId)
+              : await cancelTask(taskId);
+
+          sendResponse(result);
+        })
+        .catch((error) => {
+          sendResponse({ ok: false, error: errorText(error) });
         });
 
       return true;

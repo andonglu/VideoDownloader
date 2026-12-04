@@ -829,6 +829,234 @@ describe("Offscreen 直播停止提交屏障", () => {
   });
 });
 
+describe("V0.3.4 退出提交屏障", () => {
+  const hlsPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:1,\nseg-0.ts\n#EXTINF:1,\nseg-1.ts\n";
+
+  function startHls(taskId: string) {
+    return send({
+      type: "OFFSCREEN_START_TASK",
+      taskId,
+      tabId: 5,
+      sourceUrl: `${BASE}/video.m3u8`,
+    });
+  }
+
+  function startDash(taskId: string) {
+    return send({
+      type: "OFFSCREEN_START_DASH_TASK",
+      taskId,
+      tabId: 5,
+      sourceUrl: `${BASE}/dash/manifest.mpd`,
+    });
+  }
+
+  function installFetch(): void {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith(".m3u8")) return new Response(hlsPlaylist);
+      if (url.includes("manifest.mpd")) return new Response(MINI_MPD);
+      if (url.includes("init.mp4")) {
+        return new Response(new Blob([initSegment("v")]));
+      }
+      if (url.endsWith(".ts")) return new Response(tsBytes(SEGMENT_BYTES));
+      return new Response(new Blob([mediaSegment(url)]));
+    });
+  }
+
+  it("HLS 取消等待在途分片写入，回执后不留下孤儿分片", async () => {
+    const taskId = "exit-hls-cancel";
+    const writeEntered = gate();
+    const writeRelease = gate();
+    const save = hlsStorage.saveSegments;
+    installFetch();
+    vi.spyOn(hlsStorage, "saveSegments").mockImplementationOnce(
+      async (segments) => {
+        writeEntered.open();
+        await writeRelease.wait;
+        return save(segments);
+      }
+    );
+
+    try {
+      expect(await startHls(taskId)).toEqual({ ok: true });
+      await writeEntered.wait;
+
+      let replied = false;
+      const canceling = send({
+        type: "OFFSCREEN_CANCEL_TASK",
+        taskId,
+      }).then((result) => {
+        replied = true;
+        return result;
+      });
+
+      await delay(30);
+      expect(replied).toBe(false);
+      expect(await getTask(taskId)).toMatchObject({ status: "downloading" });
+
+      writeRelease.open();
+      expect(await canceling).toEqual({ ok: true });
+      expect(await getTask(taskId)).toBeUndefined();
+      expect(await hlsStorage.getSegments(taskId)).toHaveLength(0);
+
+      // 回执之后迟到写入不得复活分片
+      await delay(50);
+      expect(await hlsStorage.getSegments(taskId)).toHaveLength(0);
+    } finally {
+      writeRelease.open();
+    }
+  }, 10_000);
+
+  it("HLS 首次元数据提交挂起时暂停，回执等待提交且终态不回跳", async () => {
+    const taskId = "exit-hls-pause-commit";
+    const commitEntered = gate();
+    const commitRelease = gate();
+    const put = hlsStorage.putTask;
+    let gated = false;
+
+    installFetch();
+    vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (
+        record.taskId === taskId &&
+        record.status === "downloading" &&
+        !gated
+      ) {
+        gated = true;
+        commitEntered.open();
+        await commitRelease.wait;
+      }
+      return put(record);
+    });
+
+    try {
+      expect(await startHls(taskId)).toEqual({ ok: true });
+      await commitEntered.wait;
+      const fetchCalls = vi.mocked(globalThis.fetch).mock.calls.length;
+
+      let replied = false;
+      const pausing = send({
+        type: "OFFSCREEN_PAUSE_TASK",
+        taskId,
+      }).then((result) => {
+        replied = true;
+        return result;
+      });
+
+      await delay(30);
+      expect(replied).toBe(false);
+
+      commitRelease.open();
+      expect(await pausing).toEqual({ ok: true });
+
+      // 首次提交期间已暂停：恢复后不得再启动下载
+      expect(vi.mocked(globalThis.fetch).mock.calls).toHaveLength(fetchCalls);
+      expect(await getTask(taskId)).toMatchObject({ status: "paused" });
+      expect(lastHls(taskId)?.status).toBe("paused");
+
+      // 终态不回跳：暂停回执后不再出现新的状态广播
+      const events = env.sent.length;
+      await delay(50);
+      expect(env.sent).toHaveLength(events);
+    } finally {
+      commitRelease.open();
+    }
+  }, 10_000);
+
+  it("DASH 暂停等待在途分片与快照写入，确认后不回跳下载中", async () => {
+    const taskId = "exit-dash-pause";
+    const writeEntered = gate();
+    const writeRelease = gate();
+    const save = hlsStorage.saveSegments;
+
+    installFetch();
+    vi.spyOn(hlsStorage, "saveSegments").mockImplementationOnce(
+      async (segments) => {
+        writeEntered.open();
+        await writeRelease.wait;
+        return save(segments);
+      }
+    );
+
+    try {
+      expect(await startDash(taskId)).toEqual({ ok: true });
+      await writeEntered.wait;
+
+      let replied = false;
+      const pausing = send({
+        type: "OFFSCREEN_PAUSE_DASH_TASK",
+        taskId,
+      }).then((result) => {
+        replied = true;
+        return result;
+      });
+
+      await delay(30);
+      expect(replied).toBe(false);
+
+      writeRelease.open();
+      expect(await pausing).toEqual({ ok: true });
+      expect(lastDash(taskId)?.status).toBe("paused");
+      expect(await hlsStorage.getDashTask(taskId)).toMatchObject({
+        status: "paused",
+      });
+
+      // 旧轮次的进度 / 终态不得在暂停回执后覆盖
+      const events = env.sent.length;
+      await delay(50);
+      expect(env.sent).toHaveLength(events);
+      expect(lastDash(taskId)?.status).toBe("paused");
+    } finally {
+      writeRelease.open();
+    }
+  }, 10_000);
+
+  it("DASH 取消等待在途分片写入，回执后清理分片并提交取消终态", async () => {
+    const taskId = "exit-dash-cancel";
+    const writeEntered = gate();
+    const writeRelease = gate();
+    const save = hlsStorage.saveSegments;
+
+    installFetch();
+    vi.spyOn(hlsStorage, "saveSegments").mockImplementationOnce(
+      async (segments) => {
+        writeEntered.open();
+        await writeRelease.wait;
+        return save(segments);
+      }
+    );
+
+    try {
+      expect(await startDash(taskId)).toEqual({ ok: true });
+      await writeEntered.wait;
+
+      let replied = false;
+      const canceling = send({
+        type: "OFFSCREEN_CANCEL_DASH_TASK",
+        taskId,
+      }).then((result) => {
+        replied = true;
+        return result;
+      });
+
+      await delay(30);
+      expect(replied).toBe(false);
+
+      writeRelease.open();
+      expect(await canceling).toEqual({ ok: true });
+      expect(await hlsStorage.getDashTask(taskId)).toMatchObject({
+        status: "canceled",
+      });
+      expect(await hlsStorage.getSegments(taskId)).toHaveLength(0);
+
+      // 回执之后迟到写入不得把分片写回
+      await delay(50);
+      expect(await hlsStorage.getSegments(taskId)).toHaveLength(0);
+    } finally {
+      writeRelease.open();
+    }
+  }, 10_000);
+});
+
 describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
   it("两个 HLS 合并请求同时到达时只执行一个", async () => {
     const taskId = "f3-hls-merge";

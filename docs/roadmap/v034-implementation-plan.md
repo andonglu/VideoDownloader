@@ -16,6 +16,8 @@
 
 **步骤 1 状态：已满足合入条件（待维护者决定是否合入/提交）。** 三态派发、派发前最小意图与 Direct 无原生 ID 拦截已在 `main@2bbe105` 的实现中；本轮只补真机证据并修订文档，未改动 `src/`。[v034-dispatch-recovery.mjs](../../e2e/v034-dispatch-recovery.mjs) 在 Chromium `159.0.8154.6` 与 Edge `158.0.4370.45` 上各 30/30 通过；`npm run verify` 通过（35 个文件 / 459 项），Node `24.14.0`。
 
+**步骤 2 状态：实现与验证已完成（待维护者决定是否合入/提交）。** [offscreen.ts](../../src/offscreen.ts#L612-L640) 新增 `trackCommit` / `settleCommits` / `launchExecute`，HLS 的暂停、取消、删除与 DASH 的暂停、取消、删除改为先阻断新轮次（`gen` / `state=canceled` / abort），再等待本轮执行、关键提交、分片写入与 DASH 快照链，最后提交 `paused` / `canceled` 或删除；删除失败恢复原状态并保留任务。DASH 进度与终态发布按 `gen` 校验，避免旧轮次覆盖新快照。新增 4 项屏障单测（首次元数据提交挂起时暂停、分片写入挂起时取消、DASH 暂停/取消等待），`npm run verify` 通过（35 个文件 / 463 项）；[v034-lifecycle.mjs](../../e2e/v034-lifecycle.mjs) 在 Chromium `159.0.8154.6` 与 Edge `158.0.4370.45` 各 28/28 通过，[v034-worker-restart.mjs](../../e2e/v034-worker-restart.mjs) Chromium 15/15，[v033-idb-delete.mjs](../../e2e/v033-idb-delete.mjs) 两种浏览器各 5/5（删除失败仍可重新导出、成功不删除用户文件），Node `24.14.0`。尚未提交。
+
 ## 优先抽取的三个模块
 
 1. **派发与执行归属**：[Background](../../src/background.ts#L1185-L1234) 的快照、队列与终态释放，以及 [TaskQueue](../../src/services/taskQueue.ts#L110-L158) 的准入/接管应共享明确的尝试身份。V0.3.4 仅补必要约束；V0.4.0 再抽取 `TaskManager` 的生命周期部分。
