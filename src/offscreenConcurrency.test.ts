@@ -33,6 +33,7 @@ import type { HlsSegment } from "./types/hls";
 interface SentMessage {
   type?: string;
   task?: HlsDownloadTask | DashDownloadTask | LiveRecordingTask;
+  documentId?: string;
 }
 
 type MessageListener = (
@@ -55,6 +56,9 @@ const env = vi.hoisted(() => {
   const sendMessage = vi.fn(async (message: unknown) => {
     sent.push(message as SentMessage);
     const type = (message as { type?: string }).type;
+    if (type === "OFFSCREEN_RUNTIME_READY") {
+      return { ok: true, documentId: "offscreen-concurrency-test" };
+    }
     if (type === "EXPORT_MERGED_BLOB") {
       if (gates.exportDelayMs > 0) {
         await new Promise((resolve) =>
@@ -505,6 +509,38 @@ afterEach(async () => {
 });
 
 describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
+  it("DASH 网络失败后显式继续沿用原任务和已保存分片", async () => {
+    const taskId = "dash-network-retry";
+    let offline = true;
+    const hits: string[] = [];
+    const mpd = MINI_MPD.replace(
+      '<SegmentURL media="seg-0.m4s"/>',
+      '<SegmentURL media="seg-0.m4s"/><SegmentURL media="seg-1.m4s"/>'
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      hits.push(url);
+      if (url.includes("manifest.mpd")) return new Response(mpd);
+      if (url.includes("init.mp4")) return new Response(new Blob([initSegment("v")]));
+      if (url.includes("seg-1.m4s") && offline) throw new TypeError("network unavailable");
+      return new Response(new Blob([mediaSegment(url)]));
+    });
+    expect(await send({
+      type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5,
+      sourceUrl: `${BASE}/dash/manifest.mpd`,
+    })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.status === "failed", 15_000);
+    expect(lastDash(taskId)?.video.completed).toBe(1);
+    const successfulHits = hits.filter((url) => !url.includes("seg-1.m4s"));
+    offline = false;
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.status === "completed");
+    expect(lastDash(taskId)?.video).toMatchObject({ completed: 2, failed: 0 });
+    expect(lastDash(taskId)?.error).toBeUndefined();
+    expect(hits.filter((url) => !url.includes("seg-1.m4s"))).toEqual(successfulHits);
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toMatchObject({ ok: false });
+  }, 20_000);
+
   type Snapshot = { ok: true; hls: HlsDownloadTask[]; dash: DashDownloadTask[]; live: LiveRecordingTask[] };
 
   it("接受三种 start 后，即使清单未返回，快照也能确认派发；重复派发明确拒绝", async () => {

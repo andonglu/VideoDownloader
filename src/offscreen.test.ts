@@ -33,6 +33,7 @@ import type { HlsDownloadTask } from "./types/download";
 interface BroadcastMessage {
   type?: string;
   task?: HlsDownloadTask;
+  documentId?: string;
 }
 
 type MessageListener = (
@@ -50,6 +51,9 @@ const env = vi.hoisted(() => {
     runtime: {
       sendMessage: vi.fn(async (message: unknown) => {
         sent.push(message as BroadcastMessage);
+        if ((message as BroadcastMessage).type === "OFFSCREEN_RUNTIME_READY") {
+          return { ok: true, documentId: "offscreen-test" };
+        }
         return undefined;
       }),
       onMessage: {
@@ -274,6 +278,16 @@ describe("V0.2.5-D1 分片持久化状态", () => {
       `${BASE}/s1.ts`,
       `${BASE}/s2.ts`,
     ]);
+
+    // 真实浏览器不为 Offscreen 回填 sender.documentId，
+    // 状态回传必须自带握手拿到的文档令牌。
+    const updates = env.sent.filter(
+      (message) => message.type === "HLS_DOWNLOAD_UPDATED"
+    );
+    expect(updates.length).toBeGreaterThan(0);
+    expect(
+      updates.every((message) => message.documentId === "offscreen-test")
+    ).toBe(true);
   });
 
   it("D1-2 IndexedDB 写入失败时任务转入 failed，绝不显示完成", async () => {

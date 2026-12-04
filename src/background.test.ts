@@ -165,14 +165,22 @@ function listener(): MessageListener {
 }
 
 /** 向 Background 发送消息并等待其 sendResponse */
-function send(message: unknown): Promise<unknown> {
-  return new Promise((resolve) => {
-    const handled = listener()(message, {}, (response) =>
+async function send(message: unknown): Promise<unknown> {
+  const progress = ["HLS_DOWNLOAD_UPDATED", "DASH_DOWNLOAD_UPDATED", "LIVE_RECORDING_UPDATED"].includes((message as { type?: string }).type ?? "");
+  const sender = progress ? {
+    url: env.chromeMock.runtime.getURL("offscreen.html"),
+    documentId: "fixture-offscreen",
+  } : {};
+  if (progress) env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
+  const response = await new Promise((resolve) => {
+    const handled = listener()(message, sender, (response) =>
       resolve(response)
     );
 
     if (!handled) resolve(undefined);
   });
+  if (progress) await new Promise((resolve) => setTimeout(resolve, 0));
+  return response;
 }
 
 async function getDownloadTasks(
@@ -199,6 +207,9 @@ beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   env.sendMessage.mockReset();
   env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+  env.chromeMock.offscreen.createDocument.mockImplementation(async () => {
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
+  });
   env.chromeMock.offscreen.createDocument.mockClear();
   await resetPersistedHydrateStateForTests();
 });
@@ -313,6 +324,7 @@ describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
 
     // 单次恢复屏障不会因再次查询重读 IDB；模拟随后发生的 SW 重启。
     await resetPersistedHydrateStateForTests({ clearIdb: false });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([]);
     const restored = (await getDownloadTasks(7)).find(
       (item) => item.id === taskId
     );
@@ -690,7 +702,7 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
           updatedAt: Date.now(),
         },
       },
-      {},
+      { url: env.chromeMock.runtime.getURL("offscreen.html"), documentId: "fixture-offscreen" },
       () => {}
     );
 
@@ -827,7 +839,7 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
           updatedAt: Date.now(),
         },
       },
-      {},
+      { url: env.chromeMock.runtime.getURL("offscreen.html"), documentId: "fixture-offscreen" },
       () => {}
     );
 

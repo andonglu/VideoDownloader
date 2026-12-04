@@ -52,6 +52,8 @@ const env = vi.hoisted(() => {
     sent.push(message as SentMessage);
     if ((message as SentMessage).type === "OFFSCREEN_RUNTIME_READY") {
       readyEvents.push({ message, listenerCount: listeners.length });
+      // Background 在 READY 响应中下发本文档令牌
+      return { ok: true, documentId: "offscreen-recovery-fixture" };
     }
     // 默认「无接收者」：导出会据此判定保存失败，正好用于覆盖重试路径
     return undefined;

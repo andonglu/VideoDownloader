@@ -32,6 +32,7 @@ import {
   clearStartFailureIsolation,
   getStartFailureIsolation,
   loadStartFailureIsolationMap,
+  listStartFailureIsolations,
   markStartFailureIsolation,
   resetStartFailureIsolationForTests,
 } from "./startFailureIsolation";
@@ -58,6 +59,59 @@ describe("启动失败隔离标记", () => {
     await expect(loadStartFailureIsolationMap()).rejects.toThrow(
       START_FAILURE_ISOLATION_UNAVAILABLE
     );
+  });
+
+  it.each([
+    ["load", () => loadStartFailureIsolationMap()],
+    ["get", () => getStartFailureIsolation("hls-a")],
+    ["list", () => listStartFailureIsolations()],
+  ] as const)("storage.get Promise 拒绝时，%s 不吞错或修改已有标记", async (_name, read) => {
+    await markStartFailureIsolation("hls-a", "pending", "hls");
+    const before = structuredClone(env.local._data);
+    const error = new Error("storage.get rejected");
+    vi.spyOn(env.local, "get").mockRejectedValueOnce(error);
+
+    await expect(read()).rejects.toBe(error);
+
+    expect(env.local._data).toEqual(before);
+    await markStartFailureIsolation("dash-next", "next", "dash");
+    expect(await getStartFailureIsolation("hls-a")).toEqual(
+      (before[START_FAILURE_ISOLATION_KEY] as Record<string, unknown>)["hls-a"]
+    );
+    expect(await getStartFailureIsolation("dash-next")).toMatchObject({ reason: "next" });
+  });
+
+  it.each([
+    ["get", "mark"],
+    ["get", "clear"],
+    ["set", "mark"],
+    ["set", "clear"],
+    ["remove", "clear"],
+  ] as const)("storage.%s Promise 拒绝时，%s 抛出原错、保留标记且不阻断下一 mutation", async (method, mutation) => {
+    await markStartFailureIsolation("hls-a", "pending", "hls");
+    if (method !== "remove") {
+      await markStartFailureIsolation("dash-b", "other", "dash");
+    }
+    const before = await loadStartFailureIsolationMap();
+    const error = new Error(`storage.${method} rejected`);
+    const storageCall = vi.spyOn(env.local, method).mockRejectedValueOnce(error);
+    const failed = mutation === "mark"
+      ? markStartFailureIsolation("hls-a", "replacement", "hls")
+      : clearStartFailureIsolation("hls-a", before["hls-a"]);
+    const rejection = expect(failed).rejects.toBe(error);
+    const next = markStartFailureIsolation("dash-next", "next", "dash");
+
+    await rejection;
+    await next;
+
+    expect(storageCall).toHaveBeenCalled();
+    const after = await loadStartFailureIsolationMap();
+    expect(after["hls-a"]).toEqual(before["hls-a"]);
+    expect(after["dash-b"]).toEqual(before["dash-b"]);
+    expect(after["dash-next"]).toMatchObject({
+      taskId: "dash-next", reason: "next", engine: "dash",
+    });
+    expect(Object.keys(after).sort()).toEqual([...Object.keys(before), "dash-next"].sort());
   });
 
   it("两个并发写入的隔离标记都会保留在同一张表里", async () => {

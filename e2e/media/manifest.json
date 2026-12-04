@@ -1,7 +1,7 @@
 {
   "stage": "V0.2.5-D3-A",
-  "generatedAt": "2026-12-01T03:39:20.261Z",
-  "ffmpeg": "ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "generatedAt": "2026-12-04T03:15:27.153Z",
+  "ffmpeg": "ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
   "crypto": {
     "algorithm": "AES-128",
     "keyHex": "000102030405060708090a0b0c0d0e0f",
@@ -61,8 +61,8 @@
         },
         {
           "path": "samples/s1-ts/seg002.ts",
-          "size": 207552,
-          "sha256": "716a32394d26dde48edc7c1e0b5dc280a19704cfa8632a674e26d1b62cda863e"
+          "size": 207364,
+          "sha256": "06a5b8e00172748c3e73d95ed88ffb358ac8dd8d07d820e4e3c788c0ab1d2f98"
         }
       ]
     },
@@ -123,8 +123,8 @@
         },
         {
           "path": "samples/s2-fmp4/seg002.m4s",
-          "size": 196162,
-          "sha256": "aaccacb287f0aaae868af04468fb46ca220ee49a77ed154b37ea53038dfdadbb"
+          "size": 196196,
+          "sha256": "198c51c3773563b85ac5690aea1b3fec5acf72fe937cf76a842b1f7218923824"
         }
       ]
     },
@@ -196,8 +196,8 @@
         },
         {
           "path": "samples/s3-fmp4-audio/0/seg002.m4s",
-          "size": 170319,
-          "sha256": "8ddcde47a2fd962d7b5ffb6e4d9c3a59a43383753b9368cf2e09c9042716ca1a"
+          "size": 170353,
+          "sha256": "c3d77703cc9325fa56b9aed8c46ca18cf407f3c05a0c2c68b1fb087a1304e4da"
         },
         {
           "path": "samples/s3-fmp4-audio/1/index.m3u8",
@@ -232,7 +232,7 @@
         {
           "path": "samples/s3-fmp4-audio/master.m3u8",
           "size": 380,
-          "sha256": "81dcb54bd9a91ff822fc585075b721451554aeed96a19434ed7d9a43209e5fcd"
+          "sha256": "570a9b4dbd7ff60510fe0094e2ac34003be9842383ddde61c5fca6ca9f8747ba"
         }
       ]
     },
@@ -299,8 +299,8 @@
         },
         {
           "path": "samples/s4-ts-audio/0/seg002.ts",
-          "size": 180856,
-          "sha256": "061495defcc4315ca9106544a1b338f90ccc4b41916d3356aa21f4ef59fb8040"
+          "size": 180668,
+          "sha256": "d992b33b9e23790163c4d6b8e2c4b98415825a3d4154159a5ad8140efd3fb22b"
         },
         {
           "path": "samples/s4-ts-audio/1/index.m3u8",
@@ -330,7 +330,7 @@
         {
           "path": "samples/s4-ts-audio/master.m3u8",
           "size": 382,
-          "sha256": "02f2bf62b1bc3c13a132b386c7d218ad5eead96ebe48625f8bcf702b466f39a9"
+          "sha256": "6050394bd302b2ca29e001a52fa0d91a50b5c52b6456b9c0e1b92855700908df"
         }
       ]
     },
@@ -381,8 +381,8 @@
         },
         {
           "path": "samples/s5-ts-aes/keyinfo.txt",
-          "size": 138,
-          "sha256": "d09706f6fd1dcdaffc1380a70060504c6dcdb40b81d1e2da98214401d61e7337"
+          "size": 100,
+          "sha256": "097de5e5b77f797f806f042e16ddfb0ebac1059cc6cf9327c3021ab3ef595aef"
         },
         {
           "path": "samples/s5-ts-aes/seg000.ts",
@@ -396,8 +396,8 @@
         },
         {
           "path": "samples/s5-ts-aes/seg002.ts",
-          "size": 207568,
-          "sha256": "4a10112682ebe0ffccb03da9e7b8986b87fd2d1e537643088e8c4823c579573c"
+          "size": 207376,
+          "sha256": "8d3c02498e0fc4725fa9605f5d75e1c4006ffeb597b8a25dceecabf8b93624c6"
         }
       ]
     },
@@ -453,8 +453,8 @@
         },
         {
           "path": "samples/s6-fmp4-aes/keyinfo.txt",
-          "size": 140,
-          "sha256": "63fc89821acf7fbf9a6da7f7ee8b9a053e17df08cd770f2a47d556e7eb157e78"
+          "size": 102,
+          "sha256": "3d6854420291cf6d04fa210d069f75bea0cc57f35e67f66b180e11b9ac345280"
         },
         {
           "path": "samples/s6-fmp4-aes/seg000.m4s",
@@ -468,8 +468,8 @@
         },
         {
           "path": "samples/s6-fmp4-aes/seg002.m4s",
-          "size": 196176,
-          "sha256": "1ab5bceed56746cae1b24a6dd7a96f887161d6dc53c638f50db2e2a72eaebdb0"
+          "size": 196208,
+          "sha256": "afe465f494975a4f90c0d8c95430586b1b251ff46259f80c68f920b00cd7980b"
         }
       ]
     },
@@ -511,12 +511,12 @@
         {
           "path": "samples/s7-fmp4-byterange/index.m3u8",
           "size": 334,
-          "sha256": "f8544227dda6543bb04bf447a7069d605c241ce7b5e8f9a9c1816f2d72f2d297"
+          "sha256": "d47dc03fe25fc9f68f777b5da197c1f08c172468bd620f24d86260b47d8a117b"
         },
         {
           "path": "samples/s7-fmp4-byterange/media.m4s",
-          "size": 609013,
-          "sha256": "5e7c53cbdaa488886ab26780ca3f336f21fdf35bc8d18a77c38058eef37be811"
+          "size": 609047,
+          "sha256": "2763c1f4f890c678ad5eebc7fd9d0f3fc945795b55131f93cfa2695f980cfb5f"
         }
       ]
     },
@@ -573,107 +573,45 @@
         {
           "path": "samples/s8-fmp4-cenc/seg000.m4s",
           "size": 169516,
-          "sha256": "79dc67ca3366e2276ddb24852b4d47e0c8e9da8d34afe442f02aec3e73c828fd"
+          "sha256": "2901bf6a9424e80fca6fd4e6668e142aae0e40394c8344ab960dab32bcc51678"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg001.m4s",
           "size": 24924,
-          "sha256": "73cef122ca3f2661b964b95441fc29645385efc425576e03371e1c4b022cfee7"
+          "sha256": "e20cb387eb824e49bf91b0946601fbe1976619c165be4e584f38e7969052a03e"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg002.m4s",
           "size": 195294,
-          "sha256": "5c4ff87a163e85df39a012b8f7757b1b3b31f793a168a5e454aeb7e6826cac59"
+          "sha256": "416f19ba52754fa65e4f205c8bd622af145cec16396f50e34528928b3a841d7f"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg003.m4s",
           "size": 25407,
-          "sha256": "cb291f966fd94e2dcbed2f58cf3e5a27cb0631afed12df8076748d495877d143"
+          "sha256": "04677bf3f7b4cbc3374fb7bb8c84402c53d0294846459ecf5b9cd99dc5544a87"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg004.m4s",
-          "size": 171146,
-          "sha256": "8455c5b7e4279ca2adfda548669cc5e5063ab8e1a76f0aceb80453f141ace6d9"
+          "size": 171180,
+          "sha256": "491e4be8add125af8486ca567461594258bd7ffe6e3570881d28d1cc95446405"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg005.m4s",
           "size": 25389,
-          "sha256": "7f55769ca9e4c7cf032decd5777bc77a3873c2c1d01e5306a6943e2dafade5f9"
+          "sha256": "a6dd8215e4ea0524d8f1f5941c04ce206ba37ae6603b2796fbcc5bd7887e78c0"
         },
         {
           "path": "samples/s8-fmp4-cenc/seg006.m4s",
           "size": 1056,
-          "sha256": "bae992b5cbe084804c2c02e537a2751e81a1a47333429a61d26e40915831fb67"
-        }
-      ]
-    },
-    {
-      "id": "s9-fmp4-cenc-gpac",
-      "title": "SAMPLE-AES-CTR 加密 fMP4（CENC，GPAC/MP4Box 封装）",
-      "dir": "samples/s9-fmp4-cenc-gpac",
-      "master": null,
-      "targets": [
-        {
-          "label": "video+audio",
-          "playlist": "samples/s9-fmp4-cenc-gpac/index.m3u8",
-          "media": {
-            "format_name": "hls",
-            "duration": 6,
-            "size": 335,
-            "video": {
-              "codec_name": "h264",
-              "profile": "High",
-              "width": 640,
-              "height": 360,
-              "r_frame_rate": "25/1",
-              "avg_frame_rate": "25/1",
-              "start_time": "0.000000",
-              "time_base": "1/12800"
-            },
-            "audio": {
-              "codec_name": "aac",
-              "sample_rate": 48000,
-              "channels": 2,
-              "start_time": "-0.021333",
-              "time_base": "1/48000"
-            }
-          }
-        }
-      ],
-      "segmentFiles": 3,
-      "files": [
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/index.m3u8",
-          "size": 335,
-          "sha256": "0bbdb453ffa080a5a3934a6b7e91912cd2fbf9b644229abc3ce14941daaea715"
-        },
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/init.mp4",
-          "size": 1603,
-          "sha256": "b10ea565f1a34d7d53b97a39e9d2ba319a8efb7547bf243e5c9993faf002d61d"
-        },
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/key.bin",
-          "size": 16,
-          "sha256": "be45cb2605bf36bebde684841a28f0fd43c69850a3dce5fedba69928ee3a8991"
-        },
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/seg000.m4s",
-          "size": 194880,
-          "sha256": "2c4e8b6f97ca2fe1929d582f6b7ad2678b049a06294aa03fc87174775cc17345"
-        },
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/seg001.m4s",
-          "size": 220670,
-          "sha256": "6b90139aa9bc43f772ce7ee78dde87ea3c293a9b9590978449b3b75e0efee027"
-        },
-        {
-          "path": "samples/s9-fmp4-cenc-gpac/seg002.m4s",
-          "size": 196985,
-          "sha256": "3ba272369079a1a0ccefcea9422d18fb22550e5215c21dc81f3b5af09f28bd69"
+          "sha256": "7374d5dea6cdcc4931145fda8551f7c442b577fead940a6e26f44aaf6ffcf30c"
         }
       ]
     }
   ],
-  "skipped": []
+  "skipped": [
+    {
+      "id": "s9-fmp4-cenc-gpac",
+      "reason": "未找到 GPAC/MP4Box"
+    }
+  ]
 }

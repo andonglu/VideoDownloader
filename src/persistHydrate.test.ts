@@ -130,7 +130,7 @@ beforeEach(async () => {
   env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => happyOffscreenResponse(message));
   env.chromeMock.runtime.getContexts.mockReset();
   env.chromeMock.runtime.getContexts.mockResolvedValue([]);
-  env.chromeMock.offscreen.createDocument.mockClear();
+  env.chromeMock.offscreen.createDocument.mockReset().mockResolvedValue(undefined);
   await resetPersistedHydrateStateForTests();
 });
 
@@ -232,10 +232,11 @@ describe("DASH 与排队任务跨重启恢复", () => {
     expect(startedOffscreenFor("dl-wait-hls")).toEqual(["OFFSCREEN_START_TASK"]);
     expect(startedOffscreenFor("dash-wait-1")).toEqual([]);
 
+    presentOffscreen("fixture");
     await send({
       type: "HLS_DOWNLOAD_UPDATED",
       task: { ...hls?.task, status: "completed", updatedAt: Date.now() },
-    });
+    }, offscreenSender("fixture"));
     await vi.waitFor(() => {
       expect(startedOffscreenFor("dash-wait-1")).toEqual(["OFFSCREEN_START_DASH_TASK"]);
     });
@@ -249,7 +250,7 @@ describe("DASH 与排队任务跨重启恢复", () => {
       taskId: waitingId, tabId: 8, sourceUrl, variantUri: null, startedAt: 1,
     }));
     await resetPersistedHydrateStateForTests({ clearIdb: false });
-    env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
+    presentOffscreen("live-fixture");
 
     let running: LiveRecordingTask[] = ["live-recovery-a", "live-recovery-b"].map((id) => {
       const url = `https://cdn.test/live/${id}.m3u8`;
@@ -287,7 +288,8 @@ describe("DASH 与排队任务跨重启恢复", () => {
 
     for (const task of recovered) {
       running = running.filter(({ id }) => id !== task.id);
-      await send({ type: "LIVE_RECORDING_UPDATED", task: { ...task, status: "stopped", updatedAt: 4 } });
+      await send({ type: "LIVE_RECORDING_UPDATED", task: { ...task, status: "stopped", updatedAt: 4 } }, offscreenSender("live-fixture"));
+      await vi.waitFor(() => expect(queue.isRunning(task.id)).toBe(false));
       if (running.length === 1) {
         expect(queue.size("live")).toEqual({ running: 1, waiting: 1, cap: 1 });
         expect(startedOffscreenFor(waitingId)).toEqual([]);
@@ -323,11 +325,12 @@ describe("DASH 与排队任务跨重启恢复", () => {
   });
 });
 
-async function startHls(url: string, tabId = 1) {
+async function startHls(url: string, tabId = 1, priority = 0) {
   return send({
     type: "START_HLS_DOWNLOAD",
     tabId,
     url,
+    priority,
     variantUri: null,
   }) as Promise<{ ok?: boolean; task?: { id: string; status: string }; error?: string }>;
 }
@@ -355,6 +358,86 @@ function startedOffscreenFor(taskId: string): string[] {
     .filter((message) => offscreenStartTypes.has(message.type ?? "") && message.taskId === taskId)
     .map((message) => message.type ?? "");
 }
+
+describe("Offscreen 消息代际校验", () => {
+  it("缺少文档令牌的状态回传被拒绝，不释放队列槽位", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("doc-current");
+    const first = await startDash("https://cdn.test/dash/no-token-a.mpd");
+    const second = await startDash("https://cdn.test/dash/no-token-b.mpd");
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(queue.isRunning(first.taskId!)).toBe(true);
+    expect(queue.isWaiting(second.taskId!)).toBe(true);
+
+    const running = await getDashTask(first.taskId!);
+    if (!running) throw new Error("expected dash task");
+    // 真实 Chromium/Edge 的 Offscreen 消息只有 url，没有 sender.documentId；
+    // 未携带握手令牌的迟到消息不得被接受。
+    await send(
+      {
+        type: "DASH_DOWNLOAD_UPDATED",
+        task: { ...running, status: "completed", updatedAt: Date.now() + 1000 },
+      },
+      { url: env.chromeMock.runtime.getURL("offscreen.html") }
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(queue.isRunning(first.taskId!)).toBe(true);
+    expect(startedOffscreenFor(second.taskId!)).toEqual([]);
+  });
+
+  it("携带当前文档令牌的状态回传被接受并释放队列槽位", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("doc-current");
+    const first = await startDash("https://cdn.test/dash/token-a.mpd");
+    const second = await startDash("https://cdn.test/dash/token-b.mpd");
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(queue.isRunning(first.taskId!)).toBe(true);
+    expect(queue.isWaiting(second.taskId!)).toBe(true);
+
+    const running = await getDashTask(first.taskId!);
+    if (!running) throw new Error("expected dash task");
+    await send(
+      {
+        type: "DASH_DOWNLOAD_UPDATED",
+        documentId: "doc-current",
+        task: { ...running, status: "completed", updatedAt: Date.now() + 1000 },
+      },
+      { url: env.chromeMock.runtime.getURL("offscreen.html") }
+    );
+
+    await vi.waitFor(() => expect(queue.isRunning(first.taskId!)).toBe(false));
+    await vi.waitFor(() => {
+      expect(startedOffscreenFor(second.taskId!)).toEqual(["OFFSCREEN_START_DASH_TASK"]);
+    });
+    const merged = (await listUnified()).find(({ task }) => task.id === first.taskId);
+    expect(merged?.task.status).toBe("completed");
+  });
+
+  it("携带旧代文档令牌的状态回传被拒绝", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("doc-current");
+    const first = await startDash("https://cdn.test/dash/stale-token.mpd");
+    expect(first.ok).toBe(true);
+    expect(queue.isRunning(first.taskId!)).toBe(true);
+
+    const running = await getDashTask(first.taskId!);
+    if (!running) throw new Error("expected dash task");
+    await send(
+      {
+        type: "DASH_DOWNLOAD_UPDATED",
+        documentId: "doc-previous",
+        task: { ...running, status: "completed", updatedAt: Date.now() + 1000 },
+      },
+      { url: env.chromeMock.runtime.getURL("offscreen.html") }
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(queue.isRunning(first.taskId!)).toBe(true);
+  });
+});
 
 describe("Offscreen 派发回执", () => {
   it.each([
@@ -484,7 +567,9 @@ describe("Offscreen 派发回执", () => {
     await listUnified();
     if (!hls) {
       const task = await getDashTask(taskId);
-      await send({ type: "DASH_DOWNLOAD_UPDATED", task });
+      presentOffscreen("dash-fixture");
+      await send({ type: "DASH_DOWNLOAD_UPDATED", task }, offscreenSender("dash-fixture"));
+      await vi.waitFor(() => expect(startedOffscreenFor(taskId)).toEqual([]));
     }
     env.chromeMock.runtime.getContexts.mockResolvedValue([{}]);
     const resumeWire = hls ? "OFFSCREEN_RESUME_TASK" : "OFFSCREEN_RESUME_DASH_TASK";
@@ -570,8 +655,9 @@ function presentOffscreen(documentId: string) {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 async function queueBehindUncertainHls() {
@@ -616,6 +702,208 @@ async function queueBehindUncertainHls() {
   expect(startedOffscreenFor(b)).toEqual([]);
   return { queue, a, b };
 }
+
+describe("Offscreen 文档换代", () => {
+  it("并发首次枚举均为 C 时保留合法进度，迟到 A 枚举不得回退", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    const started = await startHls("https://cdn.test/concurrent-context.m3u8");
+    const id = started.task!.id;
+    const current = (await listUnified()).find(({ task }) => task.id === id)!.task;
+    const first = deferred<Partial<chrome.runtime.ExtensionContext>[]>();
+    const second = deferred<Partial<chrome.runtime.ExtensionContext>[]>();
+    const old = deferred<Partial<chrome.runtime.ExtensionContext>[]>();
+    env.chromeMock.runtime.getContexts.mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise).mockImplementationOnce(() => old.promise);
+    const wire = { type: "HLS_DOWNLOAD_UPDATED", task: { ...current, status: "completed", updatedAt: current.updatedAt + 1000 } };
+    // READY 现在会等待 Background 完成上下文枚举并回传令牌，
+    // 因此这里不逐个 await，先让三次枚举并发挂起，再统一放行。
+    const readyC = send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("C"));
+    await send(wire, offscreenSender("C"));
+    const readyA = send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("A"));
+    presentOffscreen("C");
+    first.resolve([{ documentId: "C" }]);
+    second.resolve([{ documentId: "C" }]);
+    old.resolve([{ documentId: "A" }]);
+    await Promise.all([readyC, readyA]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(queue.isRunning(id)).toBe(false);
+    expect((await listUnified()).find(({ task }) => task.id === id)?.task.status).toBe("completed");
+  });
+
+  it("ABC：B 的迟到 hydrate 不得在 C 清槽后接管", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("A");
+    await listUnified();
+    const entered = deferred<void>();
+    const late = deferred<unknown>();
+    const stale: HlsDownloadTask = {
+      id: "stale-B", tabId: 1, url: "https://cdn.test/b.m3u8", sourceUrl: "https://cdn.test/b.m3u8",
+      status: "downloading", total: 2, completed: 1, failed: 0, bytes: 3,
+      retries: 0, startedAt: 1, updatedAt: 2,
+    };
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_SYNC_TASKS") {
+        entered.resolve();
+        return late.promise;
+      }
+      return happyOffscreenResponse(message);
+    });
+    presentOffscreen("B");
+    const readyB = send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("B"));
+    await entered.promise;
+    presentOffscreen("C");
+    const readyC = send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("C"));
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => happyOffscreenResponse(message));
+    late.resolve({ ok: true, hls: [stale], dash: [], live: [] });
+    await Promise.all([readyB, readyC]);
+    const tasks = await listUnified();
+    expect(queue.isRunning(stale.id)).toBe(false);
+    expect(tasks.find(({ task }) => task.id === stale.id)).toBeUndefined();
+  });
+
+  it("实际新 context 早于 READY 且启动 ACK 丢失仍归属新代", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("A");
+    await listUnified();
+    presentOffscreen("C");
+    let remote: HlsDownloadTask | undefined;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.type === "OFFSCREEN_START_TASK") {
+        remote = {
+          id: message.taskId!, tabId: 1, sourceUrl: message.sourceUrl!, url: message.sourceUrl!,
+          status: "downloading", total: 2, completed: 1, failed: 0, bytes: 3,
+          retries: 0, startedAt: 1, updatedAt: Date.now(),
+        };
+        return undefined;
+      }
+      if (message.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: remote ? [remote] : [], dash: [], live: [] };
+      return happyOffscreenResponse(message);
+    });
+    const result = await startHls("https://cdn.test/context-before-ready.m3u8");
+    expect(result.ok).toBe(true);
+    expect(queue.isRunning(result.task!.id)).toBe(true);
+    const slot = queue.get(result.task!.id);
+    await send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("C"));
+    await listUnified();
+    expect(queue.get(result.task!.id)).toBe(slot);
+    expect(startedOffscreenFor(result.task!.id)).toEqual(["OFFSCREEN_START_TASK"]);
+  });
+
+  it("hydrate 读库失败保持暂停，下次列表重试恢复", async () => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    await putTask(queuedHlsStorageTask({ taskId: "retry-hydrate", tabId: 1, sourceUrl: "https://cdn.test/retry.m3u8", startedAt: 1 }));
+    const reads = vi.spyOn(hlsStorage, "loadRecoverableTasks").mockRejectedValueOnce(new Error("hydrate read failed"));
+    try {
+      await send({ type: "GET_ALL_UNIFIED_TASKS" });
+      expect(queue.running("vod")).toEqual([]);
+      expect(startedOffscreenFor("retry-hydrate")).toEqual([]);
+      await listUnified();
+      expect(queue.isRunning("retry-hydrate")).toBe(true);
+      expect(startedOffscreenFor("retry-hydrate")).toEqual(["OFFSCREEN_START_TASK"]);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it.each(["failed", "late"] as const)("退出恢复 %s 读取不覆盖新状态", async (mode) => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("A");
+    const id = (await startHls("https://cdn.test/exit-read.m3u8")).task!.id;
+    const record = { ...(await getTask(id))!, status: "downloading" as const, totalSegments: 2, completedSegments: 1 };
+    await putTask(record);
+    const entered = deferred<void>();
+    const late = deferred<typeof record | undefined>();
+    const reads = vi.spyOn(hlsStorage, "getTask").mockImplementationOnce(async () => {
+      entered.resolve();
+      return late.promise;
+    });
+    try {
+      env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+      const listing = listUnified();
+      await entered.promise;
+      presentOffscreen("C");
+      await send({ type: "RESUME_HLS_DOWNLOAD", taskId: id });
+      const completed = { ...(await listUnified()).find(({task}) => task.id === id)!.task, status: "completed" as const, updatedAt: Date.now() + 1000 };
+      await send({ type: "HLS_DOWNLOAD_UPDATED", task: completed }, offscreenSender("C"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.waitFor(async () => expect((await listUnified()).find(({task}) => task.id === id)?.task.status).toBe("completed"));
+      if (mode === "failed") late.reject(new Error("exit read failed"));
+      else late.resolve(record);
+      await listing;
+      expect(queue.isRunning(id)).toBe(false);
+      expect((await listUnified()).find(({task}) => task.id === id)?.task.status).toBe("completed");
+      expect(await getTask(id)).toEqual(record);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it.each(["hls", "dash"] as const)("%s 已 ACK 执行者退出保留原 ID/记录/分片且多等待仅晋升一次", async (engine) => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1 });
+    presentOffscreen("A");
+    if (engine === "hls") {
+      env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+      env.chromeMock.offscreen.createDocument.mockImplementationOnce(async () => { presentOffscreen("A"); });
+    }
+    const result = engine === "hls" ? await startHls("https://cdn.test/acked.m3u8") : await startDash("https://cdn.test/acked.mpd");
+    const id = (result as { taskId?: string }).taskId ?? (result as { task: { id: string } }).task.id;
+    const fragment = { taskId: id, type: "media" as const, index: 0, uri: "https://cdn.test/0.ts", blob: new Blob(["abc"]), size: 3, downloadedAt: 1 };
+    if (engine === "hls") {
+      await putTask({ ...(await getTask(id))!, status: "downloading", totalSegments: 2, completedSegments: 1, totalBytes: 3 });
+      await hlsStorage.saveSegments([fragment]);
+    } else {
+      await putDashTask({ ...(await getDashTask(id))!, status: "downloading", video: { total: 2, completed: 1, failed: 0, bytes: 3 } });
+      await hlsStorage.saveSegments([fragment]);
+    }
+    const saved = engine === "hls" ? await getTask(id) : await getDashTask(id);
+    const b = (await startHls("https://cdn.test/wait-b.m3u8", 1, 1)).task!.id;
+    const c = (await startHls("https://cdn.test/wait-c.m3u8", 0)).task!.id;
+    env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+    env.chromeMock.offscreen.createDocument.mockImplementationOnce(async () => { presentOffscreen("B"); });
+    await Promise.all([listUnified(), listUnified()]);
+    await vi.waitFor(() => expect({ starts: startedOffscreenFor(b), running: queue.running("vod"), waiting: queue.waiting("vod").map(({id}) => id) }).toEqual({ starts: ["OFFSCREEN_START_TASK"], running: [b], waiting: [c] }));
+    expect(queue.isRunning(id)).toBe(false);
+    expect(queue.isWaiting(c)).toBe(true);
+    expect((await listUnified()).find(({ task }) => task.id === id)?.task.status).toBe("paused");
+    expect(engine === "hls" ? await getTask(id) : await getDashTask(id)).toEqual(saved);
+    expect(await hlsStorage.getSegments(id)).toEqual([fragment]);
+    expect(startedOffscreenFor(id)).toHaveLength(1);
+    expect(startedOffscreenFor(b)).toHaveLength(1);
+    expect(startedOffscreenFor(c)).toEqual([]);
+  });
+
+  it.each(["hls", "dash", "hls-live"] as const)("%s 拒绝旧 READY 和同 ID 旧文档等时/更晚终态", async (engine) => {
+    const queue = resetDefaultTaskQueue({ vodConcurrency: 1, liveConcurrency: 1 });
+    presentOffscreen("A");
+    await send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("A"));
+    await listUnified();
+    presentOffscreen("C");
+    await send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("C"));
+    await listUnified();
+    const started = engine === "hls" ? await startHls("https://cdn.test/c.m3u8") :
+      engine === "dash" ? await startDash("https://cdn.test/c.mpd") : await startLive("https://cdn.test/live/c.m3u8");
+    const id = (started as { taskId?: string; task?: { id: string } }).taskId ?? (started as { task: { id: string } }).task.id;
+    const current = (await listUnified()).find(({ task }) => task.id === id)!.task;
+    const slot = queue.get(id);
+    const wire = engine === "hls" ? "HLS_DOWNLOAD_UPDATED" : engine === "dash" ? "DASH_DOWNLOAD_UPDATED" : "LIVE_RECORDING_UPDATED";
+    await send({ type: "OFFSCREEN_RUNTIME_READY" }, offscreenSender("A"));
+    for (const updatedAt of [current.updatedAt, current.updatedAt + 1000]) {
+      await send({ type: wire, task: { ...current, status: engine === "hls-live" ? "stopped" : "completed", updatedAt } }, offscreenSender("A"));
+      expect(queue.get(id)).toBe(slot);
+      expect(queue.isRunning(id)).toBe(true);
+    }
+    const waiting = engine === "hls-live" ? await startLive("https://cdn.test/live/next.m3u8") : await startHls("https://cdn.test/next.m3u8");
+    const nextId = (waiting as { taskId?: string }).taskId ?? (waiting as { task: { id: string } }).task.id;
+    expect(queue.isWaiting(nextId)).toBe(true);
+    const terminal = { ...current, status: engine === "hls-live" ? "stopped" : "completed", updatedAt: current.updatedAt + 2000 };
+    await send({ type: wire, task: terminal }, offscreenSender("C"));
+    await vi.waitFor(() => expect(queue.isRunning(nextId)).toBe(true));
+    await send({ type: wire, task: terminal }, offscreenSender("C"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(queue.isRunning(id)).toBe(false);
+    expect(startedOffscreenFor(nextId)).toEqual([engine === "hls-live" ? "OFFSCREEN_START_LIVE" : "OFFSCREEN_START_TASK"]);
+  });
+});
 
 describe("Offscreen 未知派发的退出凭证", () => {
   it("成功枚举为空时只释放 A 的槽，B 仅晋升一次，保留 A 的持久记录和分片", async () => {

@@ -181,9 +181,15 @@ export async function launchExtension({
   let serviceWorker = context.serviceWorkers()[0];
 
   if (!serviceWorker) {
-    serviceWorker = await context.waitForEvent("serviceworker", {
-      timeout: 20000,
-    });
+    try {
+      serviceWorker = await context.waitForEvent("serviceworker", {
+        timeout: 20000,
+      });
+    } catch (error) {
+      // 启动失败时调用方尚未拿到 context，必须在这里关闭隔离浏览器。
+      await context.close().catch(() => {});
+      throw error;
+    }
   }
 
   const extensionId = serviceWorker

@@ -292,15 +292,63 @@ function stateOf(runtime: TaskRuntime): RuntimeState {
   return runtime.state;
 }
 
-function broadcast(task: HlsDownloadTask) {
-  void chrome.runtime
-    .sendMessage({
-      type: "HLS_DOWNLOAD_UPDATED",
-      task,
+/**
+ * Background 在 READY 握手时下发的文档令牌（即本文档的 documentId）。
+ *
+ * Chromium/Edge 不为 Offscreen 消息回填 sender.documentId，Background
+ * 无法据此区分新旧文档；因此本文档在握手取得令牌后，随每条状态回传携带，
+ * 供 Background 做严格的代际校验。
+ */
+let offscreenDocumentId: string | undefined;
+let documentTokenRequest: Promise<void> | null = null;
+
+function ensureDocumentToken(): Promise<void> {
+  if (offscreenDocumentId) return Promise.resolve();
+
+  documentTokenRequest ??= chrome.runtime
+    .sendMessage({ type: "OFFSCREEN_RUNTIME_READY" })
+    .then((response: unknown) => {
+      const payload = response as
+        | { ok?: boolean; documentId?: string }
+        | undefined;
+
+      if (payload?.ok === true && typeof payload.documentId === "string") {
+        offscreenDocumentId = payload.documentId;
+      }
     })
-    .catch(() => {
-      // 没有接收者时忽略
+    .catch(() => {})
+    .finally(() => {
+      documentTokenRequest = null;
     });
+
+  return documentTokenRequest;
+}
+
+/**
+ * 状态回传统一入口：先确保拿到令牌，再把它附带在消息上。
+ * 尚未拿到令牌时消息仍会发出，由 Background 决定是否接受，
+ * 避免因为握手失败而阻塞下载流程。
+ */
+function sendToBackground(message: Record<string, unknown>): void {
+  void ensureDocumentToken().then(() => {
+    void chrome.runtime
+      .sendMessage({
+        ...message,
+        ...(offscreenDocumentId
+          ? { documentId: offscreenDocumentId }
+          : {}),
+      })
+      .catch(() => {
+        // 没有接收者时忽略
+      });
+  });
+}
+
+function broadcast(task: HlsDownloadTask) {
+  sendToBackground({
+    type: "HLS_DOWNLOAD_UPDATED",
+    task,
+  });
 }
 
 function update(
@@ -1807,14 +1855,10 @@ const dashTasks = new Map<string, DashDownloadTask>();
 const dashRuntimes = new Map<string, DashRuntime>();
 
 function broadcastDash(task: DashDownloadTask) {
-  void chrome.runtime
-    .sendMessage({
-      type: "DASH_DOWNLOAD_UPDATED",
-      task,
-    })
-    .catch(() => {
-      // 没有接收者时忽略
-    });
+  sendToBackground({
+    type: "DASH_DOWNLOAD_UPDATED",
+    task,
+  });
 }
 
 function trackProgress(
@@ -2194,13 +2238,16 @@ function resumeDashTask(
 
   if (!runtime) return { ok: false, error: "任务不存在" };
 
-  if (runtime.state !== "paused" && runtime.task.status !== "paused") {
-    return { ok: false, error: "任务不在暂停状态" };
+  if (
+    runtime.state !== "paused" && runtime.state !== "failed" &&
+    runtime.task.status !== "paused" && runtime.task.status !== "failed"
+  ) {
+    return { ok: false, error: "当前状态无法继续" };
   }
 
   runtime.state = "running";
   runtime.controller = new AbortController();
-  publishDash(runtime, { status: "downloading" });
+  publishDash(runtime, { status: "downloading", error: undefined });
   void (async () => {
     try {
       if (!runtime.video) {
@@ -2510,12 +2557,10 @@ const LIVE_STREAM_MAX_RETRIES = 3;
 const LIVE_STREAM_RETRY_BASE_MS = 800;
 
 function broadcastLive(task: LiveRecordingTask): void {
-  void chrome.runtime
-    .sendMessage({
-      type: "LIVE_RECORDING_UPDATED",
-      task,
-    })
-    .catch(() => {});
+  sendToBackground({
+    type: "LIVE_RECORDING_UPDATED",
+    task,
+  });
 }
 
 function updateLive(
@@ -4391,8 +4436,9 @@ chrome.runtime.onMessage.addListener(
   }
 );
 
-// 通知 Background 新运行实例已可接收消息，不等待对方确认或恢复。
-void chrome.runtime.sendMessage({ type: "OFFSCREEN_RUNTIME_READY" }).catch(() => {});
+// 通知 Background 新运行实例已可接收消息，并在响应中取得本文档的令牌；
+// 之后的每次状态回传都会携带该令牌。不等待恢复完成。
+void ensureDocumentToken();
 
 // Offscreen 文档（重新）创建时，从 IndexedDB 恢复既有任务。
 // 幂等：重复初始化不会产生重复任务。

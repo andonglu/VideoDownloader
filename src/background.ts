@@ -701,17 +701,22 @@ async function getDashManifest(
  *
  * 下载引擎跑在 Offscreen Document 中，避免 Service Worker 挂起中断任务。
  */
-function getOffscreenContexts(): Promise<chrome.runtime.ExtensionContext[]> {
-  return chrome.runtime.getContexts({
+async function getOffscreenContexts(): Promise<chrome.runtime.ExtensionContext[]> {
+  const epoch = offscreenEpoch;
+  const contexts = await chrome.runtime.getContexts({
     contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
     documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
   });
+  const documentId = contexts[0]?.documentId;
+  if (epoch !== offscreenEpoch && (!documentId || documentId !== offscreenDocumentId)) {
+    throw staleOffscreenGeneration;
+  }
+  if (documentId) observeOffscreenDocument(documentId);
+  return contexts;
 }
 
 async function hasOffscreenDocument(): Promise<boolean> {
-  const contexts = await getOffscreenContexts();
-  if (contexts.length > 0) offscreenDocumentId ??= contexts[0].documentId;
-  return contexts.length > 0;
+  return (await getOffscreenContexts()).length > 0;
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
@@ -740,6 +745,7 @@ async function ensureOffscreenDocument(): Promise<void> {
   }
 
   await waitForOffscreenReady();
+  await getOffscreenContexts();
 }
 
 /** 等 Offscreen 就绪的轮询间隔与上限 */
@@ -789,6 +795,67 @@ let hydrating: Promise<void> | null = null;
 let recovered = false;
 let offscreenDocumentId: string | undefined;
 let offscreenCreationEpoch = 0;
+let offscreenEpoch = 0;
+const staleOffscreenGeneration = new Error("Offscreen 文档已换代");
+
+function assertOffscreenEpoch(epoch: number): void {
+  if (epoch !== offscreenEpoch) throw staleOffscreenGeneration;
+}
+
+function observeOffscreenDocument(documentId: string): void {
+  const previous = offscreenDocumentId;
+  if (previous === documentId) return;
+  offscreenDocumentId = documentId;
+  offscreenEpoch++;
+  if (!previous) return;
+  recovered = false;
+  const queue = getDefaultTaskQueue();
+  queue.setSuspended(true);
+  for (const id of queue.running()) {
+    const item = queue.get(id);
+    if (item && item.engine !== "direct" &&
+        (offscreenOwners.get(id) === previous || offscreenDispatches.get(id)?.documentId === previous)) {
+      offscreenDispatches.delete(id);
+      offscreenOwners.delete(id);
+      queue.release(id, { promote: false });
+      const task = engineTask(item.engine, id);
+      if (task && isActiveEngineStatus(item.engine, task.status)) {
+        if (item.engine === "hls") downloadTasks.set(id, { ...task, status: "paused" } as HlsDownloadTask);
+        else if (item.engine === "dash") dashTasks.set(id, { ...task, status: "paused" } as DashDownloadTask);
+        else liveTasks.set(id, { ...task, status: "paused" } as LiveRecordingTask);
+      }
+    }
+  }
+  if (!hydrating) void hydrateDownloadTasks().catch((error) => console.warn("Offscreen 重建后对账失败：", error));
+}
+
+/**
+ * 校验 Offscreen 状态回传是否属于当前文档代际。
+ *
+ * Chromium/Edge 不为 Offscreen 消息填充 sender.documentId，因此 Offscreen
+ * 会在 READY 握手时取得自己的 documentId，并随每条状态回传携带。
+ * 缺少令牌或令牌与本代文档不一致时一律拒绝，避免旧文档的迟到消息
+ * 覆盖新文档状态或释放错误的队列槽位。
+ */
+async function acceptOffscreenSender(
+  sender: chrome.runtime.MessageSender,
+  message: { documentId?: unknown }
+): Promise<boolean> {
+  if (sender.url !== chrome.runtime.getURL(OFFSCREEN_PATH)) return false;
+  const claimed =
+    typeof message.documentId === "string" ? message.documentId : sender.documentId;
+  if (!claimed) return false;
+  try {
+    const contexts = await getOffscreenContexts();
+    const documentId = contexts[0]?.documentId;
+    if (!documentId || offscreenDocumentId !== documentId) return false;
+    if (claimed !== documentId) return false;
+    if (sender.documentId && sender.documentId !== documentId) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 
 export async function resetPersistedHydrateStateForTests(
@@ -797,6 +864,8 @@ export async function resetPersistedHydrateStateForTests(
   await hydrating?.catch(() => {});
   recovered = false;
   offscreenDocumentId = undefined;
+  offscreenEpoch++;
+  offscreenOwners.clear();
   const clearIdb = options.clearIdb !== false;
   const queue = getDefaultTaskQueue();
   const ids = [
@@ -829,8 +898,10 @@ export async function resetPersistedHydrateStateForTests(
 }
 
 async function requeuePersistedTask(
-  item: TaskQueueItem
+  item: TaskQueueItem,
+  epoch = offscreenEpoch
 ): Promise<void> {
+  assertOffscreenEpoch(epoch);
   if (getDefaultTaskQueue().isRunning(item.id) || getDefaultTaskQueue().isWaiting(item.id)) {
     return;
   }
@@ -845,13 +916,17 @@ async function adoptIsolatedStartFailure(
   taskId: string,
   marks: Awaited<ReturnType<typeof loadStartFailureIsolationMap>>,
   persist: () => Promise<{ ok: boolean; error?: string }>,
-  applyMemoryFailed: (reason: string) => void
+  applyMemoryFailed: (reason: string) => void,
+  epoch?: number
 ): Promise<boolean> {
+  if (epoch !== undefined) assertOffscreenEpoch(epoch);
   const mark = marks[taskId];
   if (!mark) return false;
   const result = await persist();
+  if (epoch !== undefined) assertOffscreenEpoch(epoch);
   if (result.ok) {
-    await clearStartFailureIsolation(taskId).catch(() => {});
+    await clearStartFailureIsolation(taskId, mark).catch(() => {});
+    if (epoch !== undefined) assertOffscreenEpoch(epoch);
   } else {
     applyMemoryFailed(mark.reason);
   }
@@ -876,12 +951,15 @@ async function loadIsolationMarksForHydrate(): Promise<{
   }
 }
 
-async function hydrateDashTasks(): Promise<void> {
+async function hydrateDashTasks(epoch: number): Promise<void> {
   const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
+  assertOffscreenEpoch(epoch);
   const records = await listDashTasks();
-  await clearCommittedVodDispatchMarks("dash", records, isolationMarks);
+  assertOffscreenEpoch(epoch);
+  await clearCommittedVodDispatchMarks("dash", records, isolationMarks, epoch);
 
   for (const record of records) {
+    assertOffscreenEpoch(epoch);
     let task = dashTaskFromRecord(record);
     if (getDefaultTaskQueue().isRunning(task.id)) continue;
     const existing = dashTasks.get(task.id);
@@ -926,10 +1004,11 @@ async function hydrateDashTasks(): Promise<void> {
 
     if (task.status === "queued") {
       if (!allowRequeue) continue;
+      assertOffscreenEpoch(epoch);
       const isolated = await adoptIsolatedStartFailure(
         task.id,
         isolationMarks,
-        () => persistNeverStartedDash(task, "failed", isolationMarks[task.id]?.reason),
+        () => persistNeverStartedDash(task, "failed", isolationMarks[task.id]?.reason, epoch),
         (reason) => {
           dashTasks.set(task.id, {
             ...task,
@@ -937,9 +1016,11 @@ async function hydrateDashTasks(): Promise<void> {
             error: `启动失败状态未能保存：${reason}`,
             updatedAt: Date.now(),
           });
-        }
+        },
+        epoch
       );
       if (isolated) continue;
+      assertOffscreenEpoch(epoch);
       await requeuePersistedTask({
         id: task.id,
         pool: "vod",
@@ -956,11 +1037,14 @@ async function hydrateDashTasks(): Promise<void> {
   }
 }
 
-async function hydrateQueuedLiveTasks(): Promise<void> {
+async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
   const records = await listLiveTasks();
+  assertOffscreenEpoch(epoch);
   const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
+  assertOffscreenEpoch(epoch);
 
   for (const record of records) {
+    assertOffscreenEpoch(epoch);
     const task = liveTaskFromRecord(record);
     if (!liveTasks.has(task.id) || record.status === "queued") {
       const existing = liveTasks.get(task.id);
@@ -985,7 +1069,7 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
       isolationMarks[task.id] &&
       (task.status === "failed" || task.status === "stopped")
     ) {
-      await clearStartFailureIsolation(task.id).catch(() => {});
+      await clearStartFailureIsolation(task.id, isolationMarks[task.id]).catch(() => {});
     }
 
     const recoveringLive = isActiveEngineStatus("hls-live", task.status);
@@ -997,16 +1081,19 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
     if (!allowRequeue) continue;
 
     if (recoveringLive && isolationMarks[task.id]?.reason === DISPATCH_PENDING) {
+      const mark = isolationMarks[task.id];
+      await clearStartFailureIsolation(task.id, mark).catch(() => {});
+      assertOffscreenEpoch(epoch);
       delete isolationMarks[task.id]; // 已持久化的录制上下文证明曾接管。
-      await clearStartFailureIsolation(task.id).catch(() => {});
     }
+    assertOffscreenEpoch(epoch);
     const isolated = await adoptIsolatedStartFailure(
       task.id,
       isolationMarks,
       () =>
         persistNeverStartedLive(task, "failed", {
           error: isolationMarks[task.id]?.reason,
-        }),
+        }, epoch),
       (reason) => {
         liveTasks.set(task.id, {
           ...task,
@@ -1014,8 +1101,10 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
           error: `启动失败状态未能保存：${reason}`,
           updatedAt: Date.now(),
         });
-      }
+      },
+      epoch
     );
+    assertOffscreenEpoch(epoch);
     if (isolated) continue;
 
     if (recoveringLive) {
@@ -1023,6 +1112,7 @@ async function hydrateQueuedLiveTasks(): Promise<void> {
       dispatchedTaskIds.add(task.id);
       liveTasks.set(task.id, { ...task, status: "paused" });
     }
+    assertOffscreenEpoch(epoch);
     await requeuePersistedTask({
       id: task.id,
       pool: "live",
@@ -1041,10 +1131,27 @@ async function hydrateDownloadTasks(): Promise<void> {
   if (hydrating) return hydrating;
   if (recovered) return;
 
+  const run = (async () => {
+    while (!recovered) {
+      const epoch = offscreenEpoch;
+      try {
+        await hydrateDownloadGeneration(epoch);
+      } catch (error) {
+        if (error !== staleOffscreenGeneration) throw error;
+      }
+    }
+  })().finally(() => {
+    if (hydrating === run) hydrating = null;
+  });
+  hydrating = run;
+  return run;
+}
+
+async function hydrateDownloadGeneration(epoch: number): Promise<void> {
   const queue = getDefaultTaskQueue();
   queue.setSuspended(true);
-  const run = (async () => {
     const snapshot = await readOffscreenTasks();
+    assertOffscreenEpoch(epoch);
     if (snapshot?.pendingDispatchTaskIds?.length) throw new Error(DISPATCH_PENDING);
     if (snapshot) {
       for (const task of snapshot.hls) mergeEngineSnapshot("hls", task, true);
@@ -1052,10 +1159,13 @@ async function hydrateDownloadTasks(): Promise<void> {
       for (const task of snapshot.live) mergeEngineSnapshot("hls-live", task, true);
     }
     const { marks: isolationMarks, allowRequeue } = await loadIsolationMarksForHydrate();
+    assertOffscreenEpoch(epoch);
     const records = await loadRecoverableTasks();
-    await clearCommittedVodDispatchMarks("hls", records.map(({ task }) => task), isolationMarks);
+    assertOffscreenEpoch(epoch);
+    await clearCommittedVodDispatchMarks("hls", records.map(({ task }) => task), isolationMarks, epoch);
 
     for (const { task: record, segments } of records) {
+      assertOffscreenEpoch(epoch);
       if (queue.isRunning(record.taskId)) continue;
       const existing = downloadTasks.get(record.taskId);
 
@@ -1086,6 +1196,7 @@ async function hydrateDownloadTasks(): Promise<void> {
 
       if (snapshot.status === "queued") {
         if (!allowRequeue || isPendingVodMark(isolationMarks[snapshot.id], "hls", snapshot.id)) continue;
+        assertOffscreenEpoch(epoch);
         const isolated = await adoptIsolatedStartFailure(
           snapshot.id,
           isolationMarks,
@@ -1093,7 +1204,8 @@ async function hydrateDownloadTasks(): Promise<void> {
             persistNeverStartedHls(
               snapshot,
               "failed",
-              isolationMarks[snapshot.id]?.reason
+              isolationMarks[snapshot.id]?.reason,
+              epoch
             ),
           (reason) => {
             downloadTasks.set(snapshot.id, {
@@ -1102,9 +1214,11 @@ async function hydrateDownloadTasks(): Promise<void> {
               error: `启动失败状态未能保存：${reason}`,
               updatedAt: Date.now(),
             });
-          }
+          },
+          epoch
         );
         if (isolated) continue;
+        assertOffscreenEpoch(epoch);
         await requeuePersistedTask({
           id: snapshot.id,
           pool: "vod",
@@ -1137,9 +1251,13 @@ async function hydrateDownloadTasks(): Promise<void> {
       dispatchedTaskIds.add(record.taskId);
     }
 
+    assertOffscreenEpoch(epoch);
     await hydrateDirectTasks();
-    await hydrateDashTasks();
-    await hydrateQueuedLiveTasks();
+    assertOffscreenEpoch(epoch);
+    await hydrateDashTasks(epoch);
+    assertOffscreenEpoch(epoch);
+    await hydrateQueuedLiveTasks(epoch);
+    assertOffscreenEpoch(epoch);
 
     queue.setSuspended(false);
     recovered = true;
@@ -1150,13 +1268,6 @@ async function hydrateDownloadTasks(): Promise<void> {
       }
     }
     await Promise.all(starts);
-  })().finally(() => {
-    hydrating = null;
-  });
-
-  hydrating = run;
-
-  return run;
 }
 
 /**
@@ -1180,6 +1291,7 @@ type OffscreenDispatchAttempt = {
   uncertain: boolean;
 };
 const offscreenDispatches = new Map<string, OffscreenDispatchAttempt>();
+const offscreenOwners = new Map<string, string | undefined>();
 const DISPATCH_PENDING = "派发结果待确认；未自动重新派发";
 
 type VodOffscreenEngine = "hls" | "dash";
@@ -1193,9 +1305,11 @@ function isPendingVodMark(
 async function clearCommittedVodDispatchMarks(
   engine: VodOffscreenEngine,
   records: readonly { taskId: string; status?: string }[],
-  marks: Awaited<ReturnType<typeof loadStartFailureIsolationMap>>
+  marks: Awaited<ReturnType<typeof loadStartFailureIsolationMap>>,
+  epoch = offscreenEpoch
 ): Promise<void> {
   for (const { taskId, status } of records) {
+    assertOffscreenEpoch(epoch);
     const mark = marks[taskId];
     if (status === "completed" && isPendingVodMark(mark, engine, taskId)) {
       await clearStartFailureIsolation(taskId, mark).catch(() => {});
@@ -1264,6 +1378,7 @@ function mergeEngineSnapshot(engine: OffscreenEngine, task: EngineSnapshot, reco
 
   if (task.status !== "queued") dispatchedTaskIds.add(task.id);
   if (recover && active) {
+    offscreenOwners.set(task.id, offscreenDocumentId);
     queue.adoptRunning({
       id: task.id, engine, pool: engine === "hls-live" ? "live" : "vod",
       mode: "resume", tabId: task.tabId, sourceUrl: task.sourceUrl,
@@ -1303,8 +1418,12 @@ function persistErrorMessage(error: unknown): string {
 async function persistNeverStartedHls(
   task: HlsDownloadTask,
   status: "paused" | "canceled" | "failed",
-  error?: string
+  error?: string,
+  epoch?: number
 ): Promise<{ ok: boolean; error?: string }> {
+  const mark = await loadStartFailureIsolationMap().then((marks) => marks[task.id]).catch(() => undefined);
+  const checkGeneration = () => { if (epoch !== undefined) assertOffscreenEpoch(epoch); };
+  checkGeneration();
   const updated: HlsDownloadTask = {
     ...task,
     status,
@@ -1313,6 +1432,7 @@ async function persistNeverStartedHls(
   };
   const saved = payloadFor(task.id);
   const previous = await getTask(task.id).catch(() => undefined);
+  checkGeneration();
   try {
     await putTask(
       queuedHlsStorageTask({
@@ -1329,9 +1449,10 @@ async function persistNeverStartedHls(
   } catch (persistError) {
     return { ok: false, error: persistErrorMessage(persistError) };
   }
+  checkGeneration();
   downloadTasks.set(task.id, updated);
-  if (status === "failed" || status === "canceled") {
-    await clearStartFailureIsolation(task.id).catch(() => {});
+  if (mark && (status === "failed" || status === "canceled")) {
+    await clearStartFailureIsolation(task.id, mark).catch(() => {});
   }
   return { ok: true };
 }
@@ -1339,8 +1460,12 @@ async function persistNeverStartedHls(
 async function persistNeverStartedDash(
   task: DashDownloadTask,
   status: "paused" | "canceled" | "failed",
-  error?: string
+  error?: string,
+  epoch?: number
 ): Promise<{ ok: boolean; error?: string }> {
+  const mark = await loadStartFailureIsolationMap().then((marks) => marks[task.id]).catch(() => undefined);
+  const checkGeneration = () => { if (epoch !== undefined) assertOffscreenEpoch(epoch); };
+  checkGeneration();
   const updated: DashDownloadTask = {
     ...task,
     status,
@@ -1352,9 +1477,10 @@ async function persistNeverStartedDash(
   } catch (persistError) {
     return { ok: false, error: persistErrorMessage(persistError) };
   }
+  checkGeneration();
   dashTasks.set(task.id, updated);
-  if (status === "failed" || status === "canceled") {
-    await clearStartFailureIsolation(task.id).catch(() => {});
+  if (mark && (status === "failed" || status === "canceled")) {
+    await clearStartFailureIsolation(task.id, mark).catch(() => {});
   }
   return { ok: true };
 }
@@ -1362,8 +1488,12 @@ async function persistNeverStartedDash(
 async function persistNeverStartedLive(
   task: LiveRecordingTask,
   status: "paused" | "stopped" | "failed",
-  extra: { error?: string; stopReason?: LiveRecordingTask["stopReason"] } = {}
+  extra: { error?: string; stopReason?: LiveRecordingTask["stopReason"] } = {},
+  epoch?: number
 ): Promise<{ ok: boolean; error?: string }> {
+  const mark = await loadStartFailureIsolationMap().then((marks) => marks[task.id]).catch(() => undefined);
+  const checkGeneration = () => { if (epoch !== undefined) assertOffscreenEpoch(epoch); };
+  checkGeneration();
   const updated: LiveRecordingTask = {
     ...task,
     status,
@@ -1373,6 +1503,7 @@ async function persistNeverStartedLive(
   };
   const saved = payloadFor(task.id);
   const previous = await getLiveTask(task.id).catch(() => undefined);
+  checkGeneration();
   try {
     await putLiveTask(
       queuedLiveStorageTask({
@@ -1390,9 +1521,10 @@ async function persistNeverStartedLive(
   } catch (persistError) {
     return { ok: false, error: persistErrorMessage(persistError) };
   }
+  checkGeneration();
   liveTasks.set(task.id, updated);
-  if (status === "failed" || status === "stopped") {
-    await clearStartFailureIsolation(task.id).catch(() => {});
+  if (mark && (status === "failed" || status === "stopped")) {
+    await clearStartFailureIsolation(task.id, mark).catch(() => {});
   }
   return { ok: true };
 }
@@ -1535,11 +1667,16 @@ async function probeOffscreenTasks(): Promise<OffscreenProbe> {
   const contexts = await getOffscreenContexts();
   if (!contexts.length) return { kind: "absent" };
   const documentId = contexts[0].documentId;
-  offscreenDocumentId ??= documentId;
+  const epoch = offscreenEpoch;
   await waitForOffscreenReady();
+  assertOffscreenEpoch(epoch);
   const snapshot = (await chrome.runtime.sendMessage({
     type: "OFFSCREEN_SYNC_TASKS",
   })) as OffscreenTaskSnapshot | undefined;
+  assertOffscreenEpoch(epoch);
+  const currentContexts = await getOffscreenContexts();
+  assertOffscreenEpoch(epoch);
+  if (currentContexts[0]?.documentId !== documentId) throw staleOffscreenGeneration;
   if (snapshot?.ok !== true || !Array.isArray(snapshot.hls) ||
       !Array.isArray(snapshot.dash) || !Array.isArray(snapshot.live)) {
     throw new Error("未收到下载引擎的运行任务清单");
@@ -1598,6 +1735,7 @@ async function sendDispatchCommand(
     if (item.mode === "start") await markStartFailureIsolation(id, DISPATCH_PENDING, engine);
     if (getDefaultTaskQueue().get(id) !== item) throw new Error("任务的派发已失效");
     attempt.documentId = offscreenDocumentId;
+    offscreenOwners.set(id, attempt.documentId);
     sent = true;
     const response = await chrome.runtime.sendMessage(message).catch(() => undefined) as
       { ok?: boolean; error?: string } | undefined;
@@ -1623,20 +1761,23 @@ async function sendDispatchCommand(
 
 async function recoverExitedVodAttempt({ engine, id }: TaskQueueItem): Promise<void> {
   if (engine !== "hls" && engine !== "dash") return;
+  const epoch = offscreenEpoch;
   const current = engineTask(engine, id);
   try {
     if (engine === "hls") {
       const record = await getTask(id);
       if (!record || record.status === "queued") return;
       const segments = await getSegments(id);
+      assertOffscreenEpoch(epoch);
       if (getDefaultTaskQueue().has(id) || downloadTasks.get(id) !== current) return;
-      downloadTasks.set(id, rebuildTaskSnapshot(record, segments));
+      downloadTasks.set(id, { ...rebuildTaskSnapshot(record, segments), updatedAt: Math.max(record.updatedAt, current?.updatedAt ?? 0) });
     } else {
       const record = await getDashTask(id);
+      assertOffscreenEpoch(epoch);
       if (!record || record.status === "queued" || getDefaultTaskQueue().has(id) ||
           dashTasks.get(id) !== current) return;
       const task = dashTaskFromRecord(record);
-      dashTasks.set(id, task.status === "downloading" ? { ...task, status: "paused" } : task);
+      dashTasks.set(id, { ...task, status: task.status === "downloading" ? "paused" : task.status, updatedAt: Math.max(task.updatedAt, current?.updatedAt ?? 0) });
     }
   } catch {
     // 读库失败不阻塞队列，也不抹掉上一次派发的证据。
@@ -1646,6 +1787,12 @@ async function recoverExitedVodAttempt({ engine, id }: TaskQueueItem): Promise<v
 async function reconcileUnifiedOffscreenTasks(): Promise<void> {
   const queue = getDefaultTaskQueue();
   const attempts = new Map([...offscreenDispatches].filter(([, attempt]) => attempt.uncertain));
+  for (const id of queue.running()) {
+    const item = queue.get(id);
+    if (item && item.engine !== "direct" && offscreenOwners.has(id) && !attempts.has(id)) {
+      attempts.set(id, { item, documentId: offscreenOwners.get(id), uncertain: false });
+    }
+  }
   const documentId = offscreenDocumentId;
   const creationEpoch = offscreenCreationEpoch;
   const creating = offscreenCreating;
@@ -1661,11 +1808,18 @@ async function reconcileUnifiedOffscreenTasks(): Promise<void> {
     const pools = new Set<TaskQueueItem["pool"]>();
     const recoveries: Promise<void>[] = [];
     for (const [id, attempt] of attempts) {
-      if (attempt.documentId !== documentId || offscreenDispatches.get(id) !== attempt ||
+      if (attempt.documentId !== documentId || (attempt.uncertain && offscreenDispatches.get(id) !== attempt) ||
           queue.get(id) !== attempt.item || !queue.isRunning(id)) continue;
       // 文档退出并不等于明确拒绝。不要改写上次派发的持久数据，也不要自动重发。
       offscreenDispatches.delete(id);
+      offscreenOwners.delete(id);
       queue.release(id, { promote: false });
+      const task = engineTask(attempt.item.engine, id);
+      if (task && (task.status === "queued" || isActiveEngineStatus(attempt.item.engine, task.status))) {
+        if (attempt.item.engine === "hls") downloadTasks.set(id, { ...task, status: "paused" } as HlsDownloadTask);
+        else if (attempt.item.engine === "dash") dashTasks.set(id, { ...task, status: "paused" } as DashDownloadTask);
+        else liveTasks.set(id, { ...task, status: "paused" } as LiveRecordingTask);
+      }
       pools.add(attempt.item.pool);
       recoveries.push(recoverExitedVodAttempt(attempt.item));
     }
@@ -3225,34 +3379,27 @@ async function deleteHistoryTask(
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
     if (message?.type === "OFFSCREEN_RUNTIME_READY" &&
-        sender.url === chrome.runtime.getURL(OFFSCREEN_PATH) && sender.documentId) {
-      const previous = offscreenDocumentId;
-      offscreenDocumentId = sender.documentId;
-      if (previous && previous !== sender.documentId) {
-        // 新文档不拥有旧分片执行者；不要重派旧点播，只重新对账。
-        const queue = getDefaultTaskQueue();
-        queue.setSuspended(true);
-        for (const id of queue.running()) {
-          const item = queue.get(id);
-          if (item && item.engine !== "direct" && (dispatchedTaskIds.has(id) || offscreenDispatches.has(id))) {
-            offscreenDispatches.delete(id);
-            queue.release(id, { promote: false });
-          }
+        sender.url === chrome.runtime.getURL(OFFSCREEN_PATH)) {
+      // READY 是令牌握手入口：此时对方还没有令牌，不能做令牌比对，
+      // 但必须仍然确认它确实是当前 Offscreen 文档，并把本代 documentId 下发。
+      void (async () => {
+        let documentId: string | undefined;
+        try {
+          const contexts = await getOffscreenContexts();
+          documentId = contexts[0]?.documentId;
+        } catch (error) {
+          console.warn("Offscreen 重建后对账失败：", error);
         }
-        for (const [id, task] of downloadTasks) {
-          if (task.status === "downloading" && !queue.isRunning(id)) {
-            downloadTasks.set(id, { ...task, status: "paused" });
-          }
+        if (!documentId || offscreenDocumentId !== documentId) {
+          sendResponse({ ok: false });
+          return;
         }
-        recovered = false;
-        const pending = hydrating;
-        void (async () => {
-          await pending?.catch(() => {});
-          recovered = false;
-          await hydrateDownloadTasks();
-        })().catch((error) => console.warn("Offscreen 重建后对账失败：", error));
-      }
-      return false;
+        sendResponse({ ok: true, documentId });
+        await hydrateDownloadTasks().catch((error) =>
+          console.warn("Offscreen 重建后对账失败：", error)
+        );
+      })();
+      return true;
     }
 
     // Content Script 上报资源
@@ -3505,7 +3652,9 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as LiveRecordingTask | undefined;
 
       if (task?.id) {
-        mergeEngineSnapshot("hls-live", task);
+        void acceptOffscreenSender(sender, message).then((accepted) => {
+          if (accepted) mergeEngineSnapshot("hls-live", task);
+        });
       }
 
       return false;
@@ -3785,7 +3934,9 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as HlsDownloadTask | undefined;
 
       if (task?.id) {
-        mergeEngineSnapshot("hls", task);
+        void acceptOffscreenSender(sender, message).then((accepted) => {
+          if (accepted) mergeEngineSnapshot("hls", task);
+        });
       }
 
       return false;
@@ -3795,7 +3946,9 @@ chrome.runtime.onMessage.addListener(
       const task = message.task as DashDownloadTask | undefined;
 
       if (task?.id) {
-        mergeEngineSnapshot("dash", task);
+        void acceptOffscreenSender(sender, message).then((accepted) => {
+          if (accepted) mergeEngineSnapshot("dash", task);
+        });
       }
 
       return false;
