@@ -1,6 +1,6 @@
 # V0.3.4 技术债：执行器、持久化与媒体处理
 
-基线 `fix/v034-dispatch-recovery@a26edab`。下列条目是代码证据及其风险，不是已复现浏览器故障；测试与版本实证见[当前架构](v034-current-architecture.md)，派发、原生 ID、Live 停止、导出等待及库升级的发布风险见[风险评估](v034-risk-assessment.md)。P0 可能导致数据丢失、重复执行或核心功能不可用，P1 影响稳定性/维护，P2 为性能/架构，P3 为文档和体验。
+基线 `main@2bbe105`（审查 SHA、默认分支 SHA、实测 SHA 一致；历史审查基线 `fix/v034-dispatch-recovery@a26edab`）。下列条目是代码证据及其风险，不是已复现浏览器故障；测试与版本实证见[当前架构](v034-current-architecture.md)，派发、原生 ID、Live 停止、导出等待及库升级的发布风险见[风险评估](v034-risk-assessment.md)。P0 可能导致数据丢失、重复执行或核心功能不可用，P1 影响稳定性/维护，P2 为性能/架构，P3 为文档和体验。
 
 ## 执行与数据一致性
 

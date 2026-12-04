@@ -1092,7 +1092,7 @@ export default function App() {
       )}
 
       <footer className="app-footer">
-        V0.2.6.1 · MP4 / WebM / HLS / DASH（预览）· 实时检测
+        V0.3.0 · MP4 / WebM / HLS / DASH（预览）· 实时检测
       </footer>
     </div>
   );

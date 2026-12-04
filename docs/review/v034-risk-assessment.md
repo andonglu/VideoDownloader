@@ -1,6 +1,6 @@
 # V0.3.4 风险评估与回归矩阵
 
-基线：`fix/v034-dispatch-recovery@a26edab`；远端默认 `main@4e39902` 单独比对。这里的「静态确认」指源代码存在该路径，不代表当前已在真实浏览器复现。P0 代表可能重复执行、丢失最终状态或核心功能不可用；P1 代表稳定性；P2 代表性能或结构；P3 代表体验与文档。
+基线：`main@2bbe105`（审查 SHA、默认分支 SHA、实测 SHA 一致；历史审查基线为 `fix/v034-dispatch-recovery@a26edab`）。这里的「静态确认」指源代码存在该路径，不代表当前已在真实浏览器复现。P0 代表可能重复执行、丢失最终状态或核心功能不可用；P1 代表稳定性；P2 代表性能或结构；P3 代表体验与文档。
 
 ## 最危险的三个问题
 
@@ -30,10 +30,10 @@
 | ID / 优先级 | 对应文件、函数与发生条件 | 影响、建议与验收 |
 | --- | --- | --- |
 | R4 · P1 | [offscreen.ts](../../src/offscreen.ts#L1543-L1627) `mergeTask`、`setExportState`、`mergedProduct`。保存已由浏览器接受，但终态落库前退出；`saving` 不持久化，终态异步写入。 | 分片通常仍可重建，但不能将“无保存记录”解释为“文件不存在”。区分合并可重试与保存结果未知；分别对主文件/音轨在外部调用前后、文件完成前后中断，核对最终文件，保持用户可显式重新导出且不自动重复保存。 |
-| R5 · P1 | [background.ts](../../src/background.ts#L1185-L1234) `mergeEngineSnapshot`、[background.ts](../../src/background.ts#L2947-L2976) `OFFSCREEN_RUNTIME_READY`。只重建 Offscreen 时依赖运行槽与本地快照协调；更新时间比较不是轮次身份。 | 旧轮次更新与新轮次状态存在混淆风险，最坏结果尚未实测。以运行轮次和上下文标识校验更新；同时测旧终态消息、恢复中的控制请求、已有原生执行器不受影响。 |
+| R5 · P1 | [background.ts](../../src/background.ts#L1360-L1389) `mergeEngineSnapshot`、[background.ts](../../src/background.ts#L3381-L3403) `OFFSCREEN_RUNTIME_READY`、[background.ts](../../src/background.ts#L840-L858) `acceptOffscreenSender`。READY 握手由 Background 下发本代 `documentId`，Offscreen 状态回传必须携带匹配令牌，旧代际迟到消息被拒绝；逐条更新的 `mergeEngineSnapshot` 仍以 `updatedAt` 比较同代消息，不是业务轮次身份。 | 旧文档消息的跨代混淆已被令牌拦截，V0.3.4-0 仅停 Worker 验收确认 `documentId` 不变、排队任务只派发一次；同代内乱序更新的极端场景尚未实测。 | 保留令牌校验；对同代乱序更新与旧终态消息补单测，确认恢复中的控制请求不影响已有原生执行器。 |
 | R6 · P2 | [offscreen.ts](../../src/offscreen.ts#L1591-L1607) `mergedProduct`、[offscreen.ts](../../src/offscreen.ts#L2353-L2439) `exportDashTaskCore`；见[技术债](v034-technical-debt.md)中的内存/封装证据。 | 不把可从 IDB 重建等同于全程流式。按规模阶梯实测内存与输出正确性；达到瓶颈后再选分批读取或 OPFS，不能凭代码预测浏览器容量上限。 |
-| R7 · P1 | [server-range.test.mjs](../../e2e/media/server-range.test.mjs#L1-L5) 的模块导入在本环境 Vitest 收集阶段报错；[CI](../../.github/workflows/ci.yml) 未执行浏览器 E2E。 | 完整门禁未通过；用同机 Node 直接执行 Range 服务器独立套件为 19/19，这不等于 Vitest 的 4 项已收集。保留断言，用仓库 CI 钉住的 Node 与本地 Node 分别收集套件、核查错误根因；补齐媒体样本并实际执行关键 Chrome / Edge 场景。 |
-| R8 · P3 | [package.json](../../package.json#L1-L6) 和 [manifest.json](../../manifest.json#L1-L5) 为 `0.2.6.1`，[package-lock.json](../../package-lock.json#L1-L12) 仍为 `0.2.6`；[CHANGELOG](../../CHANGELOG.md) 的历史统计口径不同。 | 影响发版核对，不是下载故障。说明项目版本、扩展版本、开发里程碑和 GitHub 标签的映射；发版前用干净安装、构建产物、Tag/Release 和本轮测试报告交叉验收。 |
+| R7 · P2 | [server-range.test.mjs](../../e2e/media/server-range.test.mjs#L1-L5)；[CI](../../.github/workflows/ci.yml) 仍只跑类型检查、单元测试、构建与产物校验，未执行浏览器 E2E。 | 干净 `npm ci` 后 Range 套件已被 Vitest 正常收集，4 项全部通过，原先的装载报错不再复现；浏览器 E2E（生命周期 28/28、Worker 重启 15/15）目前只在本地 Chromium / Edge 手工执行，不在 CI 门禁内。 | 保留 Range 断言；把关键 E2E 纳入 CI，或在发版说明中固定手工验收口径与浏览器版本。Chrome 稳定版品牌限制无法加载未打包扩展，不作为门禁目标。 |
+| R8 · P3（版本已统一） | V0.3.4-0 已把 [package.json](../../package.json#L1-L6)、[manifest.json](../../manifest.json#L1-L5) 与 [package-lock.json](../../package-lock.json#L1-L12) 统一为有效 SemVer `0.3.0`，`dist/manifest.json` 由构建重新生成并校验。 | 下载行为不受影响，剩余风险只在发版口径：`V0.3.x` 是开发里程碑代号，不等于 Git tag 或 Release。 | 发版前用干净安装、构建产物、Tag/Release 和本轮测试报告交叉核对，保持版本、里程碑与 tag 的映射说明。 |
 | R9 · P0 | [background.ts](../../src/background.ts#L2534-L2569) `controlHlsDownload` 的在途暂停/取消只拒绝显式 `{ok:false}`；消息完成但返回 `undefined` 时仍成功并释放。消息抛异常不走这条分支。 | 可能让未停止的旧任务与下一任务并跑。控制消息也需显式回执，未知不释放；用已运行夹具分别模拟拒绝、无接收、已执行但丢回执，检查旧请求及下一任务是否继续。 |
 | R10 · P1 | [background.ts](../../src/background.ts#L2452-L2493) `waitForDownload` 只等变更事件，默认 30 秒超时，不查询已发生的终态。若完成事件早于监听注册，或保存仍在进行但超过等待期限，返回「保存超时」并移除监听。 | 超时只说明未观察到结果，不能据此判定文件不存在。监听与查询相互补足；将超时作为待核对而不是可安全重派。测试监听前已完成及延迟保存两种场景，对比原生状态、文件与重试结果。 |
 | R11 · P1 | [hlsStorage.ts](../../src/services/hlsStorage.ts#L45-L111) `openDatabase` 在 `versionchange` 关闭连接但未清空缓存；本上下文仍存活且再调用时可能拿到旧连接。当前扩展更新会否保留旧上下文未验证。 | 旧调用方可能无法再创建事务。为连接失效定义清理和可诊断的重开/版本错误；用两个连接从旧库升到新库，验证升级不会挂住、旧端不会反复返回关闭的连接、原记录及分片仍在。 |

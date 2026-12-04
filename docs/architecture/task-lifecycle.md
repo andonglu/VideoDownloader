@@ -1,6 +1,6 @@
 # 下载任务生命周期：现状与边界
 
-基线：`4e39902`。这是现有行为，不是拟定后的状态机。调用方向见[现状架构](current-architecture.md)，修订项见[技术债](technical-debt.md)。
+基线：`2bbe105`（默认分支 `main` 同为此提交；历史审查基线 `4e39902`）。这是现有行为，不是拟定后的状态机。调用方向见[现状架构](current-architecture.md)，修订项见[技术债](technical-debt.md)。
 
 ## 主状态与控制
 

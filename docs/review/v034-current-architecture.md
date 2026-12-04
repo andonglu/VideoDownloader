@@ -1,6 +1,6 @@
 # V0.3.4 当前架构与审查基线
 
-审查对象是 `fix/v034-dispatch-recovery@a26edab7321c902cf098a6eed9acee13b74269b0`。远端默认 `main@4e399026bc77be37e440c8772868643094899ffd` 相差一个修复提交，不能用本分支的恢复能力或测试结果替代默认分支证据。本文仅记录现状，具体问题及优先级见[风险评估](v034-risk-assessment.md)和[技术债](v034-technical-debt.md)。
+审查对象是默认分支 `main@2bbe105990a46e29703d6881353ccbb44652839e`，原 `fix/v034-dispatch-recovery@a26edab7321c902cf098a6eed9acee13b74269b0` 的修复已合入该提交。本文的架构判断沿用历史静态审查，版本与验证数据已按当前默认分支重新实测：审查 SHA、默认分支 SHA、实测 SHA 均为 `2bbe105`，历史审查基线保留为 `a26edab`。具体问题及优先级见[风险评估](v034-risk-assessment.md)和[技术债](v034-technical-debt.md)。
 
 ## 系统分层与状态归属
 
@@ -26,17 +26,17 @@
 
 - [数据库升级](../../src/services/hlsStorage.ts#L37-L130) 按 store 是否存在补建，不在此过程重写既存任务；连接收到 `versionchange` 时关闭，阻塞目前只记录日志，缓存生命周期见风险 R11。分片提交与任务进度更新并非普遍在同一事务；[删除操作](../../src/services/hlsStorage.ts#L539-L619) 则为对应任务记录与分片提供事务级清理。不能用进度字段代替检查计划及分片集合。
 - [startFailureIsolation.ts](../../src/services/startFailureIsolation.ts) 通过 `chrome.storage.local` 保存启动状态写失败的隔离标记，`mark/clear` 在本上下文串行；恢复查询不可用时不盲重排。隔离与 IndexedDB 不是单一事务，也不能覆盖执行上下文被突然杀死而未走异常分支。任务删除入口 [deleteHistoryTask](../../src/background.ts#L2885-L2945) 与 Offscreen 按任务 ID 加锁的操作需区分：内存互斥不会跨文档重建。
-- **Worker 重启、Offscreen 仍在**：[hydrateDownloadTasks](../../src/background.ts#L1020-L1138) 暂停准入，探测现存 Offscreen，通过 [readOffscreenTasks](../../src/background.ts#L1462-L1473) 获取运行快照（查询不创建文档），先接管已有执行器和原生下载，再恢复持久化记录和晋升队列。接管不是重新下发命令；可暂时超过配置上限以如实记账。
-- **Offscreen 单独重建**：[OFFSCREEN_RUNTIME_READY](../../src/background.ts#L2947-L2976) 用 documentId 识别替换、释放失去执行器的已派发非 Direct 槽位并重新对账；Direct 不随之停止。 [OFFSCREEN_SYNC_TASKS](../../src/offscreen.ts#L4014-L4035) 返回列表而不重广播；六个开始/继续入口按接受、拒绝回执。回执不是全部工作提交成功，失去回执的状态仍需对账。
+- **Worker 重启、Offscreen 仍在**：[hydrateDownloadTasks](../../src/background.ts#L1130) 暂停准入，探测现存 Offscreen，通过 [readOffscreenTasks](../../src/background.ts#L1687) 获取运行快照（查询不创建文档），先接管已有执行器和原生下载，再恢复持久化记录和晋升队列。接管不是重新下发命令；可暂时超过配置上限以如实记账。专项脚本 [v034-worker-restart.mjs](../../e2e/v034-worker-restart.mjs) 验证：只终止 Worker 时 Offscreen `documentId` 不变、下载继续写库，恢复后不重抓已存分片、运行槽位不超额、排队任务恰好派发一次。
+- **Offscreen 单独重建**：[OFFSCREEN_RUNTIME_READY](../../src/background.ts#L3381) 通过 READY 握手把当前 `documentId` 作为令牌下发，状态回传由 [acceptOffscreenSender](../../src/background.ts#L840) 严格代际校验；替换文档时释放失去执行器的已派发非 Direct 槽位并重新对账；Direct 不随之停止。 [OFFSCREEN_SYNC_TASKS](../../src/offscreen.ts#L4198) 返回 `hls/dash/live/pendingDispatchTaskIds` 而不重广播。回执不是全部工作提交成功，失去回执的状态仍需对账。
 - **完整浏览器重启**：运行 Map 全丢失；Direct 对照已绑定 ID，点播按持久化记录和分片重建可继续状态，按计划补缺；Live 由 Background 在恢复完成后按池准入。对最后分片已提交但状态未提交、停止回执先于提交以及外部保存未确认，见[风险矩阵](v034-risk-assessment.md)。
 
 ## 构建、测试与版本实证
 
 | 核对项 | 结果 |
 | --- | --- |
-| 工作区与远端版本 | [package.json](../../package.json#L1-L6)、源 [manifest.json](../../manifest.json)、新构建 `dist/manifest.json` 均为 `0.2.6.1`；前两项与默认分支一致。`0.2.6.1` 可用于此 Manifest 构建，但本地 `semver.valid` 返回 `null`；[package-lock.json](../../package-lock.json#L1-L12) 两处仍为 `0.2.6`。 |
-| 文档与 GitHub | [README.md](../../README.md) 未声明项目版本；[CHANGELOG.md](../../CHANGELOG.md) 最近编号为 `0.2.6.1`，`V0.3.3-H3-F` 是未发布条目。382/382 与 342 为历史统计，不能报作此次通过数。远端只见 `v0.2.6`（`c67c650`），GitHub Releases API 返回空列表；tag 不等于 release。 |
-| 本轮验证 | Windows，Node `24.14.0` / npm `11.9.0`。`npm run verify` 类型检查通过；Vitest 34/35 个文件通过，390 个已收集测试全部通过，另一个 [Range 套件](../../e2e/media/server-range.test.mjs) 导入阶段报 `SyntaxError: Invalid or unexpected token`，4 项未收集；定向重跑同样失败。原生 Node 语法检查通过，独立调用 Range 套件 19/19 通过；不能据此定位 Vitest 根因或称完整门禁已绿。独立运行 `npm run build` 与 `npm run check:dist-manifest` 均通过；生成 MV3 保留 `activeTab`、`downloads`、`tabs`、`offscreen`、`storage`。 |
-| 浏览器证据边界 | [CI](../../.github/workflows/ci.yml) 使用 Node 20，在单测/构建外仅检查独立 E2E 脚本语法，不实际运行媒体 E2E。本轮没有重跑 Chrome/Edge 实际媒体验收；工作区缺生成样本及其工具，默认 Playwright Chromium 路径也缺，已找到系统 Chrome/Edge 但未验证扩展启动。历史实媒结论不视为本轮回归结果，也未对 `main` 执行当前测试。 |
+| 工作区与远端版本 | [package.json](../../package.json#L1-L6)、源 [manifest.json](../../manifest.json)、新构建 `dist/manifest.json` 与 [package-lock.json](../../package-lock.json#L1-L12) 两处均为 `0.3.0`；V0.3.4-0 已把无效的 `0.2.6.1` 统一为有效 SemVer，四个版本文件一致。 |
+| 文档与 GitHub | [README.md](../../README.md) 未声明项目版本；[CHANGELOG.md](../../CHANGELOG.md) 最近已发布编号仍为 `0.2.6.1`，`[未发布]` 已包含 `V0.3.4-0` 与 `V0.3.3-H3-F` 条目。本轮统计为 459/459；382/382 与 342 为历史统计，不能报作此次通过数。远端只见 `v0.2.6`（`c67c650`），GitHub Releases API 返回空列表；tag 不等于 release。 |
+| 本轮验证 | Windows，Node `24.14.0` / npm `11.9.0`（CI 仍为 Node 20）。干净环境 `npm ci && npm run verify` 通过；Vitest 35/35 个文件、459 项测试全部通过，[Range 套件](../../e2e/media/server-range.test.mjs) 4 项已在收集范围内通过，此前的导入错误未再复现；`npm run build` 与 `npm run check:dist-manifest` 通过，生成 MV3 保留 `activeTab`、`downloads`、`tabs`、`offscreen`、`storage`。 |
+| 浏览器证据边界 | [CI](../../.github/workflows/ci.yml) 使用 Node 20，在单测/构建外仅检查独立 E2E 脚本语法，不实际运行媒体 E2E。本轮在 Windows 实测 Playwright Chromium `159.0.8154.6` 与 Edge `158.0.4370.45`：[生命周期脚本](../../e2e/v034-lifecycle.mjs) 各 28/28 通过，[Worker 单独重启脚本](../../e2e/v034-worker-restart.mjs) 各 15/15 通过。Chrome 稳定版 `158.0.8127.38` 已移除品牌版 `--load-extension`，无法启动未打包扩展，故未取得 Chrome 实测证据；Chromium 仅作同引擎基线，不宣称 Chrome 稳定版通过。 |
 
-版本来源：[修复提交](https://github.com/andonglu/VideoDownloader/commit/a26edab7321c902cf098a6eed9acee13b74269b0)、[默认分支对照提交](https://github.com/andonglu/VideoDownloader/commit/4e399026bc77be37e440c8772868643094899ffd)、[Tags](https://github.com/andonglu/VideoDownloader/tags)、[Releases API](https://api.github.com/repos/andonglu/VideoDownloader/releases)。
+版本来源：[实测提交](https://github.com/andonglu/VideoDownloader/commit/2bbe105990a46e29703d6881353ccbb44652839e)、[历史审查基线](https://github.com/andonglu/VideoDownloader/commit/a26edab7321c902cf098a6eed9acee13b74269b0)、[Tags](https://github.com/andonglu/VideoDownloader/tags)、[Releases API](https://api.github.com/repos/andonglu/VideoDownloader/releases)。
