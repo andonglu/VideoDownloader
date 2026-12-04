@@ -1,9 +1,13 @@
 /**
- * 构建后检查 dist/manifest.json 含有 storage 等必要权限。
+ * 构建后检查版本一致性与 dist/manifest.json 的必要权限。
  * 供 npm run verify 与 CI 在 vite build 之后调用。
  */
 import fs from "node:fs";
 import path from "node:path";
+
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(path.resolve(file), "utf8"));
+}
 
 const dist = path.resolve("dist/manifest.json");
 if (!fs.existsSync(dist)) {
@@ -11,7 +15,31 @@ if (!fs.existsSync(dist)) {
   process.exit(1);
 }
 
+const pkg = readJson("package.json");
+const source = readJson("manifest.json");
+const lock = readJson("package-lock.json");
 const json = JSON.parse(fs.readFileSync(dist, "utf8"));
+
+// 工作版本、扩展版本、lockfile 两处与构建产物必须一致
+const versions = {
+  "package.json": pkg.version,
+  "manifest.json": source.version,
+  "package-lock.json": lock.version,
+  "package-lock.json#packages[\"\"]": lock.packages?.[""]?.version,
+  "dist/manifest.json": json.version,
+};
+const mismatched = Object.entries(versions).filter(
+  ([, version]) => version !== pkg.version
+);
+if (mismatched.length) {
+  console.error(
+    "版本不一致：",
+    mismatched.map(([file, version]) => `${file}=${version}`).join(", "),
+    `；期望 ${pkg.version}`
+  );
+  process.exit(1);
+}
+
 const permissions = Array.isArray(json.permissions) ? json.permissions : [];
 const required = ["activeTab", "downloads", "tabs", "offscreen", "storage"];
 const missing = required.filter((item) => !permissions.includes(item));
@@ -25,4 +53,7 @@ if (missing.length) {
   process.exit(1);
 }
 
-console.log("dist/manifest.json permissions ok:", permissions.join(", "));
+console.log(
+  `dist/manifest.json version ok: ${pkg.version}; permissions ok:`,
+  permissions.join(", ")
+);
