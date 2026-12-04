@@ -4,19 +4,19 @@
 
 ## 最危险的三个问题
 
-### R1 · P0：派发结果未知时仍会释放槽位
+### R1 · P0：派发结果未知时释放槽位（V0.3.4 步骤 1 已收敛并实测）
 
-- **文件与函数**：[background.ts](../../src/background.ts#L1475-L1504) `sendDispatchCommand`、[background.ts](../../src/background.ts#L1570-L1615) `startAdmitted`；对照 [offscreen.ts](../../src/offscreen.ts#L4000-L4035) 快照入口。
-- **条件与证据**：启动请求已经被 Offscreen 接受，回执和随后的快照查询都失败，且本轮尚无可用更新。代码会把快照异常折叠为 `undefined`，最终走与拒绝同样的释放路径。单独丢回执、但快照成功时已有保护，不属于此风险。
-- **影响**：HLS/DASH/Live 实际运行数可能超过对应池上限，任务列表可能将仍在执行的操作标为失败。静态确认分支，双故障的实际发生率未测。
-- **建议与验证**：区分已接受、明确拒绝、结果未知；未知先占槽并二次对账，提供显式恢复，不靠超时盲重派。测试让 Offscreen 已进入活动状态，同时拒绝回执和首轮快照，断言下一项不启动；恢复通信后核对真实请求、队列计数与任务状态。再验证明确拒绝能够正常晋升。
+- **文件与函数**：[background.ts](../../src/background.ts#L1723-L1933) `sendDispatchCommand`、[background.ts](../../src/background.ts#L1934-L1948) `rejectAdmitted`、[background.ts](../../src/background.ts#L1949-L1965) `startAdmitted`；对照 [offscreen.ts](../../src/offscreen.ts#L4198) 快照入口。
+- **条件与证据**：现按三态处理——`{ok:true}` 视为已接受；`{ok:false}` 视为明确拒绝，写失败并用 `rejectAdmitted` 释放；回执缺失且快照查询也失败时返回 `undefined`，`startAdmitted` 读取 `offscreenDispatches` 的 `uncertain` 标记后直接抛出，不经过 `rejectAdmitted`，槽位保持占用。派发前 `markStartFailureIsolation` 已把最小派发意图写入 `chrome.storage.local` 的 `vdStartFailureIsolation`；广播到拒绝且失败状态持久化失败时，隔离标记保留，记录仍可追溯。hydrate 遇到快照中的活动任务先接管，`queued` 且带隔离标记的记录不重新入队。
+- **影响**：原来的「双故障必然释放」已收敛为「未知先占槽、等待快照或显式处置」。残余限制是界面只能显示「等待确认」，浏览器 API 无法证明恰好一次。
+- **验证**：真机脚本 [v034-dispatch-recovery.mjs](../../e2e/v034-dispatch-recovery.mjs) 的 H1 场景（Offscreen 已接管 + 本地记录仍为 `queued` + 隔离标记 + 仅终止 Worker）在 Chromium `159.0.8154.6` 与 Edge `158.0.4370.45` 上验证：不重派、槽位不释放、H3 保持排队、标记保留，H1 完成后标记被清除且各分片只请求一次；单测见 [persistHydrate.test.ts](../../src/persistHydrate.test.ts)。
 
-### R2 · P0：Direct 原生下载与 IndexedDB 绑定非原子
+### R2 · P0：Direct 原生下载与 IndexedDB 绑定非原子（V0.3.4 步骤 1 已收敛并实测）
 
-- **文件与函数**：[background.ts](../../src/background.ts#L1789-L1818) `startDirectChromeDownload`、[background.ts](../../src/background.ts#L1841-L1945) `hydrateDirectTasks`。
-- **条件与证据**：`chrome.downloads.download` 已接受请求，Worker 在持久化 `chromeDownloadId` 前中断，旧记录仍是可重新排队的状态；恢复对账依赖已绑定的原生 ID。已有隔离只覆盖代码执行到错误处理的路径，不能替代先写派发意图。
-- **影响**：恢复后可能创建第二个原生下载，第一份下载或文件不再归属本任务。静态确认窗口，未做真实中断复现。
-- **建议与验证**：原生调用前持久化尝试身份；没有可信的绑定时进入待对账，无法确定时不自动发起第二次。用可控 HTTP URL，在确认 Chrome 已创建项但 IDB 未绑定时终止 Worker，检查 `chrome.downloads.search`、服务器请求和数据库的三方结果；同时验证明确未接受的任务仍可恢复。
+- **文件与函数**：[background.ts](../../src/background.ts#L2169-L2247) `startDirectChromeDownload`、[background.ts](../../src/background.ts#L2113-L2135) `hasUnboundDirectAttempt`、[background.ts](../../src/background.ts#L2248-L2330) `hydrateDirectTasks`。
+- **条件与证据**：`chrome.downloads.download` 前先持久化 `startAttemptId`。重启恢复时，记录没有 `chromeDownloadId` 但处于 `queued`（带尝试 ID）、`downloading` 或 `paused`（带尝试 ID）即视为「可能已在浏览器中创建」，改为入队等待确认并写入「等待确认：浏览器可能已有下载，请先检查浏览器下载列表；取消只会放弃扩展跟踪」，不再自动重派；暂停/继续返回 `ok:false`，取消放弃扩展跟踪但不删除浏览器下载。
+- **影响**：恢复后不会创建第二个原生项；代价是该记录只能由用户核对浏览器下载列表后显式处置。
+- **验证**：真机脚本 D2 场景（原生下载已接受、Worker 在绑定 ID 前终止、记录被重建为未绑定派发意图）在 Chromium `159.0.8154.6` 与 Edge `158.0.4370.45` 上验证：仅 1 个原生下载、文件 262144 字节完整、恢复后为「等待确认」、HLS-C 未被提前放行、暂停/继续被拒绝、取消成功；D1 场景验证原生接受后仅终止 Worker 时按 `chromeDownloadId` 重连且无第二项。单测见 [directDownload.test.ts](../../src/directDownload.test.ts)。
 
 ### R3 · P0：直播停止成功不代表终态已提交
 
