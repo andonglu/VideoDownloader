@@ -220,6 +220,28 @@ async function flush(): Promise<void> {
 }
 
 
+/** 让 Background 对账消息返回指定结论，用完恢复默认实现 */
+async function withReconcile<T>(
+  response: unknown,
+  fn: () => Promise<T>
+): Promise<T> {
+  env.sendMessage.mockImplementation(async (message: unknown) => {
+    env.sent.push(message as SentMessage);
+    if ((message as { type?: string }).type === "RECONCILE_MERGED_EXPORT") {
+      return response;
+    }
+    return undefined;
+  });
+  try {
+    return await fn();
+  } finally {
+    env.sendMessage.mockImplementation(async (message: unknown) => {
+      env.sent.push(message as SentMessage);
+      return undefined;
+    });
+  }
+}
+
 /** 合并入口在自动导出成功后才返回 ok；这两个用例只关心合并本身 */
 async function withSuccessfulExport<T>(fn: () => Promise<T>): Promise<T> {
   env.sendMessage.mockImplementation(async (message: unknown) => {
@@ -487,5 +509,92 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
 
     const second = broadcasts(taskId).at(-1);
     expect(second?.export?.status).toBe("failed");
+  });
+});
+
+describe("V0.3.4 导出恢复对账（Offscreen）", () => {
+  /** 造一条「已合并、保存已发起但结果未确认」的持久化记录 */
+  async function seedPendingExport(
+    taskId: string,
+    patch: Partial<HlsStorageTask> = {}
+  ): Promise<void> {
+    await putTask(
+      record(taskId, {
+        status: "completed",
+        totalSegments: 1,
+        completedSegments: 1,
+        totalBytes: SEGMENT_BYTES,
+        plan: plan([`${BASE}/s0.ts`]),
+        merge: { status: "merged", updatedAt: 2_000 },
+        export: {
+          status: "saving",
+          filename: "VideoDownloader/a.mp4",
+          startedAt: 3_000,
+          updatedAt: 3_000,
+        },
+        audioExport: {
+          status: "saving",
+          filename: "VideoDownloader/a.m4a",
+          startedAt: 3_100,
+          updatedAt: 3_100,
+        },
+        ...patch,
+      })
+    );
+
+    await saveSegments([segment(taskId, "media", 0, `${BASE}/s0.ts`)]);
+  }
+
+  function reconcileMessages() {
+    return env.sent.filter(
+      (message) => message.type === "RECONCILE_MERGED_EXPORT"
+    ) as unknown as Array<{
+      filename?: string;
+      startedAt?: number;
+    }>;
+  }
+
+  it("原生下载已完成时恢复为已保存，不误判失败", async () => {
+    const taskId = "v034-reconcile-saved";
+    await seedPendingExport(taskId);
+
+    await withReconcile({ status: "saved" }, restoreHls);
+
+    const last = broadcasts(taskId).at(-1);
+    expect(last?.export?.status).toBe("saved");
+    expect(last?.export?.error).toBeUndefined();
+    expect(last?.audioExport?.status).toBe("saved");
+
+    const queries = reconcileMessages();
+    expect(queries.map((item) => item.filename).sort()).toEqual([
+      "VideoDownloader/a.m4a",
+      "VideoDownloader/a.mp4",
+    ]);
+    // 查询时间窗使用发起保存的时间，而不是恢复时间
+    expect(queries.find((item) => item.filename?.endsWith(".mp4"))?.startedAt).toBe(
+      3_000
+    );
+  });
+
+  it("原生下载仍在进行时保持待确认", async () => {
+    const taskId = "v034-reconcile-pending";
+    await seedPendingExport(taskId);
+
+    await withReconcile({ status: "pending" }, restoreHls);
+
+    const last = broadcasts(taskId).at(-1);
+    expect(last?.export?.status).toBe("unknown");
+    expect(last?.audioExport?.status).toBe("unknown");
+  });
+
+  it("对账无结论时保持待确认，等待用户显式重试", async () => {
+    const taskId = "v034-reconcile-unknown";
+    await seedPendingExport(taskId);
+
+    // 默认 sendMessage 返回 undefined，模拟 Background 尚未就绪
+    await restoreHls();
+
+    const last = broadcasts(taskId).at(-1);
+    expect(last?.export?.status).toBe("unknown");
   });
 });

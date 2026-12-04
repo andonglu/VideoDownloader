@@ -129,6 +129,12 @@ import type {
   StoredLiveTask,
   StoredLiveTrack,
 } from "./types/liveStorage";
+import { liveTaskFromRecord } from "./types/liveStorage";
+import {
+  resolveSaveOutcome,
+  type ExportSaveResponse,
+  type ReconcileMergedExportResponse,
+} from "./services/exportReconcile";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -1406,6 +1412,23 @@ async function restoreTasks(): Promise<void> {
 
       const snapshot = rebuildTaskSnapshot(record, segments);
 
+      // 上次保存已发起但结果未确认：先用原生下载记录对账，
+      // 避免把已保存的产物误判为失败后重试出重复文件。
+      const needsReconcile =
+        snapshot.export?.status === "unknown" ||
+        snapshot.audioExport?.status === "unknown";
+
+      if (needsReconcile) {
+        snapshot.export = await reconcileExportState(
+          snapshot.export,
+          record.taskId
+        );
+        snapshot.audioExport = await reconcileExportState(
+          snapshot.audioExport,
+          record.taskId
+        );
+      }
+
       tasks.set(record.taskId, snapshot);
 
       const data = rebuildRuntimeData(record, segments);
@@ -1438,6 +1461,17 @@ async function restoreTasks(): Promise<void> {
 
       // 上报给 Background（SC 重建后即由其广播给 Popup）
       broadcast(snapshot);
+
+      // 对账结果落库，避免下次重启重复查询；失败只告警
+      if (needsReconcile) {
+        const runtime = runtimes.get(record.taskId);
+
+        if (runtime) {
+          void persistRecord(runtime).catch((error) => {
+            console.warn("导出对账结果持久化失败：", error);
+          });
+        }
+      }
     }
   })().finally(() => {
     restoring = null;
@@ -1744,7 +1778,7 @@ function setExportState(
   taskId: string,
   kind: HlsExportKind,
   state: HlsExportState
-): void {
+): Promise<void> {
   update(
     taskId,
     kind === "audio"
@@ -1752,14 +1786,12 @@ function setExportState(
       : { export: state }
   );
 
-  // 「保存中」是瞬态，不落库，避免重启后卡片卡在保存中；
-  // 终态（已保存 / 保存失败）落库，供重启后展示与重试保存。
-  if (state.status === "saving") return;
-
   const runtime = runtimes.get(taskId);
-  if (!runtime) return;
+  if (!runtime) return Promise.resolve();
 
-  void persistRecord(runtime).catch((error) => {
+  // 「保存中」也要落库：保存可能恰好在此刻中断，重启后需要用这条意图
+  // 对账原生下载记录，而不是直接判失败重试。
+  return persistRecord(runtime).catch((error) => {
     console.warn("导出状态持久化失败：", error);
   });
 }
@@ -1810,7 +1842,7 @@ async function exportTrack(
   } catch (error) {
     const message = errorText(error);
 
-    setExportState(taskId, kind, {
+    void setExportState(taskId, kind, {
       status: "failed",
       error: message,
       updatedAt: Date.now(),
@@ -1826,11 +1858,18 @@ async function exportTrack(
     kind
   );
 
-  setExportState(taskId, kind, {
+  const startedAt = Date.now();
+
+  // 先落库保存意图再发起原生保存：若进程在保存期间退出，
+  // 重启后据此对账，既不会误报成功，也不会重复保存。
+  await setExportState(taskId, kind, {
     status: "saving",
     filename,
-    updatedAt: Date.now(),
+    startedAt,
+    updatedAt: startedAt,
   });
+
+  let dispatched = false;
 
   try {
     // 先校验再落盘，避免把残缺容器写进下载目录
@@ -1841,28 +1880,49 @@ async function exportTrack(
 
     const objectUrl = URL.createObjectURL(product.blob);
 
-    let response: {
-      ok?: boolean;
-      error?: string;
-    } | undefined;
+    let response: ExportSaveResponse | undefined;
 
     try {
+      // 发送后原生下载可能已经生效，回执丢失时只能算「待确认」
+      dispatched = true;
+
       response = (await chrome.runtime.sendMessage({
         type: "EXPORT_MERGED_BLOB",
         taskId,
         tabId: task.tabId,
         url: objectUrl,
         filename,
-      })) as typeof response;
+      })) as ExportSaveResponse | undefined;
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
 
-    if (!response?.ok) {
-      throw new Error(response?.error ?? "保存失败");
+    const outcome = resolveSaveOutcome(response);
+
+    if (outcome.status === "failed") {
+      void setExportState(taskId, kind, {
+        status: "failed",
+        filename,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return outcome.error;
     }
 
-    setExportState(taskId, kind, {
+    if (outcome.status === "unknown") {
+      void setExportState(taskId, kind, {
+        status: "unknown",
+        filename,
+        startedAt,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return outcome.error;
+    }
+
+    void setExportState(taskId, kind, {
       status: "saved",
       // 记录应用声明的相对路径（不含下载目录），而非背景返回的绝对路径
       filename,
@@ -1875,9 +1935,12 @@ async function exportTrack(
   } catch (error) {
     const message = errorText(error);
 
-    setExportState(taskId, kind, {
-      status: "failed",
+    // 已发起保存后的异常：下载可能已经生效，标记待确认交给对账，
+    // 不能直接判失败，否则显式重试会多出一个文件。
+    void setExportState(taskId, kind, {
+      status: dispatched ? "unknown" : "failed",
       filename,
+      startedAt,
       error: message,
       updatedAt: Date.now(),
     });
@@ -1925,6 +1988,68 @@ async function exportTask(taskId: string): Promise<{
   return defaultTaskIoLock.run(taskId, "merge-export", async () =>
     exportTaskCore(taskId)
   );
+}
+
+/** 可对账的导出状态：HLS / DASH / Live 共用 */
+interface ReconcilableExportState {
+  status: "saving" | "saved" | "failed" | "unknown";
+  filename?: string;
+  error?: string;
+  startedAt?: number;
+  updatedAt: number;
+}
+
+/**
+ * 对账「保存结果待确认」的导出状态。
+ *
+ * 只查询原生下载记录，不发起新的保存：
+ * - 已保存：直接转成 saved；
+ * - 仍在下载：保持 unknown，等待下次确认；
+ * - 中断或无记录：转成 failed，允许用户显式重试；
+ * - 查询失败：保持 unknown，避免误判后重试产生重复文件。
+ */
+async function reconcileExportState<T extends ReconcilableExportState>(
+  state: T | undefined,
+  taskId: string
+): Promise<T | undefined> {
+  if (!state || state.status !== "unknown" || !state.filename) {
+    return state;
+  }
+
+  try {
+    const response = (await chrome.runtime.sendMessage({
+      type: "RECONCILE_MERGED_EXPORT",
+      taskId,
+      filename: state.filename,
+      startedAt: state.startedAt ?? state.updatedAt,
+    })) as ReconcileMergedExportResponse | undefined;
+
+    if (!response || typeof response.status !== "string") {
+      return state;
+    }
+
+    if (response.status === "saved") {
+      return {
+        ...state,
+        status: "saved",
+        error: undefined,
+        updatedAt: Date.now(),
+      } as T;
+    }
+
+    if (response.status === "failed") {
+      return {
+        ...state,
+        status: "failed",
+        error: response.error ?? "未找到保存记录，可重试保存",
+        updatedAt: Date.now(),
+      } as T;
+    }
+
+    return state;
+  } catch {
+    return state;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2649,11 +2774,19 @@ async function exportDashTaskCore(taskId: string): Promise<{
     taskId
   );
 
+  const startedAt = Date.now();
+
+  // 先落库保存意图再发起原生保存，供重启后对账
   setDashExportState(runtime, {
     status: "saving",
     filename,
-    updatedAt: Date.now(),
+    startedAt,
+    updatedAt: startedAt,
   });
+
+  await runtime.snapshotChain.catch(() => {});
+
+  let dispatched = false;
 
   try {
     // 先校验再落盘，避免把残缺容器写进下载目录
@@ -2661,22 +2794,45 @@ async function exportDashTaskCore(taskId: string): Promise<{
 
     const objectUrl = URL.createObjectURL(product.blob);
 
-    let response: { ok?: boolean; error?: string } | undefined;
+    let response: ExportSaveResponse | undefined;
 
     try {
+      dispatched = true;
+
       response = (await chrome.runtime.sendMessage({
         type: "EXPORT_MERGED_BLOB",
         taskId,
         tabId: runtime.task.tabId,
         url: objectUrl,
         filename,
-      })) as typeof response;
+      })) as ExportSaveResponse | undefined;
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
 
-    if (!response?.ok) {
-      throw new Error(response?.error ?? "保存失败");
+    const outcome = resolveSaveOutcome(response);
+
+    if (outcome.status === "failed") {
+      setDashExportState(runtime, {
+        status: "failed",
+        filename,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return { ok: false, error: outcome.error };
+    }
+
+    if (outcome.status === "unknown") {
+      setDashExportState(runtime, {
+        status: "unknown",
+        filename,
+        startedAt,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return { ok: false, error: outcome.error };
     }
 
     setDashExportState(runtime, {
@@ -2691,9 +2847,11 @@ async function exportDashTaskCore(taskId: string): Promise<{
   } catch (error) {
     const message = errorText(error);
 
+    // 已发起保存后的异常：下载可能已经生效，交给对账判定
     setDashExportState(runtime, {
-      status: "failed",
+      status: dispatched ? "unknown" : "failed",
       filename,
+      startedAt,
       error: message,
       updatedAt: Date.now(),
     });
@@ -3596,33 +3754,6 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
   return run;
 }
 
-function liveTaskFromRecord(
-  record: StoredLiveTask
-): LiveRecordingTask {
-  return {
-    id: record.taskId,
-    tabId: record.tabId ?? 0,
-    sourceUrl: record.sourceUrl,
-    url: record.playlistUrl,
-    status: record.status,
-    kind: record.kind,
-    segments: record.segments,
-    audioSegments: record.audioSegments,
-    bytes: record.bytes,
-    lastMediaSequence: record.lastMediaSequence,
-    refreshes: record.refreshes,
-    retries: record.retries,
-    hasAudio: Boolean(record.audio),
-    merge: record.merge,
-    export: record.export,
-    audioExport: record.audioExport,
-    error: record.error,
-    stopReason: record.stopReason,
-    startedAt: record.startedAt,
-    updatedAt: record.updatedAt,
-  };
-}
-
 async function restoreLiveTrack(
   record: StoredLiveTrack,
   taskId: string
@@ -3688,6 +3819,28 @@ function restoreLiveTasks(): Promise<void> {
 
       if (record.status === "queued" || record.status === "stopped" || record.status === "failed") {
         const snapshot = liveTaskFromRecord(record);
+
+        // 上次保存结果未确认：先用原生下载记录对账
+        const needsReconcile =
+          snapshot.export?.status === "unknown" ||
+          snapshot.audioExport?.status === "unknown";
+
+        if (needsReconcile) {
+          snapshot.export = await reconcileExportState(
+            snapshot.export,
+            record.taskId
+          );
+          snapshot.audioExport = await reconcileExportState(
+            snapshot.audioExport,
+            record.taskId
+          );
+
+          await updateStoredLiveTask(record.taskId, {
+            export: snapshot.export,
+            audioExport: snapshot.audioExport,
+          });
+        }
+
         liveTasks.set(record.taskId, snapshot);
         broadcastLive(snapshot);
         continue;
@@ -3775,20 +3928,16 @@ function setLiveExportState(
   taskId: string,
   kind: "video" | "audio",
   state: HlsExportState
-): void {
-  updateLive(
-    taskId,
+): Promise<void> {
+  const patch =
     kind === "audio"
       ? { audioExport: state }
-      : { export: state }
-  );
+      : { export: state };
 
-  void updateStoredLiveTask(
-    taskId,
-    kind === "audio"
-      ? { audioExport: state }
-      : { export: state }
-  ).catch((error) => {
+  updateLive(taskId, patch);
+
+  // 返回持久化 Promise，调用方可在发起原生保存前等待「保存意图」落库
+  return updateStoredLiveTask(taskId, patch).catch((error) => {
     console.warn("直播导出状态持久化失败：", error);
   });
 }
@@ -3901,7 +4050,7 @@ async function exportLiveTrack(
     product = await liveMergedProduct(taskId, kind, stored);
   } catch (error) {
     const message = errorText(error);
-    setLiveExportState(taskId, kind, {
+    void setLiveExportState(taskId, kind, {
       status: "failed",
       error: message,
       updatedAt: Date.now(),
@@ -3916,11 +4065,17 @@ async function exportLiveTrack(
     kind
   );
 
-  setLiveExportState(taskId, kind, {
+  const startedAt = Date.now();
+
+  // 先落库保存意图再发起原生保存，供重启后对账
+  await setLiveExportState(taskId, kind, {
     status: "saving",
     filename,
-    updatedAt: Date.now(),
+    startedAt,
+    updatedAt: startedAt,
   });
+
+  let dispatched = false;
 
   try {
     const integrity = await verifyMergedBlob(
@@ -3929,25 +4084,48 @@ async function exportLiveTrack(
     );
     const objectUrl = URL.createObjectURL(product.blob);
 
-    let response: { ok?: boolean; error?: string } | undefined;
+    let response: ExportSaveResponse | undefined;
 
     try {
+      dispatched = true;
+
       response = (await chrome.runtime.sendMessage({
         type: "EXPORT_MERGED_BLOB",
         taskId,
         tabId: task.tabId,
         url: objectUrl,
         filename,
-      })) as typeof response;
+      })) as ExportSaveResponse | undefined;
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
 
-    if (!response?.ok) {
-      throw new Error(response?.error ?? "保存失败");
+    const outcome = resolveSaveOutcome(response);
+
+    if (outcome.status === "failed") {
+      void setLiveExportState(taskId, kind, {
+        status: "failed",
+        filename,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return outcome.error;
     }
 
-    setLiveExportState(taskId, kind, {
+    if (outcome.status === "unknown") {
+      void setLiveExportState(taskId, kind, {
+        status: "unknown",
+        filename,
+        startedAt,
+        error: outcome.error,
+        updatedAt: Date.now(),
+      });
+
+      return outcome.error;
+    }
+
+    void setLiveExportState(taskId, kind, {
       status: "saved",
       filename,
       bytes: product.bytes,
@@ -3958,9 +4136,12 @@ async function exportLiveTrack(
     return undefined;
   } catch (error) {
     const message = errorText(error);
-    setLiveExportState(taskId, kind, {
-      status: "failed",
+
+    // 已发起保存后的异常：下载可能已经生效，交给对账判定
+    void setLiveExportState(taskId, kind, {
+      status: dispatched ? "unknown" : "failed",
       filename,
+      startedAt,
       error: message,
       updatedAt: Date.now(),
     });
@@ -4030,6 +4211,7 @@ function persistDashSnapshot(
     task.merge?.status === "failed" ||
     task.export?.status === "saving" ||
     task.export?.status === "saved" ||
+    task.export?.status === "unknown" ||
     task.export?.status === "failed";
 
   const now = Date.now();
@@ -4204,6 +4386,13 @@ function restoreDashTasks(): Promise<void> {
       const active =
         task.status === "downloading" || task.status === "paused";
 
+      // 上次保存结果未确认：先用原生下载记录对账
+      const needsReconcile = task.export?.status === "unknown";
+
+      if (needsReconcile) {
+        task.export = await reconcileExportState(task.export, task.id);
+      }
+
       if (active) {
         task.status = "paused";
         const runtime: DashRuntime = {
@@ -4224,6 +4413,10 @@ function restoreDashTasks(): Promise<void> {
       }
 
       dashTasks.set(task.id, task);
+
+      // 对账结果落库，避免下次重启重复查询
+      if (needsReconcile) persistDashSnapshot(task, true);
+
       broadcastDash(task);
     }
 

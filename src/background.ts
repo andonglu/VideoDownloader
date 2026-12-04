@@ -46,6 +46,11 @@ import {
 import {
   rebuildTaskSnapshot,
 } from "./services/hlsRecovery";
+import {
+  classifyReconcileDownloads,
+  exportFilenamePattern,
+  type ReconcileMergedExportResponse,
+} from "./services/exportReconcile";
 
 import type {
   HlsFetchResult,
@@ -2901,12 +2906,50 @@ const CONTROL_MESSAGES: Record<string, string> = {
  * Offscreen 创建的 blob: URL 必须在下载结束后才能回收，
  * 因此这里等 onChanged 报告完成（或中断）后再回应。
  */
-function waitForDownload(
+/** 读取单个原生下载的当前状态；查询失败时返回 undefined */
+async function findDownload(
+  downloadId: number
+): Promise<chrome.downloads.DownloadItem | undefined> {
+  try {
+    const [item] = await chrome.downloads.search({ id: downloadId });
+    return item;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 原生下载已进入终态时给出结算结果；仍在进行中返回 undefined */
+function settledDownloadResult(
+  item: chrome.downloads.DownloadItem
+): { ok: boolean; error?: string } | undefined {
+  if (item.state === "complete") return { ok: true };
+  if (item.state === "interrupted") {
+    return { ok: false, error: item.error || "下载被中断" };
+  }
+  return undefined;
+}
+
+/**
+ * 等待原生下载进入终态。
+ *
+ * 只监听 onChanged 会漏掉「下载已完成但事件早于订阅」的竞态，
+ * 因此先查询一次当前状态，订阅后再补查一次。
+ * 超时返回 pending：下载可能仍在进行，调用方应标记「结果待确认」，
+ * 不能直接当作失败重试，否则会多出一个文件。
+ */
+async function waitForDownload(
   downloadId: number,
   timeoutMs = 30_000
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; pending?: boolean }> {
+  const initial = await findDownload(downloadId);
+
+  if (initial) {
+    const settled = settledDownloadResult(initial);
+    if (settled) return settled;
+  }
+
   return new Promise((resolve) => {
-    let settled = false;
+    let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const listener = (delta: chrome.downloads.DownloadDelta) => {
@@ -2925,9 +2968,10 @@ function waitForDownload(
     function finish(result: {
       ok: boolean;
       error?: string;
+      pending?: boolean;
     }) {
-      if (settled) return;
-      settled = true;
+      if (done) return;
+      done = true;
 
       if (timer) clearTimeout(timer);
 
@@ -2936,12 +2980,52 @@ function waitForDownload(
     }
 
     timer = setTimeout(
-      () => finish({ ok: false, error: "保存超时" }),
+      () =>
+        finish({
+          ok: false,
+          error: "保存超时，结果未确认",
+          pending: true,
+        }),
       timeoutMs
     );
 
     chrome.downloads.onChanged.addListener(listener);
+
+    // 订阅完成后再补查，覆盖「查询与订阅之间完成」的窗口
+    void findDownload(downloadId).then((item) => {
+      const result = item && settledDownloadResult(item);
+      if (result) finish(result);
+    });
   });
+}
+
+/**
+ * 对账一次「已发起但结果未确认」的保存。
+ *
+ * 按文件名与发起时间窗查询原生下载：complete 视为已保存，
+ * in_progress 继续等待确认，interrupted / 无记录才允许显式重试。
+ */
+async function reconcileMergedExport(
+  filename: string,
+  startedAt: number
+): Promise<ReconcileMergedExportResponse> {
+  if (!filename || !Number.isFinite(startedAt)) {
+    return { status: "pending", error: "缺少对账参数" };
+  }
+
+  try {
+    const records = await chrome.downloads.search({
+      filenameRegex: exportFilenamePattern(filename),
+      // 时间窗向前留 2 秒余量，吸收 Offscreen 与 Background 的时钟差
+      startedAfter: new Date(Math.max(0, startedAt - 2_000)).toISOString(),
+      limit: 20,
+      orderBy: ["-startTime"],
+    });
+
+    return classifyReconcileDownloads(records);
+  } catch (error) {
+    return { status: "pending", error: String(error) };
+  }
 }
 
 /**
@@ -3839,6 +3923,20 @@ chrome.runtime.onMessage.addListener(
         });
 
       // 等待下载结束再回应，Offscreen 收到后才回收 blob: URL
+      return true;
+    }
+
+    // Offscreen 恢复「保存结果待确认」的任务时，用原生下载记录对账
+    if (message?.type === "RECONCILE_MERGED_EXPORT") {
+      reconcileMergedExport(
+        String(message.filename ?? ""),
+        Number(message.startedAt)
+      )
+        .then(sendResponse)
+        .catch((error: unknown) => {
+          sendResponse({ status: "pending", error: String(error) });
+        });
+
       return true;
     }
 

@@ -971,6 +971,10 @@ function audioText(task: HlsDownloadTask): string {
     return `${head} · 正在保存…`;
   }
 
+  if (exp?.status === "unknown") {
+    return `${head} · 保存结果待确认，可重试保存`;
+  }
+
   if (exp?.status === "saved") {
     return (
       `${head} · 已保存（` +
@@ -1052,6 +1056,8 @@ export function HlsDownloadStatus({
 
         if (exp?.status === "saving") {
           text = `${merged} · 正在保存…`;
+        } else if (exp?.status === "unknown") {
+          text = `${merged} · 保存结果待确认，可重试保存`;
         } else if (exp?.status === "saved") {
           text =
             `${merged} · 已保存（` +
@@ -1283,7 +1289,9 @@ export function LiveRecordingStatus({
             ? " · 已保存"
             : task.export.status === "failed"
               ? ` · 保存失败：${normalizeErrorMessage(task.export.error)}`
-              : " · 保存中…"
+              : task.export.status === "unknown"
+                ? " · 保存结果待确认，可重试保存"
+                : " · 保存中…"
           : "";
 
         return base + merge + exp;
@@ -1443,6 +1451,8 @@ export function DashDownloadStatus({
 
         if (exp?.status === "saving") {
           text = `${merged} · 正在保存…`;
+        } else if (exp?.status === "unknown") {
+          text = `${merged} · 保存结果待确认，可重试保存`;
         } else if (exp?.status === "saved") {
           text =
             `${merged} · 已保存（` +

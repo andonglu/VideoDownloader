@@ -26,6 +26,7 @@ import type {
 import type { HlsRendition } from "../types/hls";
 import type { SegmentDownloadResult } from "./hlsDownloader";
 import type { HlsFragmentPlan } from "./hlsFragments";
+import { toPendingExportState } from "./exportReconcile";
 
 const VIDEO_INIT = "init";
 const VIDEO_MEDIA = "media";
@@ -408,21 +409,22 @@ function toMergeState(
   return merge;
 }
 
-/** 由持久化记录还原导出状态；瞬态的「保存中」重启后转为可重试的失败 */
+/**
+ * 由持久化记录还原导出状态；
+ * 瞬态的「保存中」重启后转为「结果待确认」，由原生下载记录对账。
+ */
 function toExportState(
   state?: HlsExportState
 ): HlsExportState | undefined {
   if (!state) return undefined;
 
-  if (state.status === "saving") {
-    return {
-      ...state,
-      status: "failed",
-      error: state.error ?? "上次保存未完成，可重试",
-    };
-  }
-
-  return state;
+  return toPendingExportState({
+    ...state,
+    error:
+      state.status === "saving"
+        ? state.error ?? "上次保存结果未确认，可重试"
+        : state.error,
+  });
 }
 
 /**

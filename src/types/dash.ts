@@ -252,7 +252,8 @@ export interface DashMergeState {
 
 /** 合并产物保存到下载目录的状态 */
 export interface DashExportState {
-  status: "saving" | "saved" | "failed";
+  /** `unknown`：已发起保存但结果未确认，需对账后再决定是否重试 */
+  status: "saving" | "saved" | "failed" | "unknown";
 
   /** 落盘文件名（不含下载目录） */
   filename?: string;
@@ -263,10 +264,13 @@ export interface DashExportState {
   /** 容器完整性校验结论 */
   integrity?: string;
 
-  /** 失败原因 */
+  /** 失败原因 / 待确认说明 */
   error?: string;
 
   updatedAt: number;
+
+  /** 发起保存的时间，用于重启后对账原生下载记录 */
+  startedAt?: number;
 }
 
 /** Offscreen 上报 DASH 任务进度 */

@@ -142,6 +142,15 @@ describe("canDeleteUnifiedTask", () => {
 
     expect(
       canDeleteUnifiedTask(
+        hls({
+          status: "completed",
+          export: { status: "unknown", updatedAt: 3 },
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      canDeleteUnifiedTask(
         dash({
           status: "completed",
           export: { status: "saving", updatedAt: 3 },
@@ -210,6 +219,24 @@ describe("canReexportUnifiedTask", () => {
     );
     expect(
       reexportActionLabel(hls({ merge: merged, export: { status: "failed", updatedAt: 4 } }))
+    ).toBe("重试保存");
+    // 保存结果待确认：不自动重试，但允许用户显式重试
+    expect(
+      canReexportUnifiedTask(
+        hls({ merge: merged, export: { status: "unknown", updatedAt: 4 } })
+      )
+    ).toBe(true);
+    expect(
+      reexportActionLabel(hls({ merge: merged, export: { status: "unknown", updatedAt: 4 } }))
+    ).toBe("重试保存");
+    expect(
+      reexportActionLabel(
+        hls({
+          merge: merged,
+          export: { status: "saved", updatedAt: 4 },
+          audioExport: { status: "unknown", updatedAt: 5 },
+        })
+      )
     ).toBe("重试保存");
     expect(canReexportUnifiedTask(dash({ merge: merged }))).toBe(true);
     expect(canReexportUnifiedTask(live({ merge: merged }))).toBe(true);

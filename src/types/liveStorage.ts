@@ -20,6 +20,7 @@ import type {
   LiveRecordingStopReason,
   LiveRecordingTask,
 } from "./live";
+import { toPendingExportState } from "../services/exportReconcile";
 
 /** 一条轨道的恢复信息 */
 export interface StoredLiveTrack {
@@ -61,6 +62,21 @@ export interface StoredLiveTask {
 }
 
 
+/** 重启后仍看到「保存中」说明已发起但终态未知，交给原生下载对账 */
+function pendingExport(
+  state: HlsExportState | undefined
+): HlsExportState | undefined {
+  if (!state) return undefined;
+
+  return toPendingExportState({
+    ...state,
+    error:
+      state.status === "saving"
+        ? state.error ?? "上次保存结果未确认，可重试"
+        : state.error,
+  });
+}
+
 export function liveTaskFromRecord(
   record: StoredLiveTask
 ): LiveRecordingTask {
@@ -79,8 +95,8 @@ export function liveTaskFromRecord(
     retries: record.retries,
     hasAudio: Boolean(record.audio),
     merge: record.merge,
-    export: record.export,
-    audioExport: record.audioExport,
+    export: pendingExport(record.export),
+    audioExport: pendingExport(record.audioExport),
     error: record.error,
     stopReason: record.stopReason,
     startedAt: record.startedAt,

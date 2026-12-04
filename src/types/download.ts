@@ -15,8 +15,17 @@ export type HlsDownloadStatus =
 /** 合并状态：由 Offscreen 在执行合并时上报 */
 export type HlsMergeStatus = "merging" | "merged" | "failed";
 
-/** 导出（保存到下载目录）状态：合并成功后自动执行 */
-export type HlsExportStatus = "saving" | "saved" | "failed";
+/**
+ * 导出（保存到下载目录）状态：合并成功后自动执行。
+ *
+ * `unknown` 表示已发起保存但结果未确认（例如进程重启丢失回执），
+ * 恢复时需要用原生下载记录对账，不能直接当作失败自动重试。
+ */
+export type HlsExportStatus =
+  | "saving"
+  | "saved"
+  | "failed"
+  | "unknown";
 
 /** 合并产物的完整性校验结果 */
 export interface HlsExportState {
@@ -32,11 +41,14 @@ export interface HlsExportState {
   /** 容器完整性校验结论，例如「TS 同步字节 0x47」 */
   integrity?: string;
 
-  /** 失败原因 */
+  /** 失败原因 / 待确认说明 */
   error?: string;
 
   /** 最近更新时间 */
   updatedAt: number;
+
+  /** 发起保存的时间，用于重启后对账原生下载记录 */
+  startedAt?: number;
 }
 
 /**

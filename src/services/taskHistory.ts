@@ -63,7 +63,14 @@ export function reexportActionLabel(
   const audioExp =
     item.kind === "dash" ? undefined : item.task.audioExport?.status;
 
-  if (exp === "failed" || audioExp === "failed") return "重试保存";
+  if (
+    exp === "failed" ||
+    exp === "unknown" ||
+    audioExp === "failed" ||
+    audioExp === "unknown"
+  ) {
+    return "重试保存";
+  }
   return "重新导出";
 }
 
