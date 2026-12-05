@@ -6,6 +6,8 @@ import type { LiveRecordingTask } from "../types/live";
 import type { UnifiedDownloadTask } from "../types/task";
 
 import {
+  canBulkClearUnifiedTask,
+  canConfirmUnifiedTask,
   canDeleteUnifiedTask,
   canReexportUnifiedTask,
   reexportActionLabel,
@@ -207,6 +209,57 @@ describe("canDeleteUnifiedTask", () => {
   });
 });
 
+describe("canBulkClearUnifiedTask", () => {
+  const saved = { status: "saved", updatedAt: 3 } as const;
+
+  it("直链只允许统一阶段已完成，未知旧状态不放行", () => {
+    for (const status of ["completed", "queued", "downloading", "paused", "failed", "canceled", "legacy"] as const) {
+      const item = {
+        kind: "direct",
+        task: { id: "file-1", tabId: 1, sourceUrl: "https://cdn.test/a.mp4", status, bytes: 1, startedAt: 1, updatedAt: 2 },
+      } as UnifiedDownloadTask;
+      expect(canBulkClearUnifiedTask(item), status).toBe(status === "completed");
+    }
+  });
+
+  it("三类流媒体结束后仍需主产物确认保存；不改变单删资格", () => {
+    for (const make of [hls, dash, live]) {
+      expect(canBulkClearUnifiedTask(make({ export: saved }))).toBe(true);
+      expect(canDeleteUnifiedTask(make())).toBe(true);
+      expect(canBulkClearUnifiedTask(make())).toBe(false);
+      for (const status of ["unknown", "failed", "saving"] as const) {
+        expect(canBulkClearUnifiedTask(make({ export: { status, updatedAt: 3 } }))).toBe(false);
+      }
+      for (const status of ["merging", "failed"] as const) {
+        expect(canBulkClearUnifiedTask(make({ export: saved, merge: { status, updatedAt: 3 } }))).toBe(false);
+      }
+      expect(canBulkClearUnifiedTask(make({ status: "failed", export: saved }))).toBe(false);
+    }
+  });
+
+  it("HLS 点播和直播的独立音轨也要保存，已复用的音轨无需单独保存", () => {
+    const audio = {
+      groupId: "audio", name: "main", url: "https://cdn.test/audio.m3u8", status: "completed" as const,
+      total: 2, completed: 2, bytes: 5, updatedAt: 2,
+    };
+    type ExportPatch = Pick<HlsDownloadTask, "merge" | "export" | "audioExport">;
+    for (const make of [
+      (patch: ExportPatch) => hls({ audio, ...patch }),
+      (patch: ExportPatch) => live({ hasAudio: true, ...patch }),
+    ]) {
+      expect(canBulkClearUnifiedTask(make({ export: saved }))).toBe(false);
+      expect(canBulkClearUnifiedTask(make({ audioExport: saved }))).toBe(false);
+      expect(canBulkClearUnifiedTask(make({ export: saved, audioExport: saved }))).toBe(true);
+      for (const status of ["unknown", "failed", "saving"] as const) {
+        expect(canBulkClearUnifiedTask(make({ export: saved, audioExport: { status, updatedAt: 3 } }))).toBe(false);
+      }
+      expect(canBulkClearUnifiedTask(make({
+        export: saved, merge: { status: "merged", remuxed: true, updatedAt: 3 },
+      }))).toBe(true);
+    }
+  });
+});
+
 describe("canReexportUnifiedTask", () => {
   const merged = { status: "merged" as const, updatedAt: 3 };
 
@@ -218,26 +271,19 @@ describe("canReexportUnifiedTask", () => {
     expect(
       reexportActionLabel(hls({ merge: merged, export: { status: "failed", updatedAt: 4 } }))
     ).toBe("重试保存");
-    // 保存结果待确认：不自动重试，但允许用户显式重试
-    expect(
-      canReexportUnifiedTask(
-        hls({ merge: merged, export: { status: "unknown", updatedAt: 4 } })
-      )
-    ).toBe(true);
-    expect(
-      reexportActionLabel(hls({ merge: merged, export: { status: "unknown", updatedAt: 4 } }))
-    ).toBe("重试保存");
-    expect(
-      reexportActionLabel(
-        hls({
-          merge: merged,
-          export: { status: "saved", updatedAt: 4 },
-          audioExport: { status: "unknown", updatedAt: 5 },
-        })
-      )
-    ).toBe("重试保存");
-    expect(canReexportUnifiedTask(dash({ merge: merged }))).toBe(true);
-    expect(canReexportUnifiedTask(live({ merge: merged }))).toBe(true);
+    const unknown = { status: "unknown" as const, updatedAt: 4 };
+    for (const item of [
+      hls({ merge: merged, export: unknown }),
+      hls({ merge: merged, export: { status: "failed", updatedAt: 3 }, audioExport: unknown }),
+      live({ merge: merged, export: unknown, audioExport: { status: "saving", updatedAt: 3 } }),
+      dash({ merge: merged, export: unknown }),
+    ]) {
+      expect(canConfirmUnifiedTask(item)).toBe(true);
+      expect(canReexportUnifiedTask(item)).toBe(false);
+      expect(reexportActionLabel(item)).toBeNull();
+    }
+    expect(reexportActionLabel(dash({ merge: merged }))).toBe("重新导出");
+    expect(reexportActionLabel(live({ merge: merged }))).toBe("重新导出");
   });
 
   it("未合并或正在保存时不可重新导出", () => {

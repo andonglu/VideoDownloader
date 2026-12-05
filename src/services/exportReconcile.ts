@@ -21,6 +21,20 @@ export interface NativeDownloadRecord {
   error?: string;
 }
 
+/** 只在可信的原生下载回执上携带定位信息。 */
+export interface ExportReceipt {
+  chromeDownloadId?: number;
+  actualFilename?: string;
+}
+
+export function downloadBasename(filename?: string): string | undefined {
+  return filename?.split(/[\\/]/).pop() || undefined;
+}
+
+export function isChromeDownloadId(id: unknown): id is number {
+  return typeof id === "number" && Number.isSafeInteger(id) && id >= 0;
+}
+
 export type ExportReconcileStatus = "saved" | "pending" | "failed";
 
 /** Offscreen 请求 Background 查询某次保存对应的原生下载记录 */
@@ -32,16 +46,16 @@ export interface ReconcileMergedExportMessage {
   filename: string;
   /** 发起保存的时间（毫秒），用于限定查询时间窗 */
   startedAt: number;
+  chromeDownloadId?: number;
 }
 
-export interface ReconcileMergedExportResponse {
+export interface ReconcileMergedExportResponse extends ExportReceipt {
   status: ExportReconcileStatus;
   error?: string;
-  downloadId?: number;
 }
 
 /** `EXPORT_MERGED_BLOB` 的回执：pending 表示结果未确认 */
-export interface ExportSaveResponse {
+export interface ExportSaveResponse extends ExportReceipt {
   ok?: boolean;
   error?: string;
   pending?: boolean;
@@ -66,23 +80,29 @@ export function toPendingExportState<T extends ExportStateLike>(
  *
  * - `ok`：原生下载已完成；
  * - `pending`（超时等）：下载可能仍在进行，标记待确认；
- * - 其他：明确失败，可重试。
- *
- * 调用方在发送消息本身抛错时也应使用待确认，因为下载可能已经发起。
+ * - 明确 `ok: false` 且非 `pending`：明确失败，可重试；
+ * - 缺失、无结论的回执：派发可能已生效，标记待确认。
  */
 export function resolveSaveOutcome(
   response: ExportSaveResponse | undefined
-): { status: "saved" | "failed" | "unknown"; error?: string } {
-  if (response?.ok) return { status: "saved" };
+): ExportReceipt & { status: "saved" | "failed" | "unknown"; error?: string } {
+  const receipt = isChromeDownloadId(response?.chromeDownloadId)
+    ? { chromeDownloadId: response.chromeDownloadId }
+    : {};
+  if (response?.ok === true) {
+    const actualFilename = downloadBasename(response.actualFilename);
+    return { status: "saved", ...receipt, ...(actualFilename ? { actualFilename } : {}) };
+  }
 
-  if (response?.pending) {
+  if (response?.pending || response?.ok !== false) {
     return {
       status: "unknown",
-      error: response.error ?? "保存结果未确认，可重试",
+      ...receipt,
+      error: response?.error || "未收到原生保存回执，请确认保存结果",
     };
   }
 
-  return { status: "failed", error: response?.error ?? "保存失败" };
+  return { status: "failed", ...receipt, error: response.error || "保存失败" };
 }
 
 function escapeRegExp(value: string): string {
@@ -97,7 +117,7 @@ function escapeRegExp(value: string): string {
  * 依赖操作系统的目录分隔符。
  */
 export function exportFilenamePattern(filename: string): string {
-  const base = filename.split(/[\\/]/).pop() || filename;
+  const base = downloadBasename(filename) ?? filename;
   const dot = base.lastIndexOf(".");
   const stem = dot > 0 ? base.slice(0, dot) : base;
   const ext = dot > 0 ? base.slice(dot) : "";
@@ -117,13 +137,13 @@ export function classifyReconcileDownloads(
   const completed = records.find((item) => item.state === "complete");
 
   if (completed) {
-    return { status: "saved", downloadId: completed.id };
+    return { status: "saved" };
   }
 
   const pending = records.find((item) => item.state === "in_progress");
 
   if (pending) {
-    return { status: "pending", downloadId: pending.id };
+    return { status: "pending" };
   }
 
   const interrupted = records.find(
@@ -133,7 +153,6 @@ export function classifyReconcileDownloads(
   if (interrupted) {
     return {
       status: "failed",
-      downloadId: interrupted.id,
       error: interrupted.error || "下载被中断，可重试保存",
     };
   }

@@ -101,11 +101,13 @@ const env = vi.hoisted(() => {
 });
 
 // 导入 Background 以注册消息监听器并触发启动时的任务恢复
-import { resetPersistedHydrateStateForTests } from "./background";
+import { resetDirectDownloadStateForTests, resetPersistedHydrateStateForTests } from "./background";
 import {
   closeHlsStorage,
   deleteDashTask,
   deleteTaskData,
+  getDirectTask,
+  putDirectTask,
   putDashTask,
   putTask,
   saveSegments,
@@ -218,6 +220,54 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   await closeHlsStorage();
+});
+
+describe("P2 批量清理已完成任务", () => {
+  afterEach(resetDirectDownloadStateForTests);
+  it("按引擎和 ID 去重，逐项汇总，并且仅广播明确成功的删除", async () => {
+    const direct = { taskId: "shared", tabId: 3, sourceUrl: `${BASE}/file.mp4`, bytes: 1, startedAt: 1, updatedAt: 2 };
+    await putDirectTask({ ...direct, status: "completed" });
+    await putDirectTask({ ...direct, taskId: "failed-direct", status: "failed" });
+    const attempts: string[] = [];
+    env.sendMessage.mockImplementation(async (message) => {
+      const msg = message as { type: string; kind?: string; taskId?: string };
+      if (msg.type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
+      if (msg.type === "OFFSCREEN_PING") return { ok: true };
+      if (msg.type !== "OFFSCREEN_BULK_CLEAR_COMPLETED_TASK") return undefined;
+      attempts.push(`${msg.kind}:${msg.taskId}`);
+      if (msg.kind === "dash") throw new Error("通信失败");
+      if (msg.taskId === "missing") return { ok: false, skipped: true };
+      if (msg.kind === "live") return { ok: true, sourceUrl: `${BASE}/live.m3u8` };
+      return undefined;
+    });
+
+    const result = await send({ type: "BULK_CLEAR_COMPLETED_TASKS", tasks: [
+      { kind: "direct", taskId: "shared" }, { kind: "direct", taskId: "shared" },
+      { kind: "hls", taskId: "shared" }, { kind: "hls", taskId: "missing" },
+      { kind: "dash", taskId: "failure" }, { kind: "hls-live", taskId: "shared" },
+      { kind: "live", taskId: "shared" }, { kind: "direct", taskId: "failed-direct" },
+    ] });
+
+    expect(result).toEqual({ ok: true, cleared: 2, skipped: 2, failed: 2 });
+    expect(attempts).toEqual(["hls:shared", "hls:missing", "dash:failure", "live:shared"]);
+    expect(await getDirectTask("shared")).toBeUndefined();
+    expect(await getDirectTask("failed-direct")).toMatchObject({ status: "failed" });
+    expect(env.sendMessage.mock.calls.map(([msg]) => msg).filter((msg) =>
+      (msg as { type?: string })?.type === "UNIFIED_TASK_DELETED"
+    )).toEqual([
+      { type: "UNIFIED_TASK_DELETED", kind: "direct", taskId: "shared", sourceUrl: direct.sourceUrl },
+      { type: "UNIFIED_TASK_DELETED", kind: "live", taskId: "shared", sourceUrl: `${BASE}/live.m3u8` },
+    ]);
+    expect(env.chromeMock.downloads.download).not.toHaveBeenCalled();
+  });
+
+  it("先验证整个请求，无效载荷不派发任何删除", async () => {
+    expect(await send({ type: "BULK_CLEAR_COMPLETED_TASKS", tasks: [
+      { kind: "hls", taskId: "valid" }, { kind: "dash", taskId: " " },
+    ] })).toMatchObject({ ok: false, error: expect.any(String) });
+    expect(await send({ type: "BULK_CLEAR_COMPLETED_TASKS", tasks: [] })).toEqual({ ok: true, cleared: 0, skipped: 0, failed: 0 });
+    expect(env.sendMessage).not.toHaveBeenCalled();
+  });
 });
 
 describe("V0.2.5-D2 跨运行环境恢复（Background）", () => {
@@ -645,13 +695,27 @@ describe.each([
   });
 });
 
+it.each([
+  ["CONFIRM_HLS_EXPORT", "OFFSCREEN_CONFIRM_EXPORT_TASK"],
+  ["CONFIRM_LIVE_EXPORT", "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK"],
+  ["CONFIRM_DASH_EXPORT", "OFFSCREEN_CONFIRM_EXPORT_DASH_TASK"],
+])("%s 仅转发确认消息", async (type, target) => {
+  mockQueueOffscreen();
+  const taskId = "bg-confirm-export";
+  if (type === "CONFIRM_HLS_EXPORT") await putTask(record(taskId, { status: "completed" }));
+  expect(await send({ type, taskId, outputFormat: "mp4" })).toMatchObject({ ok: true });
+  expect(env.sendMessage.mock.lastCall?.[0]).toStrictEqual({ type: target, taskId });
+});
+
 it("合并产物保存保留尝试后缀，对账只匹配该次尝试", async () => {
   const filename = "VideoDownloader/clip-attempt-a1.mp4";
   const url = "blob:chrome-extension://test/export";
   const search = env.chromeMock.downloads.search;
 
-  search.mockResolvedValueOnce([{ id: 1, state: "complete" }]);
-  expect(await send({ type: "EXPORT_MERGED_BLOB", url, filename })).toEqual({ ok: true });
+  search.mockResolvedValueOnce([{ id: 1, state: "complete", filename: "C:\\Downloads\\VideoDownloader\\clip-attempt-a1 (1).mp4" }]);
+  expect(await send({ type: "EXPORT_MERGED_BLOB", url, filename })).toEqual({
+    ok: true, chromeDownloadId: 1, actualFilename: "clip-attempt-a1 (1).mp4",
+  });
   expect(env.chromeMock.downloads.download).toHaveBeenLastCalledWith({
     url,
     filename,
@@ -671,7 +735,34 @@ it("合并产物保存保留尝试后缀，对账只匹配该次尝试", async (
     return downloads.filter(({ filename }) => pattern.test(filename));
   });
   expect(await send({ type: "RECONCILE_MERGED_EXPORT", filename, startedAt: Date.now() }))
-    .toEqual({ status: "pending", downloadId: 1 });
+    .toEqual({ status: "pending" });
+});
+
+it("已知下载 ID 只按 ID 对账，找不到时不回退同名", async () => {
+  const search = env.chromeMock.downloads.search;
+  const message = { type: "RECONCILE_MERGED_EXPORT", filename: "clip.mp4", startedAt: 1, chromeDownloadId: 7 };
+  search.mockClear();
+  search.mockResolvedValueOnce([{ id: 7, state: "complete", filename: "C:/Downloads/clip (2).mp4" }]);
+  expect(await send(message)).toEqual({ status: "saved", chromeDownloadId: 7, actualFilename: "clip (2).mp4" });
+  search.mockResolvedValueOnce([]);
+  expect(await send(message)).toMatchObject({ status: "pending", chromeDownloadId: 7 });
+  expect(search.mock.calls).toEqual([[{ id: 7 }], [{ id: 7 }]]);
+});
+
+it("完成事件已确认保存，补查名称失败仍保留 ID 和成功", async () => {
+  const downloads = env.chromeMock.downloads;
+  const subscribe = vi.spyOn(downloads.onChanged, "addListener");
+  let onChange!: (delta: chrome.downloads.DownloadDelta) => void;
+  subscribe.mockImplementation(((listener: typeof onChange) => { onChange = listener; }) as typeof downloads.onChanged.addListener);
+  try {
+    downloads.search.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("search failed"));
+    const saving = send({ type: "EXPORT_MERGED_BLOB", url: "blob:chrome-extension://test/export", filename: "clip.mp4" });
+    await vi.waitFor(() => expect(onChange).toBeTypeOf("function"));
+    onChange({ id: 1, state: { current: "complete" } });
+    expect(await saving).toEqual({ ok: true, chromeDownloadId: 1 });
+  } finally {
+    subscribe.mockRestore();
+  }
 });
 
 function startTypes(calls: { type: string }[]): string[] {

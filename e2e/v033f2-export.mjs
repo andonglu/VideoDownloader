@@ -12,8 +12,9 @@
  *
  * MP4（VOD、B 帧 VOD、直播手动停止、直播自然结束）：使用真 TS 样本，模拟 ACK 丢失，
  * 对账后检查文件只落盘一次，并验证音画、解码、浏览器播放与 seek。
- * 无 AUD 的 VOD：MP4 转封装失败后，同一任务无需重拉分片即可保存原始 TS。
+ * 无 AUD 的 VOD / 直播：MP4 转封装失败后，显式保存原始 TS，不重新请求分片。
  * $env:E2E_CHANNEL='msedge'; $env:VD_MP4_ONLY='1'; node e2e/v033f2-export.mjs
+ * 设置 VD_EXPORT_WORKER_ONLY=1 仅验收原生保存已完成、Worker 回执丢失的场景。
  * MP4 需要 PATH 中的 ffmpeg/ffprobe，或通过 FFMPEG/FFPROBE 指定绝对路径。
  * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
  * 也可用 VD_RC_DIST 指向已解压的候选扩展。
@@ -52,6 +53,7 @@ const BASE = `http://localhost:${PORT}`;
 const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
 const mp4Only = process.env.VD_MP4_ONLY === "1";
+const workerOnly = process.env.VD_EXPORT_WORKER_ONLY === "1";
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
@@ -252,7 +254,6 @@ function concatenateFixture(sampleDir, segments) {
 // 基准 TS 同时用于 VOD、直播手动停止和直播自然结束。
 const tsPlaylist = readFixturePlaylist(SAMPLE_DIR);
 const tsFiles = listFixtureSegments(tsPlaylist);
-const livePlaylist = tsPlaylist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "");
 const mp4Cases = [
   { id: "MP4-VOD", filename: "mp4-vod.m3u8" },
   { id: "MP4-LIVE-STOP", filename: "mp4-live-stop.m3u8", live: "stop" },
@@ -260,12 +261,17 @@ const mp4Cases = [
   { id: "MP4-VOD-BFRAMES", filename: "mp4-vod-bframes.m3u8", sampleDir: BFRAMES_DIR },
 ].map((scenario) => ({ ...scenario, terminal: "complete", outputFormat: "mp4" }));
 const endedLive = new Set();
+const workerCase = { id: "WORKER-EXPORT", filename: "worker-export.m3u8", terminal: "complete", outputFormat: "mp4", workerRestart: true };
 const recoveryCases = [
   { id: "P1", filename: "pending-complete.m3u8", terminal: "complete" },
   { id: "P2", filename: "pending-interrupt.m3u8", terminal: "interrupted" },
   ...mp4Cases,
 ];
-const recoveryRoutes = Object.fromEntries(recoveryCases.flatMap(({ filename, live, sampleDir = SAMPLE_DIR }) => [
+const noAudCases = [
+  { id: "MP4-VOD-NO-AUD", filename: "mp4-vod-no-aud.m3u8", sampleDir: NO_AUD_DIR },
+  { id: "MP4-LIVE-NO-AUD", filename: "mp4-live-no-aud.m3u8", sampleDir: NO_AUD_DIR, live: "stop" },
+];
+const recoveryRoutes = Object.fromEntries([...recoveryCases, workerCase, ...noAudCases].flatMap(({ filename, live, sampleDir = SAMPLE_DIR }) => [
   [`/e2e/${filename}.html`, {
     headers: { "content-type": "text/html; charset=utf-8" },
     body: `<!doctype html><script>fetch('${sampleDir}/${filename}').then(r => r.text())</script>`,
@@ -277,16 +283,12 @@ const recoveryRoutes = Object.fromEntries(recoveryCases.flatMap(({ filename, liv
         return;
       }
       response.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
-      response.end(live ? `${livePlaylist}${endedLive.has(filename) ? "#EXT-X-ENDLIST\n" : ""}`
-        : sampleDir === SAMPLE_DIR ? tsPlaylist : readFixturePlaylist(sampleDir));
+      const playlist = sampleDir === SAMPLE_DIR ? tsPlaylist : readFixturePlaylist(sampleDir);
+      response.end(live ? `${playlist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "")}${endedLive.has(filename) ? "#EXT-X-ENDLIST\n" : ""}`
+        : playlist);
     },
   }],
 ]));
-const NO_AUD_PAGE = "/e2e/mp4-vod-no-aud.html";
-recoveryRoutes[NO_AUD_PAGE] = {
-  headers: { "content-type": "text/html; charset=utf-8" },
-  body: `<!doctype html><script>fetch('${NO_AUD_DIR}/index.m3u8').then(r => r.text())</script>`,
-};
 
 async function until(label, read, timeout = 20000) {
   const end = Date.now() + timeout;
@@ -475,7 +477,20 @@ async function verifyMp4(context, file, sampleDir = SAMPLE_DIR) {
 }
 
 async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
-  const { id, filename, terminal, live, outputFormat, sampleDir } = scenario;
+  const { id, filename, terminal, live, outputFormat, sampleDir, workerRestart } = scenario;
+  if (workerRestart) {
+    worker = context.serviceWorkers().at(-1);
+    await worker.evaluate(() => {
+      globalThis.__vdExportWorkerOriginal = true;
+      const download = chrome.downloads.download;
+      chrome.downloads.download = async function (options, ...rest) {
+        const id = await download.call(this, options, ...rest);
+        if (!options.url.startsWith("blob:")) return id;
+        // 原生下载照常进行；Worker 终止前，不让业务代码收到原生 ID。
+        return new Promise(() => {});
+      };
+    });
+  }
   if (sampleDir) assert.ok(fs.existsSync(path.join(ROOT, sampleDir, "index.m3u8")), `缺少样本：${sampleDir}/index.m3u8`);
   const beforeDisk = diskSnapshot();
   const beforeNative = await nativeDownloads(popup);
@@ -514,12 +529,12 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
     (item) => !beforeNative.some((old) => old.id === item.id)
   );
 
-  const receipt = await holdExportReceipt(context, popup, oldDocument.documentUrl, taskId);
+  const receipt = workerRestart ? null : await holdExportReceipt(context, popup, oldDocument.documentUrl, taskId);
   let intent;
   let native;
   let firstFile;
   try {
-    await receipt.evaluate(receipt.expression);
+    if (receipt) await receipt.evaluate(receipt.expression);
     if (terminal === "interrupted") {
       // 在浏览器原生文件名决定阶段调用 cancel，避免与小 Blob 的落盘速度赛跑。
       // 不覆盖任何下载 API，不提交替代文件名，也不构造 DownloadItem。
@@ -536,9 +551,10 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
         chrome.downloads.onDeterminingFilename.addListener(listener);
       });
     }
-    console.log(`[INJECT] ${id} task=${taskId}: 仅挂起 Offscreen EXPORT_MERGED_BLOB 回执${terminal === "interrupted" ? "；通过浏览器原生 downloads.cancel 中断" : ""}`);
+    if (receipt) console.log(`[INJECT] ${id} task=${taskId}: 仅挂起 Offscreen EXPORT_MERGED_BLOB 回执${terminal === "interrupted" ? "；通过浏览器原生 downloads.cancel 中断" : ""}`);
+    else console.log(`[INJECT] ${id} task=${taskId}: 保留真实原生下载，挂起 Worker 内的下载 ID 回执`);
     const waitForReceipt = () => until(`${id} 真实回执已返回但未交付`, () => receipt.evaluate("globalThis.__vdHeldExportReceipt?.settled"));
-    if (outputFormat === "mp4" && process.env.VD_MP4_VIA_MESSAGE === "1") {
+    if (receipt && outputFormat === "mp4" && process.env.VD_MP4_VIA_MESSAGE === "1") {
       const send = popup.evaluate(({ taskId, live }) => chrome.runtime.sendMessage({
         type: live ? "MERGE_LIVE_RECORDING" : "MERGE_HLS_DOWNLOAD", taskId, outputFormat: "mp4",
       }), { taskId, live });
@@ -548,7 +564,7 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
     } else {
       if (outputFormat === "mp4") await card.getByLabel("输出格式").selectOption("mp4", { timeout: 10000 });
       await card.locator(".hls-download-merge").click({ timeout: 20000 });
-      await waitForReceipt();
+      if (receipt) await waitForReceipt();
     }
     native = await until(`${id} 原生 ${terminal}`, async () => {
       const records = await newRecords();
@@ -576,10 +592,58 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
       firstFile = verifyNewFile(beforeDisk, files, native, outputFormat === "mp4" ? files[relativeFile] : expected);
     }
   } finally {
-    await receipt.close();
+    await receipt?.close();
   }
 
   const beforeRecovery = diskSnapshot();
+  if (workerRestart) {
+    const cdp = await context.newCDPSession(page);
+    try {
+      const targets = async () => (await cdp.send("Target.getTargets")).targetInfos
+        .filter((item) => item.type === "service_worker" && item.url === worker.url());
+      const [original] = await targets();
+      assert.ok(original);
+      await cdp.send("ServiceWorker.enable");
+      await cdp.send("Target.closeTarget", { targetId: original.targetId });
+      await cdp.send("ServiceWorker.stopAllWorkers");
+      await popup.reload({ waitUntil: "load" });
+      await refreshFrom(popup, page);
+      // CDP 可能复用 targetId，用 Worker 全局标记区分实际执行实例。
+      await until("新 Service Worker 已启动（旧实例标记消失）", async () => {
+        const active = context.serviceWorkers().at(-1);
+        if (!active) return null;
+        const nonce = await Promise.race([
+          active.evaluate(() => globalThis.__vdExportWorkerOriginal ?? null).catch(() => "closed"),
+          new Promise((resolve) => setTimeout(() => resolve("timeout"), 1000)),
+        ]);
+        return nonce === null ? active : null;
+      });
+      assert.equal((await contexts())[0]?.documentId, oldDocument.documentId);
+      const recovered = await until("Worker 重启后的保存意图不再卡在 saving", async () => {
+        const task = await readTask();
+        return ["unknown", "saved"].includes(task?.export?.status) && task;
+      });
+      await waitForExport(recovered.export.status);
+      if (recovered.export.status === "unknown") {
+        await card.locator('.hls-download[data-export-status="unknown"] .hls-download-confirm-save').click({ timeout: 20000 });
+        await waitForExport("saved");
+      }
+      const confirmed = await readTask();
+      assert.equal(confirmed?.export?.status, "saved");
+      assert.equal(confirmed.export.filename, intent.filename);
+      assert.deepEqual(await newRecords(), [native]);
+      assert.deepEqual(diskSnapshot(), beforeRecovery);
+      check(id, "仅重启 Worker 后弹窗脱离保存中，无重复文件", true, JSON.stringify({
+        recoveredStatus: recovered.export.status, confirmedStatus: confirmed.export.status,
+        original: original.targetId, activeTargets: (await targets()).map((t) => t.targetId),
+        documentId: oldDocument.documentId, nativeId: native.id, file: firstFile,
+      }));
+    } finally {
+      await cdp.detach();
+      await page.close();
+    }
+    return;
+  }
   await worker.evaluate(() => chrome.offscreen.closeDocument());
   assert.ok(!(await contexts()).some((item) => item.documentId === oldDocument.documentId));
   await worker.evaluate(async () => {
@@ -640,22 +704,27 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
   await page.close();
 }
 
-async function runNoAudCase({ context, popup }) {
-  const frag = `${NO_AUD_DIR}/index.m3u8`;
-  const segments = listFixtureSegments(readFixturePlaylist(NO_AUD_DIR));
-  const bytes = concatenateFixture(NO_AUD_DIR, segments);
+async function runNoAudCase({ context, popup, scenario }) {
+  const { id, filename, live, sampleDir } = scenario;
+  const frag = `${sampleDir}/${filename}`;
+  const segments = listFixtureSegments(readFixturePlaylist(sampleDir));
+  const bytes = concatenateFixture(sampleDir, segments);
   const expected = { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
-  const requestCounts = () => segments.map((name) => segmentRequests.get(`${NO_AUD_DIR}/${name}`) ?? 0);
+  const requestCounts = () => segments.map((name) => segmentRequests.get(`${sampleDir}/${name}`) ?? 0);
   const beforeDisk = diskSnapshot();
   const beforeNative = await nativeDownloads(popup);
   const beforeRequests = requestCounts();
   const page = await context.newPage();
   try {
-    await page.goto(`${BASE}${NO_AUD_PAGE}`, { waitUntil: "load" });
+    await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
     await refreshFrom(popup, page);
-    const card = popup.locator(".video-card").filter({ hasText: frag });
-    const task = card.locator('.hls-download[data-task-status="completed"]');
-    await card.locator(".download-btn:not(.live-record-btn)").click({ timeout: 20000 });
+    const card = popup.locator(".video-card").filter({ hasText: filename });
+    const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout: 20000 });
+    if (live) {
+      await card.locator(`[data-live-segments="${segments.length}"]`).waitFor({ timeout: 20000 });
+      await card.getByRole("button", { name: "停止录制", exact: true }).click();
+    }
     await task.waitFor({ timeout: 20000 });
     const taskId = await getTaskId(popup, frag);
     assert.ok(taskId);
@@ -665,12 +734,13 @@ async function runNoAudCase({ context, popup }) {
     const format = task.getByLabel("输出格式");
     const save = task.locator(".hls-download-merge");
     const viaMessage = process.env.VD_MP4_VIA_MESSAGE === "1";
-    const sendMerge = (outputFormat) => popup.evaluate(({ taskId, outputFormat }) => chrome.runtime.sendMessage({
-      type: "MERGE_HLS_DOWNLOAD", taskId, outputFormat,
-    }), { taskId, outputFormat });
+    const sendAction = (type, outputFormat) => popup.evaluate(({ type, taskId, outputFormat }) => chrome.runtime.sendMessage({
+      type, taskId, ...(outputFormat ? { outputFormat } : {}),
+    }), { type, taskId, outputFormat });
     const audError = /\bAUD\b/i;
+    assert.equal(await task.locator(".hls-download-save-original-ts").count(), 0);
     if (viaMessage) {
-      const response = await sendMerge("mp4");
+      const response = await sendAction(live ? "MERGE_LIVE_RECORDING" : "MERGE_HLS_DOWNLOAD", "mp4");
       assert.equal(response?.ok, false);
       assert.match(response?.error ?? "", audError);
     } else {
@@ -682,22 +752,28 @@ async function runNoAudCase({ context, popup }) {
     const error = task.locator('.hls-download-text').filter({ hasText: /合并失败.*\bAUD\b/i });
     await error.waitFor({ timeout: 20000 });
     const errorText = await error.innerText();
-    const failed = await persistedTask(popup, taskId, false);
+    const failed = await until(`${id} 转封装失败已落库`, async () => {
+      const record = await persistedTask(popup, taskId, live);
+      return record?.merge?.status === "failed" && record;
+    });
     assert.equal(failed?.outputFormat, "mp4");
     assert.equal(failed?.merge?.status, "failed");
+    assert.equal(failed?.merge?.failureStage, "transmux");
     assert.equal(failed?.export, undefined);
     assert.deepEqual(await nativeDownloads(popup), beforeNative, "转封装失败不应创建原生下载");
     assert.deepEqual(diskSnapshot(), beforeDisk, "转封装失败不应落盘");
     assert.deepEqual(requestCounts(), afterFetch, "转封装失败期间不应重拉分片");
 
+    const fallback = task.getByRole("button", { name: "保存原始 TS（无需重新下载）", exact: true });
+    await fallback.waitFor({ timeout: 20000 });
     if (viaMessage) {
-      const response = await sendMerge("original");
+      const response = await sendAction(live ? "SAVE_LIVE_ORIGINAL_TS" : "SAVE_HLS_ORIGINAL_TS");
       assert.equal(response?.ok, true, JSON.stringify(response));
     } else {
-      await format.selectOption("original", { timeout: 10000 });
-      await save.click({ timeout: 20000 });
+      await fallback.click({ timeout: 20000 });
     }
-    await card.locator('[data-task-status="completed"][data-export-status="saved"]').waitFor({ timeout: 20000 });
+    await task.and(card.locator(live ? '[data-live-export="saved"]' : '[data-export-status="saved"]')).waitFor({ timeout: 20000 });
+    assert.equal(await fallback.count(), 0);
     const native = await until("原始 TS 原生下载完成", async () => {
       const records = (await nativeDownloads(popup)).filter((item) => !beforeNative.some((old) => old.id === item.id));
       assert.ok(records.length <= 1, JSON.stringify(records));
@@ -709,12 +785,12 @@ async function runNoAudCase({ context, popup }) {
     assert.ok(fs.readFileSync(native.filename).equals(bytes), "原始 TS 必须与按清单顺序拼接的分片逐字节相同");
     assert.equal(await getTaskId(popup, frag), taskId);
     const saved = await until("同一任务的原始 TS 已落库", async () => {
-      const record = await persistedTask(popup, taskId, false);
+      const record = await persistedTask(popup, taskId, live);
       return record?.export?.status === "saved" && record;
     });
     assert.equal(saved.outputFormat, "original");
     assert.deepEqual(requestCounts(), afterFetch, "保存原始 TS 不应重拉分片");
-    check("MP4-VOD-NO-AUD", "无 AUD 时 MP4 未落盘，同任务原始 TS 无需重拉且字节一致", true,
+    check(id, "无 AUD 时 MP4 未落盘，同任务原始 TS 无需重拉且字节一致", true,
       JSON.stringify({ taskId, error: errorText, native, file, segmentRequests: afterFetch }));
   } finally {
     await page.close();
@@ -786,7 +862,7 @@ try {
 
   const popup = await openPopup(session.context, session.extensionId);
   let expected;
-  if (!mp4Only) {
+  if (!mp4Only && !workerOnly) {
   const testPage = await session.context.newPage();
   await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
   await refreshFrom(popup, testPage);
@@ -882,21 +958,23 @@ try {
   }
 
   const worker = session.context.serviceWorkers()[0];
-  if (!mp4Only) await worker.evaluate(() => {
+  if (!mp4Only && !workerOnly) await worker.evaluate(() => {
     chrome.downloads.download = globalThis.__vdOrigDownload;
     globalThis.__vdDownloadHookInstalled = false;
   });
-  for (const scenario of mp4Only ? mp4Cases : recoveryCases) {
+  for (const scenario of workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
     try {
       await runRecoveryCase({ context: session.context, popup, worker, expected, scenario });
     } catch (error) {
       check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
     }
   }
-  try {
-    await runNoAudCase({ context: session.context, popup });
-  } catch (error) {
-    check("MP4-VOD-NO-AUD", "MP4 失败并保存原始 TS", false, error.stack ?? String(error));
+  for (const scenario of workerOnly ? [] : noAudCases) {
+    try {
+      await runNoAudCase({ context: session.context, popup, scenario });
+    } catch (error) {
+      check(scenario.id, "MP4 失败并保存原始 TS", false, error.stack ?? String(error));
+    }
   }
 } catch (error) {
   check("FX", "脚本执行", false, String(error));

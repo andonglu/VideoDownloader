@@ -2,6 +2,7 @@
 /** V0.3.4: real extension lifecycle, not playback/codec validation.
  * First run --probe against existing dist; full acceptance only after the owner builds.
  * E2E_CHANNEL=chromium|chrome|edge, PLAYWRIGHT_BROWSERS_PATH optional.
+ * Use --p2 for popup task filters, bulk clearing and native-file retention.
  * All browser data, downloads and evidence are isolated under TEMP.
  */
 import fs from "node:fs";
@@ -17,11 +18,20 @@ const PROFILE = path.join(ARTIFACTS, "profile");
 const DOWNLOADS = path.join(ARTIFACTS, "downloads");
 fs.mkdirSync(DOWNLOADS);
 const PROBE = process.argv.includes("--probe");
+const P2 = process.argv.includes("--p2");
+if (P2 && PROBE) throw new Error("Use --p2 or --probe, not both");
+if (P2) {
+  const defaultProfile = path.join(PROFILE, "Default");
+  fs.mkdirSync(defaultProfile, { recursive: true });
+  fs.writeFileSync(path.join(defaultProfile, "Preferences"), JSON.stringify({
+    download: { default_directory: DOWNLOADS, prompt_for_download: false },
+  }));
+}
 const selected = (process.env.E2E_CHANNEL ?? "chromium").toLowerCase();
 const channels = { chromium: undefined, chrome: "chrome", edge: "msedge", msedge: "msedge" };
 if (!(selected in channels)) throw new Error(`Unsupported E2E_CHANNEL=${selected}`);
 const { check, finish } = createChecker();
-const evidence = { mode: PROBE ? "availability-only" : "acceptance", channel: selected, artifacts: ARTIFACTS, events: [] };
+const evidence = { mode: PROBE ? "availability-only" : P2 ? "p2-task-management" : "acceptance", channel: selected, artifacts: ARTIFACTS, events: [] };
 const hits = [];
 const pending = new Set();
 const gates = { hls: false, dash: false, queue: false };
@@ -30,6 +40,17 @@ const routes = {
 };
 // These deterministic transport bytes exercise fetch/IDB recovery only; no codec claim.
 const payload = Buffer.alloc(188 * 4, 0x47);
+if (P2) {
+  routes["/p2-direct.mp4"] = { headers: { "content-type": "video/mp4" }, body: payload };
+  routes["/p2-failed.mp4"] = { status: 404 };
+  for (const kind of ["saved", "pending"]) {
+    routes[`/p2-${kind}.m3u8`] = {
+      headers: { "content-type": "application/vnd.apple.mpegurl" },
+      body: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\np2-segment.ts\n#EXT-X-ENDLIST\n",
+    };
+  }
+  routes["/p2-segment.ts"] = { body: payload };
+}
 const hls = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
   Array.from({ length: 8 }, (_, i) => `#EXTINF:2,\nseg${i}.ts\n`).join("") + "#EXT-X-ENDLIST\n";
 routes["/hls/index.m3u8"] = { headers: { "content-type": "application/vnd.apple.mpegurl" }, body: hls };
@@ -124,6 +145,123 @@ async function identity() {
 async function offscreenContext() {
   return worker.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT] })).map(c => ({ documentId: c.documentId, documentUrl: c.documentUrl })));
 }
+async function acceptTaskManagement(tabId) {
+  const start = async (file, direct = false) => {
+    const result = await message({
+      type: direct ? "DOWNLOAD_VIDEO" : "START_HLS_DOWNLOAD",
+      ...(direct ? { kind: "mp4" } : {}),
+      tabId, url: BASE + file,
+    });
+    const id = result?.taskId ?? result?.task?.id;
+    if (!result?.ok || !id) throw new Error(`Cannot start ${file}: ${JSON.stringify(result)}`);
+    return id;
+  };
+  const section = popup.getByRole("region", { name: "全局下载任务" });
+  const filter = section.getByLabel("状态筛选");
+  const rows = section.locator(".download-task");
+  const row = id => rows.and(section.locator(`[data-task-id="${id}"]`));
+  const clear = section.getByRole("button", { name: /^清理已完成记录/ });
+  const confirm = section.getByRole("group", { name: "确认清理已完成记录" });
+  const listIds = () => rows.evaluateAll(nodes => nodes.map(n => n.dataset.taskId).sort());
+  const waitForIds = async (label, expected) => {
+    const target = [...expected].sort();
+    return until(label, async () => {
+      const actual = await listIds();
+      return JSON.stringify(actual) === JSON.stringify(target) && actual;
+    });
+  };
+  const select = async (value, expected, clearCount) => {
+    await filter.selectOption(value);
+    const ids = await waitForIds(value, expected);
+    const button = await clear.innerText();
+    const disabled = await clear.isDisabled();
+    const count = await section.getByText(`显示 ${ids.length} 项`, { exact: true }).count();
+    requireCheck(`p2-filter-${value}`, "实际 UI 筛选的任务 ID、显示数量与可清理数正确", count === 1 && button === `清理已完成记录（${clearCount}）` && disabled === (clearCount === 0), { ids, button, disabled });
+  };
+  const save = async (id, switchToCompleted = false) => {
+    await row(id).getByLabel("输出格式").selectOption("original", { timeout: 15000 });
+    await row(id).locator(".hls-download-merge").click();
+    if (switchToCompleted) await filter.selectOption("completed");
+    await row(id).locator('[data-export-status="saved"]').waitFor({ timeout: 20000 });
+  };
+  const nativeProducts = async () => {
+    const records = await popup.evaluate(async () => (await chrome.downloads.search({ state: "complete" }))
+      .map(({ id, filename, exists, state }) => ({ id, filename, exists, state })).sort((a, b) => a.id - b.id));
+    return records.map(record => {
+      const relative = path.relative(DOWNLOADS, record.filename);
+      if (!record.exists || !relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+        throw new Error(`File missing or not isolated: ${JSON.stringify(record)}`);
+      }
+      const bytes = fs.readFileSync(record.filename);
+      return { ...record, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+    });
+  };
+
+  const direct = await start("/p2-direct.mp4", true);
+  const saved = await start("/p2-saved.m3u8");
+  const unsaved = await start("/p2-pending.m3u8");
+  await row(direct).locator('[data-task-status="completed"]').waitFor({ timeout: 20000 });
+  for (const id of [saved, unsaved]) {
+    await row(id).locator('[data-task-status="completed"]').waitFor({ timeout: 20000 });
+  }
+  await save(saved);
+  const failed = await start("/p2-failed.mp4", true);
+  const running = await start("/queue/index.m3u8");
+  await row(failed).locator('[data-task-status="failed"]').waitFor({ timeout: 20000 });
+  await row(running).locator('[data-task-status="downloading"]').waitFor({ timeout: 20000 });
+  await until("running request held", () => hits.some(h => h.url === "/queue/seg0.ts"));
+  const all = [direct, saved, unsaved, failed, running];
+  const survivors = [unsaved, failed, running];
+  evidence.taskIds = { direct, saved, unsaved, failed, running };
+  const before = await nativeProducts();
+  const expectedHash = createHash("sha256").update(payload).digest("hex");
+  requireCheck("p2-before", "直链和已保存 HLS 均已真实落盘", before.length === 2 && before.every(file => file.bytes === payload.length && file.sha256 === expectedHash), before);
+  const savedCache = await snapshot(saved, "hls");
+  const unsavedCache = await snapshot(unsaved, "hls");
+  requireCheck("p2-cache-before", "两条 HLS 均已真实缓存分片", savedCache.segments.length === 1 && unsavedCache.segments.length === 1, { saved: savedCache.segments, unsaved: unsavedCache.segments });
+
+  await select("all", all, 2);
+  await select("in-progress", [running], 0);
+  await select("pending-save", [unsaved], 0);
+  await select("failed", [failed], 0);
+  await select("completed", [direct, saved], 2);
+  await clear.click();
+  const text = await confirm.innerText();
+  const beforeCancel = await listIds();
+  requireCheck("p2-confirm", "确认区展示范围、数量、分片和文件／原生记录的影响，确认前不删除", text.includes("「已完成」") && text.includes("2 项任务") && text.includes("分片缓存") && text.includes("不会删除已保存的文件，也不会清除浏览器下载历史") && beforeCancel.length === 2, { text, ids: beforeCancel });
+  await confirm.getByRole("button", { name: "取消", exact: true }).click();
+  await confirm.waitFor({ state: "hidden" });
+  await select("all", all, 2);
+  requireCheck("p2-cancel", "取消确认后 5 项任务均保留", (await listIds()).length === 5);
+
+  await clear.click();
+  await filter.selectOption("pending-save");
+  await waitForIds("pending filter during confirmation", [unsaved]);
+  const locked = await confirm.innerText();
+  requireCheck("p2-locked-scope", "确认期间切换筛选不改变原批次", locked.includes("「全部」") && locked.includes("2 项任务"), locked);
+  await confirm.getByRole("button", { name: "确认清理", exact: true }).click();
+  const summary = section.getByText("清理完成：成功 2 项，跳过 0 项，失败 0 项。", { exact: true });
+  await summary.waitFor({ timeout: 20000 });
+  await select("all", survivors, 0);
+  const remaining = (await tasks()).map(task => task.id).sort();
+  requireCheck("p2-clear", "后台和 UI 均只清除 2 条合格记录", JSON.stringify(remaining) === JSON.stringify([...survivors].sort()), { summary: await summary.innerText(), remaining });
+  await popup.reload();
+  await waitForIds("survivors after reopening popup", survivors);
+  const clearedCache = await snapshot(saved, "hls");
+  const keptCache = await snapshot(unsaved, "hls");
+  requireCheck("p2-cache-after", "重开 UI 后只保留 3 项；已清流媒体缓存删除，未保存分片完好", clearedCache.record === null && clearedCache.segments.length === 0 && keptCache.record?.taskId === unsaved && JSON.stringify(keptCache.segments) === JSON.stringify(unsavedCache.segments), { cleared: clearedCache, kept: keptCache.segments });
+  const after = await nativeProducts();
+  requireCheck("p2-retain-native", "两份已落盘文件哈希及两条原生下载记录在批清后均不变", JSON.stringify(before) === JSON.stringify(after), { before, after });
+
+  await select("pending-save", [unsaved], 0);
+  await save(unsaved, true);
+  await select("completed", [unsaved], 1);
+  const final = await nativeProducts();
+  const added = final.filter(file => !before.some(prior => prior.id === file.id));
+  requireCheck("p2-export-after-clear", "未保存 HLS 可从实际 UI 导出；新增 1 个文件和原生记录，原有两份不变", final.length === 3 && added.length === 1 && added[0].sha256 === expectedHash && JSON.stringify(final.filter(file => file.id !== added[0].id)) === JSON.stringify(before), { added, final });
+  evidence.nativeProducts = { before, after, final };
+  evidence.finalTaskIds = (await tasks()).map(task => task.id).sort();
+}
 try {
   evidence.manifestSha256 = createHash("sha256").update(fs.readFileSync(path.join(ROOT, "dist/manifest.json"))).digest("hex");
   session = await launchExtension({ dist: path.join(ROOT, "dist"), browsersPath: process.env.PLAYWRIGHT_BROWSERS_PATH ?? path.join(process.env.LOCALAPPDATA ?? os.homedir(), "ms-playwright"), userDataDir: PROFILE, downloadsPath: DOWNLOADS, channel: channels[selected] });
@@ -155,6 +293,8 @@ try {
   }
   if (PROBE) {
     evidence.boundary = "Only browser launch, real extension worker/CDP and fixture availability checked. No lifecycle fix acceptance; existing dist was not rebuilt.";
+  } else if (P2) {
+    await acceptTaskManagement(tabId);
   } else {
     hits.length = 0;
     const ids = {};
@@ -257,6 +397,6 @@ try {
   fs.writeFileSync(path.join(ARTIFACTS, "evidence.json"), JSON.stringify(evidence, null, 2));
   const failed = finish(path.join(ARTIFACTS, "checks.json"));
   console.log(`ARTIFACTS=${ARTIFACTS}`);
-  console.log(PROBE ? "Availability probe only; lifecycle acceptance NOT run." : "Lifecycle acceptance run; see checks/evidence for result.");
+  console.log(PROBE ? "Availability probe only; lifecycle acceptance NOT run." : `${P2 ? "P2 task management" : "Lifecycle"} acceptance run; see checks/evidence for result.`);
   process.exitCode = failed ? 1 : 0;
 }

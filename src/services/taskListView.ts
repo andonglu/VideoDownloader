@@ -4,6 +4,7 @@
  * 只组合阶段 A 已经提供的包装类型，不打开 IndexedDB，
  * 也不计算速度 / 剩余时间。
  */
+import { canBulkClearUnifiedTask, canConfirmUnifiedTask } from "./taskHistory";
 import { isDownloadEngineKind } from "./taskRegistry";
 import {
   toTaskListPhase,
@@ -19,6 +20,30 @@ import type { DashDownloadTask } from "../types/dash";
 import type { HlsDownloadTask } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
 import type { DirectDownloadTask } from "../types/task";
+
+// 卡片绑定最新创建的直链任务；旧任务晚到的进度更新不应抢占卡片。
+export function latestDirectTasksForTab(
+  items: readonly UnifiedDownloadTask[],
+  tabId: number | null
+): Map<string, DirectDownloadTask> {
+  const tasks = new Map<string, DirectDownloadTask>();
+  if (tabId === null) return tasks;
+
+  for (const item of items) {
+    if (item.kind !== "direct" || item.task.tabId !== tabId) continue;
+    const task = item.task;
+    const previous = tasks.get(task.sourceUrl);
+    if (!previous || task.startedAt > previous.startedAt || (
+      task.startedAt === previous.startedAt && (
+        task.updatedAt > previous.updatedAt ||
+        (task.updatedAt === previous.updatedAt && task.id > previous.id)
+      )
+    )) {
+      tasks.set(task.sourceUrl, task);
+    }
+  }
+  return tasks;
+}
 
 export function engineKindLabel(kind: DownloadEngineKind): string {
   switch (kind) {
@@ -142,6 +167,38 @@ export function upsertUnifiedTask(
   next.push(item);
   next.sort(compareUnifiedTasks);
   return next;
+}
+
+export type TaskManagementStatus =
+  | "in-progress"
+  | "pending-save"
+  | "completed"
+  | "failed";
+
+export type TaskManagementFilter = "all" | TaskManagementStatus;
+
+/** 管理分类与进度文案独立：流媒体下载/录制结束不代表已保存。 */
+export function getTaskManagementStatus(item: UnifiedDownloadTask): TaskManagementStatus {
+  const phase = toTaskListPhase(item);
+  if (phase === "failed" || phase === "canceled") return "failed";
+  if (phase !== "completed") return "in-progress";
+  if (item.kind === "direct") return "completed";
+
+  // 未知的保存结果需要确认，不能当成失败重试（即使另一轨保存失败）。
+  if (canConfirmUnifiedTask(item)) return "pending-save";
+  if (item.task.merge?.status === "failed" || item.task.export?.status === "failed" ||
+    (item.kind !== "dash" && item.task.audioExport?.status === "failed")) {
+    return "failed";
+  }
+  return canBulkClearUnifiedTask(item) ? "completed" : "pending-save";
+}
+
+/** 按当前快照重算筛选结果，保留原有顺序和任务引用。 */
+export function filterTaskManagementTasks(
+  items: readonly UnifiedDownloadTask[],
+  filter: TaskManagementFilter
+): UnifiedDownloadTask[] {
+  return items.filter((item) => filter === "all" || getTaskManagementStatus(item) === filter);
 }
 
 const HEADLINE: Record<

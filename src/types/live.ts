@@ -105,7 +105,9 @@ export type LiveRecordingAction =
   | "resume"
   | "stop"
   | "merge"
+  | "save-original-ts"
   | "retry-save"
+  | "confirm-save"
   | "delete";
 
 /** Popup 请求控制录制任务 */

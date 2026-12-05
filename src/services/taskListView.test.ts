@@ -10,12 +10,16 @@ import type { UnifiedDownloadTask } from "../types/task";
 import {
   acceptUnifiedTasks,
   engineKindLabel,
+  filterTaskManagementTasks,
+  getTaskManagementStatus,
+  latestDirectTasksForTab,
   listBindingKeys,
   unifiedStatusHeadline,
   unifiedTaskBindingKey,
   unifiedTaskListKey,
   upsertUnifiedTask,
   wrapDashTask,
+  wrapDirectTask,
   wrapHlsTask,
   wrapLiveTask,
 } from "./taskListView";
@@ -95,6 +99,28 @@ describe("统一列表绑定键", () => {
   });
 });
 
+describe("当前标签页的直链绑定", () => {
+  it("取每个 URL 最新创建的直链任务，不受其他标签页或旧任务更新影响", () => {
+    const old = {
+      id: "file-old", sourceUrl: "https://cdn.test/movie.mp4", tabId: 3,
+      status: "completed" as const, bytes: 10, startedAt: 100, updatedAt: 500,
+    };
+    const latest = { ...old, id: "file-latest", startedAt: 200, updatedAt: 300 };
+    const otherTab = { ...latest, id: "file-other-tab", tabId: 8, startedAt: 600 };
+    const otherUrl = { ...latest, id: "file-other-url", sourceUrl: "https://cdn.test/other.mp4" };
+    const items = [
+      wrapDirectTask(otherTab), wrapDirectTask(latest), wrapDirectTask(old),
+      wrapHlsTask(hlsTask({ sourceUrl: latest.sourceUrl })), wrapDirectTask(otherUrl),
+    ];
+
+    expect(latestDirectTasksForTab(items, 3)).toEqual(new Map([
+      [latest.sourceUrl, latest], [otherUrl.sourceUrl, otherUrl],
+    ]));
+    expect(latestDirectTasksForTab(items, 8)).toEqual(new Map([[otherTab.sourceUrl, otherTab]]));
+    expect(latestDirectTasksForTab(items, null).size).toBe(0);
+  });
+});
+
 describe("acceptUnifiedTasks", () => {
   it("接受 GET_ALL_UNIFIED_TASKS 形状的判别联合数组，并按 updatedAt 降序", () => {
     const hls = wrapHlsTask(hlsTask({ updatedAt: 10 }));
@@ -161,6 +187,77 @@ describe("upsertUnifiedTask", () => {
     expect(list[1]).toBe(live);
     expect(list.find((item) => item.kind === "hls")?.task.completed).toBe(3);
     expect(list.find((item) => item.kind === "hls-live")?.task).toBe(live.task);
+  });
+});
+
+describe("任务管理筛选", () => {
+  const saved = { status: "saved", updatedAt: 5 } as const;
+  const failed = { status: "failed", updatedAt: 5 } as const;
+  const unknown = { status: "unknown", updatedAt: 5 } as const;
+  const direct = { id: "file-1", tabId: 3, sourceUrl: "https://cdn.test/a.mp4", bytes: 1, startedAt: 1, updatedAt: 2 };
+
+  it("进行中优先于流媒体保存结果和基础终态", () => {
+    for (const item of [
+      wrapDirectTask({ ...direct, status: "paused" }),
+      wrapHlsTask(hlsTask({ status: "queued", export: unknown })),
+      wrapDashTask(dashTask({ status: "downloading", export: saved })),
+      wrapLiveTask(liveTask({ status: "recording", export: failed })),
+      wrapHlsTask(hlsTask({ status: "canceled", merge: { status: "merging", updatedAt: 5 } })),
+      wrapLiveTask(liveTask({ status: "stopped", export: failed, audioExport: { status: "saving", updatedAt: 6 } })),
+    ]) {
+      expect(getTaskManagementStatus(item)).toBe("in-progress");
+    }
+  });
+
+  it("区分待保存/确认与明确失败，部分保存不算完成", () => {
+    for (const item of [
+      wrapHlsTask(hlsTask({ status: "completed" })),
+      wrapDashTask(dashTask({ status: "completed", export: unknown })),
+      wrapLiveTask(liveTask({ status: "stopped", export: saved })),
+      wrapLiveTask(liveTask({ status: "stopped", export: failed, audioExport: unknown })),
+      wrapLiveTask(liveTask({ status: "stopped", audioExport: saved })),
+    ]) {
+      expect(getTaskManagementStatus(item)).toBe("pending-save");
+    }
+    for (const item of [
+      wrapDirectTask({ ...direct, status: "canceled" }),
+      wrapHlsTask(hlsTask({ status: "failed" })),
+      wrapDashTask(dashTask({ status: "completed", merge: failed })),
+      wrapHlsTask(hlsTask({ status: "completed", export: failed })),
+      wrapLiveTask(liveTask({ status: "stopped", export: saved, audioExport: failed })),
+    ]) {
+      expect(getTaskManagementStatus(item)).toBe("failed");
+    }
+  });
+
+  it("非预期旧状态不会分类为完成", () => {
+    const legacyDirect = { kind: "direct", task: { ...direct, status: "legacy" } } as unknown as UnifiedDownloadTask;
+    const legacyMerge = { ...failed, status: "legacy" } as unknown as HlsDownloadTask["merge"];
+    expect(getTaskManagementStatus(legacyDirect)).toBe("in-progress");
+    expect(getTaskManagementStatus(wrapHlsTask(hlsTask({
+      status: "completed", export: saved, merge: legacyMerge,
+    })))).toBe("pending-save");
+  });
+
+  it("按最新快照重算筛选结果，保留顺序和引用，不改变原列表", () => {
+    const completed = wrapDirectTask({ ...direct, status: "completed" });
+    const pending = wrapDashTask(dashTask({ status: "completed" }));
+    const canceled = wrapHlsTask(hlsTask({ status: "canceled" }));
+    const active = wrapLiveTask(liveTask());
+    const items = [active, pending, completed, canceled];
+    expect(filterTaskManagementTasks(items, "all")).toEqual(items);
+    expect(filterTaskManagementTasks(items, "in-progress")).toEqual([active]);
+    expect(filterTaskManagementTasks(items, "pending-save")).toEqual([pending]);
+    expect(filterTaskManagementTasks(items, "completed")).toEqual([completed]);
+    expect(filterTaskManagementTasks(items, "failed")).toEqual([canceled]);
+
+    const updated = wrapDashTask(dashTask({ status: "completed", export: saved, updatedAt: 6_000 }));
+    const next = upsertUnifiedTask(items, updated);
+    const completedItems = filterTaskManagementTasks(next, "completed");
+    expect(completedItems).toEqual([updated, completed]);
+    expect(completedItems[0]).toBe(updated);
+    expect(filterTaskManagementTasks(next, "pending-save")).toEqual([]);
+    expect(filterTaskManagementTasks(items, "pending-save")[0]).toBe(pending);
   });
 });
 

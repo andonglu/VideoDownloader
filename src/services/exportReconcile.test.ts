@@ -109,11 +109,15 @@ describe("resolveSaveOutcome", () => {
     expect(outcome.error).toBe("保存超时，结果未确认");
   });
 
-  it("明确失败与缺省回执都可重试", () => {
+  it("只有明确失败可重试，缺失或无结论的回执须对账", () => {
     expect(resolveSaveOutcome({ ok: false, error: "网络错误" })).toEqual(
       { status: "failed", error: "网络错误" }
     );
-    expect(resolveSaveOutcome(undefined).status).toBe("failed");
+    expect(resolveSaveOutcome(undefined).status).toBe("unknown");
+    expect(resolveSaveOutcome({}).status).toBe("unknown");
+    expect(resolveSaveOutcome({ pending: true, chromeDownloadId: 0 })).toMatchObject({
+      status: "unknown", chromeDownloadId: 0,
+    });
   });
 });
 
@@ -149,13 +153,13 @@ describe("classifyReconcileDownloads", () => {
         { id: 2, state: "in_progress" },
         { id: 1, state: "complete" },
       ])
-    ).toEqual({ status: "saved", downloadId: 1 });
+    ).toEqual({ status: "saved" });
   });
 
   it("仍在下载时保持待确认", () => {
     expect(
       classifyReconcileDownloads([{ id: 3, state: "in_progress" }])
-    ).toEqual({ status: "pending", downloadId: 3 });
+    ).toEqual({ status: "pending" });
   });
 
   it("中断或无记录判定为可重试失败", () => {
@@ -165,7 +169,6 @@ describe("classifyReconcileDownloads", () => {
       ])
     ).toEqual({
       status: "failed",
-      downloadId: 4,
       error: "NETWORK_FAILED",
     });
 

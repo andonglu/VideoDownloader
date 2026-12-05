@@ -32,8 +32,16 @@ export interface HlsExportState {
   /** 导出状态 */
   status: HlsExportStatus;
 
-  /** 落盘文件名（不含下载目录） */
+  failureStage?: "transmux";
+
+  /** 请求保存的相对文件名，用于恢复对账 */
   filename?: string;
+
+  /** 浏览器确认的最终文件名，不含目录 */
+  actualFilename?: string;
+
+  /** 此次保存的可信原生下载 ID */
+  chromeDownloadId?: number;
 
   /** 落盘字节数 */
   bytes?: number;
@@ -96,6 +104,8 @@ export interface HlsAudioTrackState {
 export interface HlsMergeState {
   /** 合并状态 */
   status: HlsMergeStatus;
+
+  failureStage?: "transmux";
 
   /** 输出容器格式：存在初始化段即为 fmp4，否则为 ts */
   format?: "ts" | "fmp4";
@@ -201,7 +211,9 @@ export type HlsDownloadAction =
   | "resume"
   | "cancel"
   | "merge"
+  | "save-original-ts"
   | "export"
+  | "confirm-save"
   | "delete";
 
 /** Popup 请求控制某个下载任务 */
@@ -211,7 +223,9 @@ export interface HlsDownloadControlMessage {
     | "RESUME_HLS_DOWNLOAD"
     | "CANCEL_HLS_DOWNLOAD"
     | "MERGE_HLS_DOWNLOAD"
+    | "SAVE_HLS_ORIGINAL_TS"
     | "EXPORT_HLS_DOWNLOAD"
+    | "CONFIRM_HLS_EXPORT"
     | "DELETE_HLS_DOWNLOAD";
   outputFormat?: HlsOutputFormat;
   taskId: string;

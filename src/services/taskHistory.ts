@@ -9,6 +9,25 @@ import {
   type UnifiedDownloadTask,
 } from "../types/task";
 
+import type { HlsDownloadTask, HlsExportState } from "../types/download";
+import type { LiveRecordingTask } from "../types/live";
+
+export function hasNativeSaveAttempt(state?: HlsExportState): boolean {
+  return !!state && (state.status !== "failed" || state.startedAt !== undefined ||
+    !!state.filename || state.chromeDownloadId !== undefined || !!state.actualFilename);
+}
+
+export function canSaveOriginalTs(task: HlsDownloadTask | LiveRecordingTask): boolean {
+  const ready = "hasAudio" in task
+    ? task.status === "stopped" && task.segments > 0 && !task.hasAudio
+    : task.status === "completed" && !task.audio;
+  return ready && task.sourceFormat === "ts" && task.outputFormat === "mp4" &&
+    task.merge?.status !== "merging" && !hasNativeSaveAttempt(task.export) && !task.audioExport &&
+    (task.export
+      ? task.export.status === "failed" && task.export.failureStage === "transmux"
+      : task.merge?.status === "failed" && task.merge.failureStage === "transmux");
+}
+
 const DELETABLE_PHASES = new Set([
   "completed",
   "failed",
@@ -31,9 +50,30 @@ export function canDeleteUnifiedTask(
   return isTerminalHistoryPhase(item);
 }
 
-/**
- * 已合并且当前不是保存中的任务可重新导出，不重新下载分片。
- */
+/** 批量清理只接受已成功结束、所有产物都确认保存的记录。 */
+export function canBulkClearUnifiedTask(item: UnifiedDownloadTask): boolean {
+  if (toTaskListPhase(item) !== "completed") return false;
+  if (item.kind === "direct") return true;
+
+  const { merge, export: mainExport } = item.task;
+  if (mainExport?.status !== "saved" || (merge && merge.status !== "merged")) {
+    return false;
+  }
+  // DASH 只有一个保存结果；HLS 点播和直播可能分开保存视频与音轨。
+  if (item.kind === "dash") return true;
+
+  const hasSeparateAudio = merge?.remuxed !== true &&
+    (item.kind === "hls" ? !!item.task.audio : item.task.hasAudio);
+  const { audioExport } = item.task;
+  return audioExport?.status === "saved" || (!hasSeparateAudio && !audioExport);
+}
+
+export function canConfirmUnifiedTask(item: UnifiedDownloadTask): boolean {
+  return item.kind !== "direct" && (item.task.export?.status === "unknown" ||
+    (item.kind !== "dash" && item.task.audioExport?.status === "unknown"));
+}
+
+/** 已合并且没有未确认的保存，才允许补保存。 */
 export function canReexportUnifiedTask(
   item: UnifiedDownloadTask
 ): boolean {
@@ -43,18 +83,14 @@ export function canReexportUnifiedTask(
   if (merge !== "merged") return false;
 
   const exp = item.task.export?.status;
-  if (exp === "saving") return false;
+  if (exp === "saving" || canConfirmUnifiedTask(item)) return false;
+  if (item.kind === "dash") return exp !== "saved";
 
-  if (item.kind !== "dash") {
-    const audioExp = item.task.audioExport?.status;
-    if (audioExp === "saving") return false;
-    const hasSeparateAudio = !item.task.merge?.remuxed &&
-      (item.kind === "hls" ? !!item.task.audio : !!item.task.hasAudio);
-    if (exp === "saved" && (!hasSeparateAudio || audioExp === "saved") &&
-      audioExp !== "failed" && audioExp !== "unknown") return false;
-  }
-
-  return true;
+  const audioExp = item.task.audioExport?.status;
+  if (audioExp === "saving") return false;
+  const hasSeparateAudio = !item.task.merge?.remuxed &&
+    (item.kind === "hls" ? !!item.task.audio : !!item.task.hasAudio);
+  return exp !== "saved" || (hasSeparateAudio && audioExp !== "saved") || audioExp === "failed";
 }
 
 export function reexportActionLabel(
@@ -67,12 +103,7 @@ export function reexportActionLabel(
   const audioExp =
     item.kind === "dash" ? undefined : item.task.audioExport?.status;
 
-  if (
-    exp === "failed" ||
-    exp === "unknown" ||
-    audioExp === "failed" ||
-    audioExp === "unknown"
-  ) {
+  if (exp === "failed" || audioExp === "failed") {
     return "重试保存";
   }
   return "重新导出";

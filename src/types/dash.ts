@@ -255,8 +255,14 @@ export interface DashExportState {
   /** `unknown`：已发起保存但结果未确认，需对账后再决定是否重试 */
   status: "saving" | "saved" | "failed" | "unknown";
 
-  /** 落盘文件名（不含下载目录） */
+  /** 请求保存的相对文件名，用于恢复对账 */
   filename?: string;
+
+  /** 浏览器确认的最终文件名，不含目录 */
+  actualFilename?: string;
+
+  /** 此次保存的可信原生下载 ID */
+  chromeDownloadId?: number;
 
   /** 落盘字节数 */
   bytes?: number;
@@ -288,4 +294,5 @@ export type DashDownloadAction =
   | "merge"
   /** 重试保存合并产物（V0.3.1-D） */
   | "retry-save"
+  | "confirm-save"
   | "delete";

@@ -146,6 +146,22 @@ try {
   );
 
   const taskId = done?.taskId;
+  const directProduct = '[data-save-product="direct"][data-save-status="saved"]';
+  const globalProduct = popup.locator('.download-task[data-task-kind="direct"]').locator(directProduct);
+  const cardProduct = popup.locator('.video-card')
+    .filter({ has: popup.locator('.video-url').filter({ hasText: 'direct-tiny.mp4' }) })
+    .locator(`[data-direct-task="${taskId}"]`).locator(directProduct);
+  const surfaces = await Promise.all([globalProduct, cardProduct].map(async (product) => ({
+    filename: (await product.locator('[data-save-actual-filename]').allTextContents())[0],
+    hasLocate: await product.getByRole('button', { name: '在文件夹中显示' }).count() === 1,
+  })));
+  check(
+    "D2a",
+    "资源卡与全局列表展示同一直链任务的落盘名和定位入口",
+    Boolean(done?.filename) && surfaces.every((surface) => surface.filename === done.filename && surface.hasLocate),
+    JSON.stringify({ taskId, surfaces })
+  );
+
   await popup.close().catch(() => {});
   popup = await openPopup(session.context, session.extensionId);
   await popup.waitForTimeout(1000);
@@ -155,6 +171,30 @@ try {
     "重新打开弹窗后任务仍在",
     afterReload?.taskId === taskId && afterReload?.status === "completed",
     JSON.stringify({ taskId, afterReload })
+  );
+
+  const missingResult = await popup.evaluate(async () => {
+    const row = document.querySelector('.download-task[data-task-kind="direct"]');
+    const status = row?.querySelector('[data-task-status="completed"]');
+    const id = status?.getAttribute('data-chrome-download-id');
+    if (!id) return null;
+    // 只移除原生下载记录，不删除落盘文件或扩展任务。
+    return chrome.downloads.erase({ id: Number(id) });
+  });
+  const located = popup.locator('.download-task[data-task-kind="direct"]').locator(directProduct);
+  const locateButton = located.getByRole('button', { name: '在文件夹中显示' });
+  const canTryLocate = await locateButton.count() === 1;
+  if (canTryLocate) await locateButton.click({ timeout: 5000 });
+  const missingHint = canTryLocate && await located.getByRole('status')
+    .filter({ hasText: '无法定位文件' }).waitFor({ timeout: 5000 })
+    .then(() => true).catch(() => false);
+  const afterMissing = await popup.evaluate(readDirectRowFn);
+  check(
+    "D3a",
+    "原生记录找不到时提示无法定位，扩展任务仍保留已完成状态",
+    missingResult?.length === 1 && missingHint &&
+      afterMissing?.taskId === taskId && afterMissing?.status === "completed",
+    JSON.stringify({ missingResult, missingHint, afterMissing })
   );
 
   const deleted = await popup.evaluate(() => {

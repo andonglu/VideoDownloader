@@ -17,6 +17,7 @@ import {
   listLiveTasks,
   listTasks,
   getDashTask,
+  getDirectTask,
   getLiveTask,
   getSegments,
   getTask,
@@ -48,7 +49,10 @@ import {
 } from "./services/hlsRecovery";
 import {
   classifyReconcileDownloads,
+  downloadBasename,
   exportFilenamePattern,
+  isChromeDownloadId,
+  type ExportSaveResponse,
   type ReconcileMergedExportResponse,
 } from "./services/exportReconcile";
 
@@ -61,7 +65,9 @@ import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 import type { HlsDownloadTask, HlsOutputFormat } from "./types/download";
 import type { LiveRecordingTask } from "./types/live";
 import { collectUnifiedTasks } from "./services/taskRegistry";
-import { canDeleteUnifiedTask } from "./services/taskHistory";
+import { canBulkClearUnifiedTask, canDeleteUnifiedTask } from "./services/taskHistory";
+import { wrapDirectTask } from "./services/taskListView";
+import { createTaskIoLock } from "./services/taskIoLock";
 import {
   getDefaultTaskQueue,
   type TaskQueueItem,
@@ -2447,6 +2453,18 @@ async function controlDirectDownload(
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
   await hydrateDownloadTasks();
+  if (directHistoryLock.isHeld(taskId)) return { ok: false, error: "任务正在删除" };
+  directControlsInFlight.set(taskId, (directControlsInFlight.get(taskId) ?? 0) + 1);
+  try {
+    return await controlDirectDownloadCore(type, taskId);
+  } finally {
+    const count = directControlsInFlight.get(taskId)!;
+    if (count === 1) directControlsInFlight.delete(taskId);
+    else directControlsInFlight.set(taskId, count - 1);
+  }
+}
+
+async function controlDirectDownloadCore(type: string, taskId: string): Promise<HistoryDeleteResult> {
   const task = directTasks.get(taskId);
   if (!task) return { ok: false, error: "任务不存在" };
 
@@ -2592,9 +2610,11 @@ async function onChromeDownloadChanged(
   } catch {
     return;
   }
-  if (!item) return;
+  if (!item || directHistoryLock.isHeld(current.id)) return;
+  const latest = directTasks.get(current.id);
+  if (!latest || latest.chromeDownloadId !== delta.id) return;
 
-  const updated = applyChromeItemToTask(current, item);
+  const updated = applyChromeItemToTask(latest, item);
   upsertDirectTask(updated, false);
   await persistDirectTask(
     updated,
@@ -2794,7 +2814,7 @@ function readHlsOutputFormat(value: unknown): HlsOutputFormat | undefined {
 }
 
 async function controlLiveRecording(
-  action: "pause" | "resume" | "stop" | "merge" | "retry-save",
+  action: "pause" | "resume" | "stop" | "merge" | "retry-save" | "confirm-save" | "save-original-ts",
   taskId: string,
   priority = 0,
   outputFormat?: HlsOutputFormat
@@ -2870,10 +2890,15 @@ async function controlLiveRecording(
       }
     }
 
+    if (action === "confirm-save" || action === "save-original-ts") await ensureOffscreenDocument();
     const type =
-      action === "merge"
+      action === "save-original-ts"
+        ? "OFFSCREEN_SAVE_LIVE_ORIGINAL_TS"
+        : action === "merge"
         ? "OFFSCREEN_MERGE_LIVE_TASK"
-        : "OFFSCREEN_EXPORT_LIVE_TASK";
+        : action === "confirm-save"
+          ? "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK"
+          : "OFFSCREEN_EXPORT_LIVE_TASK";
 
     const result = (await chrome.runtime.sendMessage({
       type,
@@ -2899,6 +2924,8 @@ const CONTROL_MESSAGES: Record<string, string> = {
   RESUME_HLS_DOWNLOAD: "OFFSCREEN_RESUME_TASK",
   CANCEL_HLS_DOWNLOAD: "OFFSCREEN_CANCEL_TASK",
   MERGE_HLS_DOWNLOAD: "OFFSCREEN_MERGE_TASK",
+  SAVE_HLS_ORIGINAL_TS: "OFFSCREEN_SAVE_HLS_ORIGINAL_TS",
+  CONFIRM_HLS_EXPORT: "OFFSCREEN_CONFIRM_EXPORT_TASK",
   EXPORT_HLS_DOWNLOAD: "OFFSCREEN_EXPORT_TASK",
 };
 
@@ -2922,11 +2949,15 @@ async function findDownload(
 
 /** 原生下载已进入终态时给出结算结果；仍在进行中返回 undefined */
 function settledDownloadResult(
+  downloadId: number,
   item: chrome.downloads.DownloadItem
-): { ok: boolean; error?: string } | undefined {
-  if (item.state === "complete") return { ok: true };
+): ExportSaveResponse | undefined {
+  if (item.state === "complete") {
+    const actualFilename = downloadBasename(item.filename);
+    return { ok: true, chromeDownloadId: downloadId, ...(actualFilename ? { actualFilename } : {}) };
+  }
   if (item.state === "interrupted") {
-    return { ok: false, error: item.error || "下载被中断" };
+    return { ok: false, chromeDownloadId: downloadId, error: item.error || "下载被中断" };
   }
   return undefined;
 }
@@ -2942,15 +2973,15 @@ function settledDownloadResult(
 async function waitForDownload(
   downloadId: number,
   timeoutMs = 30_000
-): Promise<{ ok: boolean; error?: string; pending?: boolean }> {
+): Promise<ExportSaveResponse> {
   const initial = await findDownload(downloadId);
 
   if (initial) {
-    const settled = settledDownloadResult(initial);
+    const settled = settledDownloadResult(downloadId, initial);
     if (settled) return settled;
   }
 
-  return new Promise((resolve) => {
+  const result = await new Promise<ExportSaveResponse>((resolve) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2958,7 +2989,8 @@ async function waitForDownload(
       if (delta.id !== downloadId) return;
 
       if (delta.state?.current === "complete") {
-        finish({ ok: true });
+        const actualFilename = downloadBasename(delta.filename?.current);
+        finish({ ok: true, ...(actualFilename ? { actualFilename } : {}) });
       } else if (delta.state?.current === "interrupted") {
         finish({
           ok: false,
@@ -2967,18 +2999,14 @@ async function waitForDownload(
       }
     };
 
-    function finish(result: {
-      ok: boolean;
-      error?: string;
-      pending?: boolean;
-    }) {
+    function finish(result: ExportSaveResponse) {
       if (done) return;
       done = true;
 
       if (timer) clearTimeout(timer);
 
       chrome.downloads.onChanged.removeListener(listener);
-      resolve(result);
+      resolve({ ...result, chromeDownloadId: downloadId });
     }
 
     timer = setTimeout(
@@ -2995,22 +3023,39 @@ async function waitForDownload(
 
     // 订阅完成后再补查，覆盖「查询与订阅之间完成」的窗口
     void findDownload(downloadId).then((item) => {
-      const result = item && settledDownloadResult(item);
+      const result = item && settledDownloadResult(downloadId, item);
       if (result) finish(result);
     });
   });
+
+  // 完成事件本身已证明保存成功；补查名称失败不改变终态。
+  if (result.ok && !result.actualFilename) {
+    const actualFilename = downloadBasename((await findDownload(downloadId))?.filename);
+    if (actualFilename) return { ...result, actualFilename };
+  }
+  return result;
 }
 
 /**
  * 对账一次「已发起但结果未确认」的保存。
  *
- * 按文件名与发起时间窗查询原生下载：complete 视为已保存，
- * in_progress 继续等待确认，interrupted / 无记录才允许显式重试。
+ * 已知 ID 时不按名字回退。无 ID 时沿用请求名与时间窗推断状态，
+ * 但不从同名记录补发可定位回执。
  */
 async function reconcileMergedExport(
   filename: string,
-  startedAt: number
+  startedAt: number,
+  chromeDownloadId?: number
 ): Promise<ReconcileMergedExportResponse> {
+  if (isChromeDownloadId(chromeDownloadId)) {
+    const item = await findDownload(chromeDownloadId);
+    if (!item) return { status: "pending", chromeDownloadId, error: "无法核实原生保存记录" };
+
+    const status = classifyReconcileDownloads([item]);
+    const actualFilename = item.state === "complete" ? downloadBasename(item.filename) : undefined;
+    return { ...status, chromeDownloadId, ...(actualFilename ? { actualFilename } : {}) };
+  }
+
   if (!filename || !Number.isFinite(startedAt)) {
     return { status: "pending", error: "缺少对账参数" };
   }
@@ -3213,6 +3258,7 @@ const DASH_CONTROL_TARGETS: Record<string, string> = {
   CANCEL_DASH_DOWNLOAD: "OFFSCREEN_CANCEL_DASH_TASK",
   // V0.3.1-D：合并成功会自动导出；EXPORT 用于「重试保存」
   MERGE_DASH_DOWNLOAD: "OFFSCREEN_MERGE_DASH_TASK",
+  CONFIRM_DASH_EXPORT: "OFFSCREEN_CONFIRM_EXPORT_DASH_TASK",
   EXPORT_DASH_DOWNLOAD: "OFFSCREEN_EXPORT_DASH_TASK",
 };
 
@@ -3317,6 +3363,9 @@ async function getDashTasks(): Promise<DashDownloadTask[]> {
 
 
 type HistoryDeleteKind = "hls" | "dash" | "live" | "direct";
+type HistoryDeleteResult = { ok: boolean; error?: string; skipped?: true };
+const directHistoryLock = createTaskIoLock();
+const directControlsInFlight = new Map<string, number>();
 
 const DELETE_OFFSCREEN: Record<Exclude<HistoryDeleteKind, "direct">, string> = {
   hls: "OFFSCREEN_DELETE_TASK",
@@ -3397,71 +3446,127 @@ async function lookupUnifiedForDelete(
   })[0];
 }
 
-async function deleteHistoryTask(
-  kind: HistoryDeleteKind,
-  taskId: string
-): Promise<{ ok: boolean; error?: string }> {
-  if (!taskId) return { ok: false, error: "缺少任务 ID" };
-
-  await hydrateDownloadTasks();
-  const item = await lookupUnifiedForDelete(kind, taskId);
-
-  if (!item) {
-    return { ok: false, error: "任务不存在" };
+async function deleteDirectHistory(taskId: string, sourceUrl: string, bulk = false): Promise<HistoryDeleteResult> {
+  try {
+    await deleteDirectTask(taskId);
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 
-  if (!canDeleteUnifiedTask(item)) {
-    return { ok: false, error: "进行中的任务不能删除" };
+  const current = directTasks.get(taskId);
+  directTasks.delete(taskId);
+  lastDirectPersistAt.delete(taskId);
+  if (typeof current?.chromeDownloadId === "number") {
+    chromeDownloadIndex.delete(current.chromeDownloadId);
   }
+  clearDeletedTaskDispatch(taskId, bulk);
+  broadcastTaskDeleted("direct", taskId, sourceUrl);
+  return { ok: true };
+}
 
-  if (kind === "direct") {
-    try {
-      await deleteDirectTask(taskId);
-    } catch (error) {
-      return { ok: false, error: String(error) };
-    }
+function clearDeletedTaskDispatch(taskId: string, bulk: boolean): void {
+  // 单删沿用既有语义；批量清理不移除同 ID 的其他引擎的派发状态。
+  if (bulk && (downloadTasks.has(taskId) || liveTasks.has(taskId) || dashTasks.has(taskId) || directTasks.has(taskId))) return;
+  getDefaultTaskQueue().release(taskId, { promote: false });
+  dispatchedTaskIds.delete(taskId);
+  taskStartPayloads.delete(taskId);
+}
 
-    const current = directTasks.get(taskId);
-    getDefaultTaskQueue().release(taskId, { promote: false });
-    directTasks.delete(taskId);
-    lastDirectPersistAt.delete(taskId);
-    if (typeof current?.chromeDownloadId === "number") {
-      chromeDownloadIndex.delete(current.chromeDownloadId);
-    }
-    dispatchedTaskIds.delete(taskId);
-    taskStartPayloads.delete(taskId);
-    broadcastTaskDeleted(kind, taskId, item.task.sourceUrl);
-    return { ok: true };
-  }
-
+async function deleteStreamHistory(
+  kind: Exclude<HistoryDeleteKind, "direct">,
+  taskId: string,
+  sourceUrl?: string
+): Promise<HistoryDeleteResult> {
+  const bulk = sourceUrl === undefined;
   const mark = kind === "hls" || kind === "dash"
     ? await getStartFailureIsolation(taskId).catch(() => undefined) : undefined;
   await ensureOffscreenDocument();
 
-  const response = (await chrome.runtime.sendMessage({
+  const response = (await chrome.runtime.sendMessage(bulk ? {
+    type: "OFFSCREEN_BULK_CLEAR_COMPLETED_TASK",
+    kind,
+    taskId,
+  } : {
     type: DELETE_OFFSCREEN[kind],
     taskId,
-  })) as { ok?: boolean; error?: string } | undefined;
+  })) as { ok?: boolean; error?: string; skipped?: true; sourceUrl?: string } | undefined;
 
+  if (bulk && response?.ok === false && response.skipped === true) {
+    return { ok: false, skipped: true };
+  }
   if (response?.ok !== true) {
-    return {
-      ok: false,
-      error: response?.error ?? "删除未得到明确成功响应",
-    };
+    return { ok: false, error: response?.error ?? "删除未得到明确成功响应" };
   }
 
-  getDefaultTaskQueue().release(taskId, { promote: false });
-  downloadTasks.delete(taskId);
-  liveTasks.delete(taskId);
-  dashTasks.delete(taskId);
-  dispatchedTaskIds.delete(taskId);
-  taskStartPayloads.delete(taskId);
+  if (!bulk || kind === "hls") downloadTasks.delete(taskId);
+  if (!bulk || kind === "live") liveTasks.delete(taskId);
+  if (!bulk || kind === "dash") dashTasks.delete(taskId);
+  clearDeletedTaskDispatch(taskId, bulk);
 
-  broadcastTaskDeleted(kind, taskId, item.task.sourceUrl);
+  broadcastTaskDeleted(kind, taskId, sourceUrl ?? response.sourceUrl ?? "");
   if ((kind === "hls" || kind === "dash") && isPendingVodMark(mark, kind, taskId)) {
     await clearStartFailureIsolation(taskId, mark).catch(() => {});
   }
   return { ok: true };
+}
+
+async function deleteHistoryTask(kind: HistoryDeleteKind, taskId: string): Promise<HistoryDeleteResult> {
+  if (!taskId) return { ok: false, error: "缺少任务 ID" };
+  await hydrateDownloadTasks();
+
+  const remove = async () => {
+    const item = await lookupUnifiedForDelete(kind, taskId);
+    if (!item) return { ok: false, error: "任务不存在" };
+    if (!canDeleteUnifiedTask(item)) return { ok: false, error: "进行中的任务不能删除" };
+    return kind === "direct" ? deleteDirectHistory(taskId, item.task.sourceUrl)
+      : deleteStreamHistory(kind, taskId, item.task.sourceUrl);
+  };
+  return kind === "direct" ? directHistoryLock.run(taskId, "delete", remove) : remove();
+}
+
+async function bulkClearCompletedTasks(input: unknown) {
+  if (!Array.isArray(input)) return { ok: false, error: "缺少批量清理目标列表" };
+  const targets = new Map<string, { kind: HistoryDeleteKind; taskId: string }>();
+  for (const target of input) {
+    const { kind: requestedKind, taskId } = target ?? {};
+    const kind = requestedKind === "hls-live" ? "live" : requestedKind;
+    if ((kind !== "hls" && kind !== "live" && kind !== "dash" && kind !== "direct") ||
+        typeof taskId !== "string" || !taskId.trim()) {
+      return { ok: false, error: "无效的清理目标" };
+    }
+    targets.set(`${kind}:${taskId}`, { kind, taskId });
+  }
+
+  const counts = { ok: true, cleared: 0, skipped: 0, failed: 0 };
+  for (const { kind, taskId } of targets.values()) {
+    try {
+      const result: HistoryDeleteResult = kind === "direct"
+        ? await clearCompletedDirectTask(taskId)
+        : await deleteStreamHistory(kind, taskId);
+      if (result.ok) counts.cleared++;
+      else if (result.skipped) counts.skipped++;
+      else counts.failed++;
+    } catch {
+      counts.failed++;
+    }
+  }
+  return counts;
+}
+
+async function clearCompletedDirectTask(taskId: string): Promise<HistoryDeleteResult> {
+  await hydrateDownloadTasks();
+  return directHistoryLock.run(taskId, "delete", async () => {
+    if (directControlsInFlight.has(taskId) || directStartsInFlight.has(taskId)) {
+      return { ok: false, skipped: true } as const;
+    }
+    const record = await getDirectTask(taskId);
+    const current = directTasks.get(taskId);
+    if (!record || !canBulkClearUnifiedTask(wrapDirectTask(directTaskFromRecord(record))) ||
+        (current && !canBulkClearUnifiedTask(wrapDirectTask(current)))) {
+      return { ok: false, skipped: true } as const;
+    }
+    return deleteDirectHistory(taskId, record.sourceUrl, true);
+  });
 }
 
 chrome.runtime.onMessage.addListener(
@@ -3693,10 +3798,14 @@ chrome.runtime.onMessage.addListener(
       message?.type === "RESUME_LIVE_RECORDING" ||
       message?.type === "STOP_LIVE_RECORDING" ||
       message?.type === "MERGE_LIVE_RECORDING" ||
+      message?.type === "SAVE_LIVE_ORIGINAL_TS" ||
+      message?.type === "CONFIRM_LIVE_EXPORT" ||
       message?.type === "EXPORT_LIVE_RECORDING"
     ) {
       const action =
-        message.type === "PAUSE_LIVE_RECORDING"
+        message.type === "SAVE_LIVE_ORIGINAL_TS"
+          ? "save-original-ts"
+          : message.type === "PAUSE_LIVE_RECORDING"
           ? "pause"
           : message.type === "RESUME_LIVE_RECORDING"
             ? "resume"
@@ -3704,7 +3813,9 @@ chrome.runtime.onMessage.addListener(
               ? "merge"
               : message.type === "EXPORT_LIVE_RECORDING"
                 ? "retry-save"
-                : "stop";
+                : message.type === "CONFIRM_LIVE_EXPORT"
+                  ? "confirm-save"
+                  : "stop";
 
       controlLiveRecording(
         action,
@@ -3747,6 +3858,13 @@ chrome.runtime.onMessage.addListener(
       }
 
       return false;
+    }
+
+    if (message?.type === "BULK_CLEAR_COMPLETED_TASKS") {
+      void bulkClearCompletedTasks(message.tasks).then(sendResponse, (error) =>
+        sendResponse({ ok: false, error: String(error) })
+      );
+      return true;
     }
 
     if (
@@ -3818,6 +3936,8 @@ chrome.runtime.onMessage.addListener(
       message?.type === "RESUME_HLS_DOWNLOAD" ||
       message?.type === "CANCEL_HLS_DOWNLOAD" ||
       message?.type === "MERGE_HLS_DOWNLOAD" ||
+      message?.type === "SAVE_HLS_ORIGINAL_TS" ||
+      message?.type === "CONFIRM_HLS_EXPORT" ||
       message?.type === "EXPORT_HLS_DOWNLOAD"
     ) {
       controlHlsDownload(
@@ -3878,6 +3998,7 @@ chrome.runtime.onMessage.addListener(
       message?.type === "RESUME_DASH_DOWNLOAD" ||
       message?.type === "CANCEL_DASH_DOWNLOAD" ||
       message?.type === "MERGE_DASH_DOWNLOAD" ||
+      message?.type === "CONFIRM_DASH_EXPORT" ||
       message?.type === "EXPORT_DASH_DOWNLOAD"
     ) {
       controlDashDownload(
@@ -3922,11 +4043,16 @@ chrome.runtime.onMessage.addListener(
           saveAs: false,
           conflictAction: "uniquify",
         })
-        .then((downloadId) => waitForDownload(downloadId))
-        .then(sendResponse)
-        .catch((error: unknown) => {
-          sendResponse({ ok: false, error: String(error) });
-        });
+        .then(
+          (chromeDownloadId) => waitForDownload(chromeDownloadId).catch((error: unknown) => ({
+            ok: false,
+            pending: true,
+            chromeDownloadId,
+            error: String(error),
+          })),
+          (error: unknown) => ({ ok: false, error: String(error) })
+        )
+        .then(sendResponse);
 
       // 等待下载结束再回应，Offscreen 收到后才回收 blob: URL
       return true;
@@ -3936,7 +4062,8 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "RECONCILE_MERGED_EXPORT") {
       reconcileMergedExport(
         String(message.filename ?? ""),
-        Number(message.startedAt)
+        Number(message.startedAt),
+        message.chromeDownloadId
       )
         .then(sendResponse)
         .catch((error: unknown) => {

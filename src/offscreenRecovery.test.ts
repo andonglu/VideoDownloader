@@ -83,6 +83,7 @@ const env = vi.hoisted(() => {
 import "./offscreen";
 import {
   closeHlsStorage,
+  getTask,
   putLiveTask,
   putTask,
   saveSegments,
@@ -564,19 +565,30 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
     ) as unknown as Array<{
       filename?: string;
       startedAt?: number;
+      chromeDownloadId?: number;
     }>;
   }
 
   it("原生下载已完成时恢复为已保存，不误判失败", async () => {
     const taskId = "v034-reconcile-saved";
-    await seedPendingExport(taskId);
+    await seedPendingExport(taskId, {
+      export: {
+        status: "saving", filename: "VideoDownloader/a.mp4", chromeDownloadId: 41,
+        startedAt: 3_000, updatedAt: 3_000,
+      },
+    });
 
-    await withReconcile({ status: "saved" }, restoreHls);
+    // 视频有可信 ID；旧音轨即使收到同名记录的信息也不能用于定位。
+    await withReconcile({ status: "saved", chromeDownloadId: 41, actualFilename: "a (1).mp4" }, restoreHls);
 
     const last = broadcasts(taskId).at(-1);
-    expect(last?.export?.status).toBe("saved");
+    const expected = { status: "saved", filename: "VideoDownloader/a.mp4", chromeDownloadId: 41, actualFilename: "a (1).mp4" };
+    expect(last?.export).toMatchObject(expected);
+    expect((await getTask(taskId))?.export).toMatchObject(expected);
     expect(last?.export?.error).toBeUndefined();
     expect(last?.audioExport?.status).toBe("saved");
+    expect(last?.audioExport?.chromeDownloadId).toBeUndefined();
+    expect(last?.audioExport?.actualFilename).toBeUndefined();
     expectFreshBroadcastWithoutExport(last);
 
     const queries = reconcileMessages();
@@ -585,9 +597,27 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
       "VideoDownloader/a.mp4",
     ]);
     // 查询时间窗使用发起保存的时间，而不是恢复时间
-    expect(queries.find((item) => item.filename?.endsWith(".mp4"))?.startedAt).toBe(
-      3_000
-    );
+    expect(queries.find((item) => item.filename?.endsWith(".mp4"))).toMatchObject({
+      startedAt: 3_000, chromeDownloadId: 41,
+    });
+  });
+
+  it("保存中的独立音轨用自己的下载 ID 恢复，不改已保存的视频回执", async () => {
+    const taskId = "v034-reconcile-audio-receipt";
+    const video = { status: "saved" as const, filename: "VideoDownloader/a.mp4", actualFilename: "a (1).mp4", chromeDownloadId: 41, updatedAt: 3_000 };
+    await seedPendingExport(taskId, {
+      export: video,
+      audioExport: {
+        status: "saving", filename: "VideoDownloader/a.m4a", chromeDownloadId: 42,
+        startedAt: 3_100, updatedAt: 3_100,
+      },
+    });
+    await withReconcile({ status: "saved", chromeDownloadId: 42, actualFilename: "a (2).m4a" }, restoreHls);
+
+    const saved = await getTask(taskId);
+    expect(saved?.export).toEqual(video);
+    expect(saved?.audioExport).toMatchObject({ status: "saved", filename: "VideoDownloader/a.m4a", actualFilename: "a (2).m4a", chromeDownloadId: 42 });
+    expect(reconcileMessages()).toMatchObject([{ chromeDownloadId: 42 }]);
   });
 
   it("原生下载仍在进行时保持待确认", async () => {
@@ -634,7 +664,32 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
     expectFreshBroadcastWithoutExport(last);
   });
 
-  it("对账无结论时保持待确认，等待用户显式重试", async () => {
+  it.each(["video", "audio"] as const)("只确认待确认的 %s 轨，不保存失败的另一轨；状态更新后重复确认也不保存", async (kind) => {
+    const taskId = `confirm-mixed-${kind}`;
+    const unknown = { status: "unknown" as const, filename: `VideoDownloader/${kind}.mp4`, startedAt: 3_000, updatedAt: 3_000 };
+    const failed = { status: "failed" as const, updatedAt: 3_100 };
+    await seedPendingExport(taskId, {
+      export: kind === "video" ? unknown : failed,
+      audioExport: kind === "audio" ? unknown : failed,
+    });
+    const retry = { type: "OFFSCREEN_EXPORT_TASK", taskId };
+    const confirm = { type: "OFFSCREEN_CONFIRM_EXPORT_TASK", taskId };
+
+    expect(await send(retry)).toEqual({ ok: false, error: "请先确认保存结果" });
+    expect(reconcileMessages()).toEqual([]);
+    expect(await withReconcile({ status: "failed", error: "原生下载已中断" }, () => send(confirm))).toEqual({ ok: true });
+    expect(reconcileMessages()).toMatchObject([{ filename: unknown.filename }]);
+    const stored = await getTask(taskId);
+    expect(stored?.export?.status).toBe("failed");
+    expect(stored?.audioExport?.status).toBe("failed");
+    expect(kind === "video" ? stored?.audioExport : stored?.export).toEqual(failed);
+
+    expect(await send(confirm)).toEqual({ ok: true });
+    expect(reconcileMessages()).toHaveLength(1);
+    expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toEqual([]);
+  });
+
+  it("对账无结论时保持待确认，等待用户再次确认", async () => {
     const taskId = "v034-reconcile-unknown";
     await seedPendingExport(taskId);
 

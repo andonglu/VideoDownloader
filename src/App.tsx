@@ -16,6 +16,8 @@ import {
 import {
   acceptUnifiedTasks,
   engineKindLabel,
+  filterTaskManagementTasks,
+  type TaskManagementFilter,
   unifiedTaskBindingKey,
   unifiedTaskListKey,
   upsertUnifiedTask,
@@ -60,9 +62,23 @@ import type {
 import {
   unifiedTaskId,
   type DirectDownloadTask,
+  type DownloadEngineKind,
   type UnifiedDownloadTask,
 } from "./types/task";
-import { removeTaskById } from "./services/taskHistory";
+import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
+
+const TASK_FILTER_LABELS: Record<TaskManagementFilter, string> = {
+  all: "全部",
+  "in-progress": "进行中",
+  "pending-save": "待保存／确认",
+  completed: "已完成",
+  failed: "失败／取消",
+};
+
+type BulkClearTarget = { kind: DownloadEngineKind; taskId: string };
+type BulkClearResult =
+  | { ok: true; cleared: number; skipped: number; failed: number }
+  | { ok: false; error?: string };
 
 const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   file: 0,
@@ -125,6 +141,15 @@ export default function App() {
   const [globalTasks, setGlobalTasks] = useState<
     UnifiedDownloadTask[]
   >([]);
+
+  const [taskFilter, setTaskFilter] = useState<TaskManagementFilter>("all");
+  const [bulkClearConfirmation, setBulkClearConfirmation] = useState<{
+    filter: TaskManagementFilter;
+    tasks: BulkClearTarget[];
+  } | null>(null);
+  const [isBulkClearing, setIsBulkClearing] = useState(false);
+  const [bulkClearMessage, setBulkClearMessage] = useState<string | null>(null);
+  const globalTaskRequest = useRef(0);
 
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
@@ -291,13 +316,14 @@ export default function App() {
 
   // 拉取全部下载任务（与当前标签页无关）：HLS + Live + DASH + Direct
   const refreshGlobalTasks = useCallback(async () => {
+    const request = ++globalTaskRequest.current;
     try {
       const res = (await chrome.runtime.sendMessage({
         type: "GET_ALL_UNIFIED_TASKS",
       })) as { tasks?: UnifiedDownloadTask[] };
 
       const accepted = acceptUnifiedTasks(res?.tasks);
-      if (accepted) {
+      if (accepted && request === globalTaskRequest.current) {
         setGlobalTasks(accepted);
       }
     } catch {
@@ -655,8 +681,11 @@ export default function App() {
       } else if (message.kind === "dash") {
         setDashTasks((prev) => removeTaskById(prev, taskId));
       }
+      const kind = message.kind === "live" ? "hls-live" : message.kind;
+      // 旧快照不能把刚被确认删除的任务加回列表。
+      globalTaskRequest.current++;
       setGlobalTasks((prev) =>
-        prev.filter((item) => unifiedTaskId(item) !== taskId)
+        prev.filter((item) => item.kind !== kind || unifiedTaskId(item) !== taskId)
       );
     };
 
@@ -840,8 +869,11 @@ export default function App() {
       action: LiveRecordingAction,
       outputFormat?: HlsOutputFormat
     ) => {
-      const type =
-        action === "pause"
+      const type = action === "save-original-ts"
+        ? "SAVE_LIVE_ORIGINAL_TS"
+        : action === "confirm-save"
+        ? "CONFIRM_LIVE_EXPORT"
+        : action === "pause"
           ? "PAUSE_LIVE_RECORDING"
           : action === "resume"
             ? "RESUME_LIVE_RECORDING"
@@ -882,8 +914,11 @@ export default function App() {
       action: HlsDownloadAction,
       outputFormat?: HlsOutputFormat
     ) => {
-      const type =
-        action === "pause"
+      const type = action === "save-original-ts"
+        ? "SAVE_HLS_ORIGINAL_TS"
+        : action === "confirm-save"
+        ? "CONFIRM_HLS_EXPORT"
+        : action === "pause"
           ? "PAUSE_HLS_DOWNLOAD"
           : action === "resume"
             ? "RESUME_HLS_DOWNLOAD"
@@ -946,8 +981,9 @@ export default function App() {
   // 控制 DASH 下载任务：暂停 / 继续 / 取消
   const controlDashTask = useCallback(
     async (task: DashDownloadTask, action: DashDownloadAction) => {
-      const type =
-        action === "pause"
+      const type = action === "confirm-save"
+        ? "CONFIRM_DASH_EXPORT"
+        : action === "pause"
           ? "PAUSE_DASH_DOWNLOAD"
           : action === "resume"
             ? "RESUME_DASH_DOWNLOAD"
@@ -976,6 +1012,48 @@ export default function App() {
     },
     []
   );
+
+  const visibleTasks = filterTaskManagementTasks(globalTasks, taskFilter);
+  const clearableTasks = visibleTasks.filter(canBulkClearUnifiedTask);
+
+  const openBulkClearConfirmation = () => {
+    if (!clearableTasks.length || bulkClearConfirmation || isBulkClearing) return;
+    setBulkClearMessage(null);
+    // 打开确认时锁定范围和身份，之后的筛选或状态变化不扩充此批次。
+    setBulkClearConfirmation({
+      filter: taskFilter,
+      tasks: clearableTasks.map((item) => ({ kind: item.kind, taskId: unifiedTaskId(item) })),
+    });
+  };
+
+  const confirmBulkClear = async () => {
+    if (!bulkClearConfirmation || isBulkClearing) return;
+    const { tasks } = bulkClearConfirmation;
+    setBulkClearConfirmation(null);
+    setIsBulkClearing(true);
+    try {
+      const result = (await chrome.runtime.sendMessage({
+        type: "BULK_CLEAR_COMPLETED_TASKS",
+        tasks,
+      })) as BulkClearResult | undefined;
+      if (!result?.ok) {
+        setBulkClearMessage(`未能完成清理：${result?.error ?? "未收到后台确认"}。`);
+        return;
+      }
+
+      const { cleared, skipped, failed } = result;
+      setBulkClearMessage(
+        `清理完成：成功 ${cleared} 项，跳过 ${skipped} 项，失败 ${failed} 项。` +
+        (failed > 0 ? "清理失败的任务未移除，可稍后重试。" : "")
+      );
+    } catch {
+      setBulkClearMessage("未收到清理结果，请刷新任务列表后再试。");
+    } finally {
+      // 后台仅广播成功项；计数不用于推断哪些任务应移除。
+      await refreshGlobalTasks();
+      setIsBulkClearing(false);
+    }
+  };
 
   const hostname = (() => {
     try {
@@ -1018,6 +1096,9 @@ export default function App() {
 
       <VideoList
         videos={videos}
+        currentTabId={currentTabId}
+        unifiedTasks={globalTasks}
+        onDirectTaskAction={controlDirectTask}
         hlsResults={hlsResults}
         selectedVariants={selectedVariants}
         onSelectVariant={selectVariant}
@@ -1037,14 +1118,51 @@ export default function App() {
       />
 
       {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
-      {globalTasks.length > 0 && (
-        <section className="download-tasks">
+      <section className="download-tasks" aria-label="全局下载任务">
           <div className="summary download-tasks-head">
             <span>下载任务（全部）{globalTasks.length}</span>
+            <span role="status">显示 {visibleTasks.length} 项</span>
           </div>
 
+          <div className="download-task-controls">
+            <label>
+              状态筛选
+              <select value={taskFilter} onChange={(event) => setTaskFilter(event.currentTarget.value as TaskManagementFilter)}>
+                {Object.entries(TASK_FILTER_LABELS).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={!clearableTasks.length || bulkClearConfirmation !== null || isBulkClearing}
+              onClick={openBulkClearConfirmation}
+            >
+              {isBulkClearing ? "正在清理…" : `清理已完成记录（${clearableTasks.length}）`}
+            </button>
+          </div>
+
+          {bulkClearConfirmation && (
+            <div className="download-task-confirm" role="group" aria-labelledby="bulk-clear-heading">
+              <strong id="bulk-clear-heading">确认清理已完成记录</strong>
+              <p>范围：打开确认时「{TASK_FILTER_LABELS[bulkClearConfirmation.filter]}」筛选下符合条件的 {bulkClearConfirmation.tasks.length} 项任务。</p>
+              <p>直链仅移除扩展任务记录；流媒体还会清除分片缓存，清理后无法从扩展重新导出。不会删除已保存的文件，也不会清除浏览器下载历史。</p>
+              <div className="download-task-confirm-actions">
+                <button type="button" onClick={() => setBulkClearConfirmation(null)}>取消</button>
+                <button type="button" className="download-task-confirm-clear" onClick={() => void confirmBulkClear()}>
+                  确认清理
+                </button>
+              </div>
+            </div>
+          )}
+
+          {bulkClearMessage && <p className="status" role="status">{bulkClearMessage}</p>}
+          {visibleTasks.length === 0 && (
+            <p className="download-task-empty">{globalTasks.length ? "当前筛选下没有任务。" : "暂无下载任务。"}</p>
+          )}
+
           <div className="download-task-list">
-            {globalTasks.map((item) => (
+            {visibleTasks.map((item) => (
               <div
                 className="download-task"
                 key={unifiedTaskListKey(item)}
@@ -1100,8 +1218,7 @@ export default function App() {
               </div>
             ))}
           </div>
-        </section>
-      )}
+      </section>
 
       <footer className="app-footer">
         V0.3.0 · MP4 / WebM / HLS / DASH（预览）· 实时检测

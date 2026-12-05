@@ -1,5 +1,6 @@
 import {
   VideoCard,
+  type DirectTaskActionHandler,
   type HlsTaskActionHandler,
   type LiveTaskActionHandler,
 } from "./VideoCard";
@@ -12,9 +13,14 @@ import type {
 } from "../types/dash";
 import type { HlsDownloadTask } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
+import type { UnifiedDownloadTask } from "../types/task";
+import { latestDirectTasksForTab } from "../services/taskListView";
 
 interface Props {
   videos: DetectedVideo[];
+  currentTabId: number | null;
+  unifiedTasks: readonly UnifiedDownloadTask[];
+  onDirectTaskAction: DirectTaskActionHandler;
   hlsResults: Map<string, HlsFetchResult>;
   selectedVariants: Map<string, string>;
   onSelectVariant: (videoUrl: string, uri: string | null) => void;
@@ -45,6 +51,9 @@ interface Props {
 
 export function VideoList({
   videos,
+  currentTabId,
+  unifiedTasks,
+  onDirectTaskAction,
   hlsResults,
   selectedVariants,
   onSelectVariant,
@@ -72,12 +81,15 @@ export function VideoList({
     );
   }
 
+  const directTasks = latestDirectTasksForTab(unifiedTasks, currentTabId);
   return (
     <div className="video-list">
       {videos.map((video) => (
         <VideoCard
           key={video.id}
           video={video}
+          directTask={directTasks.get(video.url)}
+          onDirectTaskAction={onDirectTaskAction}
           hlsResults={hlsResults}
           selectedVariantUri={
             selectedVariants.get(video.url) ?? null

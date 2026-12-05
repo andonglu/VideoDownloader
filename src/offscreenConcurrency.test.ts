@@ -14,6 +14,7 @@ import { recordFromDashTask } from "./types/dashStorage";
 import { queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import type {
   HlsDownloadTask,
+  HlsExportState,
   StoredHlsSegment,
   StoredHlsSegmentType,
 } from "./types/download";
@@ -48,8 +49,9 @@ const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const sent: SentMessage[] = [];
   const gates = {
-    exportResult: { ok: true } as { ok: boolean; error?: string },
+    exportResult: { ok: true } as import("./services/exportReconcile").ExportSaveResponse | undefined,
     exportDelayMs: 0,
+    reconcileResult: undefined as import("./services/exportReconcile").ReconcileMergedExportResponse | undefined,
     mergeDelayMs: 0,
     deleteDelayMs: 0,
     deleteRunThrow: false,
@@ -61,13 +63,14 @@ const env = vi.hoisted(() => {
     if (type === "OFFSCREEN_RUNTIME_READY") {
       return { ok: true, documentId: "offscreen-concurrency-test" };
     }
+    if (type === "RECONCILE_MERGED_EXPORT") return gates.reconcileResult;
     if (type === "EXPORT_MERGED_BLOB") {
       if (gates.exportDelayMs > 0) {
         await new Promise((resolve) =>
           setTimeout(resolve, gates.exportDelayMs)
         );
       }
-      return { ...gates.exportResult };
+      return gates.exportResult;
     }
     return undefined;
   });
@@ -167,6 +170,7 @@ function resetGates(): void {
   env.gates.mergeDelayMs = 0;
   env.gates.deleteDelayMs = 0;
   env.gates.deleteRunThrow = false;
+  env.gates.reconcileResult = undefined;
 }
 
 function hlsRecord(
@@ -391,7 +395,8 @@ function installDashFetch(): void {
 
 async function seedDash(taskId: string): Promise<void> {
   installDashFetch();
-  env.gates.exportResult = { ok: true };
+  // 启动会自动保存；先让它明确失败，测试再控制下一次派发。
+  env.gates.exportResult = { ok: false, error: "fixture initial save failure" };
   env.gates.exportDelayMs = 0;
   send({
     type: "OFFSCREEN_START_DASH_TASK",
@@ -401,11 +406,9 @@ async function seedDash(taskId: string): Promise<void> {
   });
   await waitUntil(() => lastDash(taskId)?.status === "completed");
   await waitUntil(
-    () =>
-      lastDash(taskId)?.merge?.status === "merged" &&
-      (lastDash(taskId)?.export?.status === "saved" ||
-        lastDash(taskId)?.export?.status === "failed")
+    () => lastDash(taskId)?.merge?.status === "merged" && lastDash(taskId)?.export?.status === "failed"
   );
+  env.gates.exportResult = { ok: true };
   env.sent.length = 0;
 }
 
@@ -1217,6 +1220,47 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     expect(rejected).toHaveLength(1);
   });
 
+  it.each(["hls", "live"] as const)("%s 只有转封装失败才允许显式保存原始 TS，且不会重复派发", async (kind) => {
+    const taskId = `${kind}-original-ts-fallback`;
+    if (kind === "hls") await seedHls(taskId);
+    else await seedLive(taskId);
+    const read = () => kind === "hls" ? getTask(taskId) : getLiveTask(taskId);
+    const fallback = { type: kind === "hls" ? "OFFSCREEN_SAVE_HLS_ORIGINAL_TS" : "OFFSCREEN_SAVE_LIVE_ORIGINAL_TS", taskId };
+    const merge = { type: kind === "hls" ? "OFFSCREEN_MERGE_TASK" : "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "mp4" };
+    const dispatches = () => env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB");
+    const fetch = vi.spyOn(globalThis, "fetch");
+    expect(await send(fallback)).toMatchObject({ ok: false });
+    expect(await send(merge)).toMatchObject({ ok: false });
+    expect(await read()).toMatchObject({ outputFormat: "mp4", merge: { status: "failed", failureStage: "transmux" } });
+    expect(dispatches()).toHaveLength(0);
+
+    // 内存仍是转封装失败，但锁内必须核对持久化的最新保存结果。
+    const checkPersistedSave = async <T extends { export?: HlsExportState }>(record: T, write: (patch: T) => Promise<void>) => {
+      const states: HlsExportState[] = [
+        { status: "unknown", updatedAt: 3, filename: "pending.mp4" },
+        { status: "failed", updatedAt: 3, filename: "interrupted.mp4", startedAt: 3 },
+        { status: "failed", updatedAt: 3, error: "保存意图写入失败" },
+      ];
+      for (const state of states) {
+        await write({ ...record, export: state });
+        expect(await send(fallback)).toMatchObject({ ok: false });
+      }
+      await write(record);
+    };
+    if (kind === "hls") await checkPersistedSave((await getTask(taskId))!, putTask);
+    else await checkPersistedSave((await getLiveTask(taskId))!, putLiveTask);
+    expect(dispatches()).toHaveLength(0);
+
+    env.gates.exportDelayMs = 50;
+    const results = await Promise.all([send(fallback), send(fallback)]);
+    expect(results.filter((result) => (result as { ok: boolean }).ok)).toHaveLength(1);
+    expect(dispatches()).toHaveLength(1);
+    expect(await read()).toMatchObject({ outputFormat: "original", export: { status: "saved", filename: expect.stringMatching(/\.ts$/) } });
+    expect(await send(fallback)).toMatchObject({ ok: false });
+    expect(dispatches()).toHaveLength(1);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each(["hls", "live"] as const)("%s 保存意图写入失败时不派发，保留分片与已选格式供重试", async (kind) => {
     const taskId = `${kind}-save-intent-write-failure`;
     if (kind === "hls") await seedHls(taskId);
@@ -1256,6 +1300,97 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     writer.mockRestore();
     expect(await send(request)).toEqual({ ok: true });
     expect(dispatches()).toHaveLength(1);
+  });
+
+  it("DASH 保存意图未落库时不派发，恢复写入后可重试", async () => {
+    const taskId = "dash-save-intent-write-failure";
+    await seedDash(taskId);
+    const put = hlsStorage.putDashTask;
+    const writer = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.export?.status === "saving") throw new Error("save intent write failed");
+      await put(record);
+    });
+    try {
+      expect(await send({ type: "OFFSCREEN_MERGE_DASH_TASK", taskId })).toMatchObject({
+        ok: false, error: expect.stringContaining("save intent write failed"),
+      });
+      expect(lastDash(taskId)?.export?.status).toBe("failed");
+      expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+    } finally {
+      writer.mockRestore();
+    }
+    expect(await send({ type: "OFFSCREEN_EXPORT_DASH_TASK", taskId })).toEqual({ ok: true });
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(1);
+  });
+
+  it.each(["hls", "live", "dash"] as const)("%s 保存完成后写回可信回执，不覆盖请求名", async (kind) => {
+    const taskId = `${kind}-receipt-success`;
+    const [seed, type, read] = {
+      hls: [seedHls, "OFFSCREEN_MERGE_TASK", getTask],
+      live: [seedLive, "OFFSCREEN_MERGE_LIVE_TASK", getLiveTask],
+      dash: [seedDash, "OFFSCREEN_MERGE_DASH_TASK", hlsStorage.getDashTask],
+    }[kind] as [typeof seedHls, string, typeof getTask | typeof getLiveTask | typeof hlsStorage.getDashTask];
+    await seed(taskId);
+    env.gates.exportResult = { ok: true, chromeDownloadId: 77, actualFilename: "clip (1).mp4" };
+    expect(await send({ type, taskId })).toEqual({ ok: true });
+    const request = env.sent.find((message) => message.type === "EXPORT_MERGED_BLOB") as (SentMessage & { filename: string }) | undefined;
+    expect(request?.filename).toBeTruthy();
+    expect((await read(taskId))?.export).toMatchObject({
+      status: "saved", filename: request?.filename, chromeDownloadId: 77, actualFilename: "clip (1).mp4",
+    });
+    const retry = { hls: "OFFSCREEN_EXPORT_TASK", live: "OFFSCREEN_EXPORT_LIVE_TASK", dash: "OFFSCREEN_EXPORT_DASH_TASK" }[kind];
+    const confirm = { hls: "OFFSCREEN_CONFIRM_EXPORT_TASK", live: "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK", dash: "OFFSCREEN_CONFIRM_EXPORT_DASH_TASK" }[kind];
+    expect(await send({ type: confirm, taskId })).toEqual({ ok: true });
+    expect(await send({ type: retry, taskId })).toEqual({ ok: true });
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(1);
+    expect(env.sent.filter(({ type }) => type === "RECONCILE_MERGED_EXPORT")).toHaveLength(0);
+  });
+
+  it.each([
+    ["live", seedLive, "OFFSCREEN_MERGE_LIVE_TASK", "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK", "OFFSCREEN_EXPORT_LIVE_TASK", getLiveTask],
+    ["dash", seedDash, "OFFSCREEN_MERGE_DASH_TASK", "OFFSCREEN_CONFIRM_EXPORT_DASH_TASK", "OFFSCREEN_EXPORT_DASH_TASK", hlsStorage.getDashTask],
+  ] as const)("%s 确认失败后必须另行重试保存", async (kind, seed, merge, confirm, retry, read) => {
+    const taskId = `${kind}-confirm-before-retry`;
+    await seed(taskId);
+    env.gates.exportResult = undefined;
+    expect(await send({ type: merge, taskId })).toMatchObject({ ok: false });
+    expect((await read(taskId))?.export?.status).toBe("unknown");
+    env.gates.reconcileResult = { status: "failed", error: "原生下载已中断" };
+    const count = (type: string) => env.sent.filter((message) => message.type === type).length;
+    expect(await send({ type: retry, taskId })).toEqual({ ok: false, error: "请先确认保存结果" });
+    expect(count("RECONCILE_MERGED_EXPORT")).toBe(0);
+    expect(await send({ type: confirm, taskId })).toEqual({ ok: true });
+    expect((await read(taskId))?.export?.status).toBe("failed");
+    expect(count("RECONCILE_MERGED_EXPORT")).toBe(1);
+    expect(count("EXPORT_MERGED_BLOB")).toBe(1);
+    env.gates.exportResult = { ok: true };
+    expect(await send({ type: retry, taskId })).toEqual({ ok: true });
+    expect(count("EXPORT_MERGED_BLOB")).toBe(2);
+  });
+
+  it("DASH 丢回执或终态写入失败都保持待确认，不重新派发", async () => {
+    const taskId = "dash-save-result-write-failure";
+    const missingId = "dash-save-receipt-missing";
+    await seedDash(taskId);
+    await seedDash(missingId);
+    env.gates.exportResult = undefined;
+    expect(await send({ type: "OFFSCREEN_MERGE_DASH_TASK", taskId: missingId })).toMatchObject({ ok: false });
+    expect((await hlsStorage.getDashTask(missingId))?.export?.status).toBe("unknown");
+
+    env.gates.exportResult = { ok: true, chromeDownloadId: 79, actualFilename: "clip (2).mp4" };
+    const put = hlsStorage.putDashTask;
+    const writer = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.export?.status === "saved") throw new Error("result write failed");
+      await put(record);
+    });
+    try {
+      expect(await send({ type: "OFFSCREEN_MERGE_DASH_TASK", taskId })).toMatchObject({ ok: false });
+      expect((await hlsStorage.getDashTask(taskId))?.export).toMatchObject({ status: "unknown", chromeDownloadId: 79 });
+      expect(await send({ type: "OFFSCREEN_EXPORT_DASH_TASK", taskId })).toMatchObject({ ok: false });
+      expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(2);
+    } finally {
+      writer.mockRestore();
+    }
   });
 
   it("合并期间请求删除必须被拒绝", async () => {
@@ -1432,6 +1567,59 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     expect(result.timedOut).toBeUndefined();
     expect(result.ok).toBe(false);
     expect(String(result.error)).toContain("simulated delete crash");
+  });
+});
+
+describe("P2 锁内批量清理", () => {
+  const clear = (kind: string, taskId: string) => send({ type: "OFFSCREEN_BULK_CLEAR_COMPLETED_TASK", kind, taskId });
+
+  it.each([
+    { kind: "hls", id: "p2-hls", seed: seedHls, merge: "OFFSCREEN_MERGE_TASK", read: hlsStorage.getTask },
+    { kind: "live", id: "p2-live", seed: seedLive, merge: "OFFSCREEN_MERGE_LIVE_TASK", read: hlsStorage.getLiveTask },
+    { kind: "dash", id: "dash-p2", seed: seedDash, merge: "OFFSCREEN_MERGE_DASH_TASK", read: hlsStorage.getDashTask },
+  ])("$kind 跳过未保存或保存失败的记录，只原子清理确认保存的记录", async ({ kind, id, seed, merge, read }) => {
+    await seed(id);
+    expect(await clear(kind, id)).toMatchObject({ ok: false, skipped: true });
+    expect(await read(id)).toBeDefined();
+    expect(await hlsStorage.getSegments(id)).not.toHaveLength(0);
+
+    env.gates.exportResult = { ok: true };
+    expect(await send({ type: merge, taskId: id, outputFormat: "original" })).toMatchObject({ ok: true });
+    expect(await clear(kind, id)).toMatchObject({ ok: true, sourceUrl: expect.any(String) });
+    expect(await read(id)).toBeUndefined();
+    expect(await hlsStorage.getSegments(id)).toEqual([]);
+    expect(await clear(kind, id)).toMatchObject({ ok: false, skipped: true });
+  });
+
+  it("获取删除锁后才读取存储，保留已有旧内存快照但新状态只有部分保存的直播", async () => {
+    const taskId = "p2-live-partial";
+    await seedLive(taskId);
+    expect(await send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" })).toMatchObject({ ok: true });
+    const saved = (await getLiveTask(taskId))!;
+    const read = vi.spyOn(hlsStorage, "getLiveTask");
+    env.gates.deleteDelayMs = 80;
+    const clearing = clear("live", taskId);
+    expect(read).not.toHaveBeenCalled();
+    await putLiveTask({ ...saved, hasAudio: true, audioExport: { status: "unknown", updatedAt: Date.now() } });
+
+    expect(await clearing).toMatchObject({ ok: false, skipped: true });
+    expect(await getLiveTask(taskId)).toMatchObject({ export: { status: "saved" }, audioExport: { status: "unknown" } });
+    expect(await hlsStorage.getSegments(taskId)).not.toHaveLength(0);
+    // 单删仍允许手动删除终态、未完全保存的任务。
+    expect(await send({ type: "OFFSCREEN_DELETE_LIVE_TASK", taskId })).toEqual({ ok: true });
+  });
+
+  it("存储读取或原子删除失败时不回退到旧内存快照，也不清除分片", async () => {
+    const taskId = "p2-hls-failure";
+    await seedHls(taskId);
+    expect(await send({ type: "OFFSCREEN_MERGE_TASK", taskId, outputFormat: "original" })).toMatchObject({ ok: true });
+    vi.spyOn(hlsStorage, "getTask").mockRejectedValueOnce(new Error("read failed"));
+    expect(await clear("hls", taskId)).toEqual({ ok: false, error: "read failed" });
+    vi.spyOn(hlsStorage, "deleteTaskData").mockRejectedValueOnce(new Error("atomic delete failed"));
+    expect(await clear("hls", taskId)).toMatchObject({ ok: false, error: expect.stringContaining("atomic delete failed") });
+    expect(await getTask(taskId)).toMatchObject({ export: { status: "saved" } });
+    expect(await hlsStorage.getSegments(taskId)).not.toHaveLength(0);
+    expect(await clear("hls", taskId)).toMatchObject({ ok: true });
   });
 });
 

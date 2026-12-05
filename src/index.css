@@ -116,6 +116,74 @@ body {
   font-weight: 600;
 }
 
+.download-task-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.download-task-controls label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.download-task-controls select,
+.download-task-controls button,
+.download-task-confirm-actions button {
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  padding: 4px 7px;
+  background: #f6f8fa;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.download-task-controls button {
+  margin-left: auto;
+}
+
+.download-task-controls button:disabled {
+  cursor: default;
+}
+
+.download-task-confirm {
+  border: 1px solid #eac54f;
+  border-radius: 6px;
+  background: #fff8c5;
+  padding: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.download-task-confirm p {
+  margin: 5px 0;
+}
+
+.download-task-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.download-task-confirm-actions .download-task-confirm-clear {
+  background: #cf222e;
+  color: #fff;
+  border-color: #a40e26;
+}
+
+.download-task-empty,
+.task-delete-impact {
+  margin: 6px 0;
+  color: #57606a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .download-task-list {
   display: flex;
   flex-direction: column;
@@ -761,6 +829,21 @@ body {
   margin-top: 3px;
   color: #57606a;
   font-size: 11px;
+}
+
+.save-product {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.save-product-locate {
+  margin-top: 3px;
+}
+
+.save-product-location-error {
+  margin-top: 3px;
+  color: #9a6700;
 }
 
 .hls-download-bar {
