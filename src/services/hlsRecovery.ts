@@ -464,6 +464,8 @@ export function rebuildTaskSnapshot(
       downgraded && assessment.reason
         ? assessment.reason
         : record.error,
+    sourceFormat: record.format,
+    outputFormat: record.outputFormat,
     merge: toMergeState(record.merge),
     export: toExportState(record.export),
     audioExport: toExportState(record.audioExport),

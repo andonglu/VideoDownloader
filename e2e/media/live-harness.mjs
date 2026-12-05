@@ -885,6 +885,10 @@ export async function runLiveRecording({
       );
     }
 
+    const recordedCard = popup.locator(".video-card").filter({ hasText: "/stream.m3u8" });
+    await recordedCard.locator('[data-live-status="stopped"]').waitFor({ timeout: 90_000 });
+    await recordedCard.locator(".hls-download-merge").click({ timeout: 10_000 });
+
     saved = await popup
       .waitForFunction(
         () => {

@@ -202,6 +202,14 @@ export async function getSegments(
   return sortSegments(segments);
 }
 
+export async function getSegment(
+  taskId: string, type: StoredHlsSegment["type"], index: number | string
+): Promise<StoredHlsSegment | undefined> {
+  const db = await openDatabase();
+  const store = db.transaction(SEGMENT_STORE, "readonly").objectStore(SEGMENT_STORE);
+  return requestToPromise<StoredHlsSegment | undefined>(store.get([taskId, type, index]));
+}
+
 /** 某任务的分片数量 */
 export async function countSegments(
   taskId: string

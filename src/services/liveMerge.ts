@@ -6,7 +6,7 @@
  */
 import type { StoredLiveTrack } from "../types/liveStorage";
 
-import { getSegments } from "./hlsStorage";
+import { getSegment, getSegments } from "./hlsStorage";
 import {
   plainInitBlob,
   type HlsMergeResult,
@@ -16,6 +16,29 @@ import { remuxFmp4 } from "./mp4Remux";
 
 const FMP4_MIME = "video/mp4";
 const TS_MIME = "video/mp2t";
+
+export async function* readLiveTsParts(
+  taskId: string, track: StoredLiveTrack, audio?: StoredLiveTrack
+): AsyncGenerator<Blob> {
+  const records = track.index.records;
+  if (audio || records.some((item) => item.segment.map) || await getSegment(taskId, track.initType, "init")) {
+    throw new Error("仅支持无独立音轨的 TS 转 MP4，请保存原格式");
+  }
+  if (!records.length || records.length !== track.segments) throw new Error("直播索引与已录制分片不一致");
+  let previous: (typeof records)[number] | undefined;
+  for (const record of records) {
+    if (record.segment.gap || (previous && (
+      record.identity.discontinuitySequence !== previous.identity.discontinuitySequence ||
+      record.identity.mediaSequence !== previous.identity.mediaSequence + 1
+    ))) throw new Error("直播录制存在时间线断点，请保存原格式");
+    const part = await getSegment(taskId, track.mediaType, identityKey(record.identity));
+    if (!part?.blob?.size || part.blob.size !== part.size) {
+      throw new Error(`缺少或损坏的 TS 分片（Media Sequence ${record.identity.mediaSequence}）`);
+    }
+    previous = record;
+    yield part.blob;
+  }
+}
 
 /** 按 B 索引的首次出现顺序合并一条 live 轨道 */
 export async function mergeLiveTrack(

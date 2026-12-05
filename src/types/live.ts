@@ -10,6 +10,7 @@ import type { HlsPlaylistKind } from "../services/hlsLive";
 import type {
   HlsExportState,
   HlsMergeState,
+  HlsOutputFormat,
 } from "./download";
 
 export type LiveRecordingStatus =
@@ -64,6 +65,9 @@ export interface LiveRecordingTask {
 
   /** 是否存在独立音轨 */
   hasAudio: boolean;
+
+  sourceFormat?: "ts" | "fmp4";
+  outputFormat?: HlsOutputFormat;
 
   /** 录制产物的合并状态 */
   merge?: HlsMergeState;

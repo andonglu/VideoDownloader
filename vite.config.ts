@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { crx } from "@crxjs/vite-plugin";
@@ -12,6 +13,17 @@ export default defineConfig({
   plugins: [
     react(),
     crx({ manifest }),
+    {
+      name: "mux-js-license",
+      apply: "build",
+      generateBundle() {
+        this.emitFile({
+          type: "asset",
+          fileName: "licenses/mux-js.txt",
+          source: readFileSync(new URL("./node_modules/mux.js/LICENSE", import.meta.url), "utf8"),
+        });
+      },
+    },
     {
       name: "range-test-strip-shebang",
       apply: () => Boolean(process.env.VITEST),

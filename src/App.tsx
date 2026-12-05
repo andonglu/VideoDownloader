@@ -48,6 +48,7 @@ import type {
   HlsDownloadAction,
   HlsDownloadTask,
   HlsDownloadUpdatedMessage,
+  HlsOutputFormat,
 } from "./types/download";
 
 import type {
@@ -836,7 +837,8 @@ export default function App() {
   const controlLiveTask = useCallback(
     async (
       task: LiveRecordingTask,
-      action: LiveRecordingAction
+      action: LiveRecordingAction,
+      outputFormat?: HlsOutputFormat
     ) => {
       const type =
         action === "pause"
@@ -858,6 +860,9 @@ export default function App() {
           type,
           taskId: task.id,
           tabId: task.tabId,
+          ...(action === "merge" && outputFormat !== undefined
+            ? { outputFormat }
+            : {}),
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {
@@ -872,7 +877,11 @@ export default function App() {
 
   // 控制 HLS 下载任务：暂停 / 继续 / 取消 / 合并 / 重试保存
   const controlTask = useCallback(
-    async (task: HlsDownloadTask, action: HlsDownloadAction) => {
+    async (
+      task: HlsDownloadTask,
+      action: HlsDownloadAction,
+      outputFormat?: HlsOutputFormat
+    ) => {
       const type =
         action === "pause"
           ? "PAUSE_HLS_DOWNLOAD"
@@ -893,6 +902,9 @@ export default function App() {
           type,
           taskId: task.id,
           tabId: task.tabId,
+          ...(action === "merge" && outputFormat !== undefined
+            ? { outputFormat }
+            : {}),
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {

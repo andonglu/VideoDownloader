@@ -28,6 +28,18 @@ const versions = {
   "package-lock.json#packages[\"\"]": lock.packages?.[""]?.version,
   "dist/manifest.json": json.version,
 };
+const missingVersions = Object.entries(versions).filter(
+  ([, version]) => typeof version !== "string" || version.trim() === ""
+);
+if (missingVersions.length) {
+  console.error(
+    "版本字段缺失或无效：",
+    missingVersions.map(([file]) => file).join(", "),
+    "；version 必须为非空字符串"
+  );
+  process.exit(1);
+}
+
 const mismatched = Object.entries(versions).filter(
   ([, version]) => version !== pkg.version
 );

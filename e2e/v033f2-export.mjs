@@ -7,8 +7,20 @@
  * F2 两个独立 EXPORT_HLS_DOWNLOAD 同时到达，只执行一次下载，
  *    第二次被拒绝，且进行中的导出不被打断
  *
- * 运行：先 npm run build，再 node e2e/v033f2-export.mjs
+ * P1 原生下载完成但保存回执丢失：恢复对账，不再次落盘
+ * P2 原生下载中断且保存回执丢失：恢复不自动重试，只在点击后落盘
+ *
+ * MP4（VOD、直播手动停止、直播自然结束）：使用真 TS 样本，模拟 ACK 丢失，
+ * 对账后检查文件只落盘一次，并验证音画、解码、浏览器播放与 seek。
+ * $env:E2E_CHANNEL='msedge'; $env:VD_MP4_ONLY='1'; node e2e/v033f2-export.mjs
+ * MP4 需要 PATH 中的 ffmpeg/ffprobe，或通过 FFMPEG/FFPROBE 指定绝对路径。
+ * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
+ * 也可用 VD_RC_DIST 指向已解压的候选扩展。
  */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,14 +36,21 @@ import {
 } from "./lib.mjs";
 
 const ROOT = path.resolve(".");
-const DIST = path.join(ROOT, "dist");
+const DIST = process.env.VD_RC_DIST || path.join(ROOT, "dist");
+if (!path.isAbsolute(DIST) || !fs.existsSync(path.join(DIST, "manifest.json"))) {
+  throw new Error(`VD_RC_DIST 必须指向含 manifest.json 的绝对解压路径：${DIST}`);
+}
+const selected = (process.env.E2E_CHANNEL || "chromium").toLowerCase();
+const channels = { chromium: undefined, chrome: "chrome", edge: "msedge", msedge: "msedge" };
+if (!Object.hasOwn(channels, selected)) throw new Error(`不支持的 E2E_CHANNEL=${selected}`);
 const ARTIFACTS = fs.mkdtempSync(
   path.join(os.tmpdir(), "vd-e2e-f2-artifacts-")
 );
-const PORT = 8097;
+const PORT = Number(process.env.VD_E2E_PORT || 8097);
 const BASE = `http://localhost:${PORT}`;
 const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
+const mp4Only = process.env.VD_MP4_ONLY === "1";
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
@@ -212,23 +231,435 @@ async function resetDownloadHook(context) {
   });
 }
 
-const staticServer = await startStaticServer({ root: ROOT, port: PORT });
+const SAMPLE_DIR = "/e2e/media/samples/s1-ts";
+// 同一套真实 TS 同时用于 VOD、直播手动停止和直播自然结束。
+const tsPlaylist = fs.readFileSync(path.join(ROOT, SAMPLE_DIR, "index.m3u8"), "utf8");
+const tsFiles = tsPlaylist.split(/\r?\n/).filter((line) => line.endsWith(".ts"));
+const livePlaylist = tsPlaylist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "");
+const mp4Cases = [
+  { id: "MP4-VOD", filename: "mp4-vod.m3u8" },
+  { id: "MP4-LIVE-STOP", filename: "mp4-live-stop.m3u8", live: "stop" },
+  { id: "MP4-LIVE-END", filename: "mp4-live-end.m3u8", live: "end" },
+].map((scenario) => ({ ...scenario, terminal: "complete", outputFormat: "mp4" }));
+const endedLive = new Set();
+const recoveryCases = [
+  { id: "P1", filename: "pending-complete.m3u8", terminal: "complete" },
+  { id: "P2", filename: "pending-interrupt.m3u8", terminal: "interrupted" },
+  ...mp4Cases,
+];
+const recoveryRoutes = Object.fromEntries(recoveryCases.flatMap(({ filename, live }) => [
+  [`/e2e/${filename}.html`, {
+    headers: { "content-type": "text/html; charset=utf-8" },
+    body: `<!doctype html><script>fetch('${SAMPLE_DIR}/${filename}').then(r => r.text())</script>`,
+  }],
+  [`${SAMPLE_DIR}/${filename}`, {
+    handler(_request, response) {
+      response.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
+      response.end(live ? `${livePlaylist}${endedLive.has(filename) ? "#EXT-X-ENDLIST\n" : ""}` : tsPlaylist);
+    },
+  }],
+]));
+
+async function until(label, read, timeout = 20000) {
+  const end = Date.now() + timeout;
+  do {
+    const value = await read();
+    if (value) return value;
+    await delay(100);
+  } while (Date.now() < end);
+  throw new Error(`超时：${label}`);
+}
+
+function diskSnapshot() {
+  return Object.fromEntries(listDownloadedFiles(downloadsPath).map((name) => {
+    const data = fs.readFileSync(path.join(downloadsPath, name));
+    return [name, { bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") }];
+  }));
+}
+
+async function persistedTask(popup, taskId, live) {
+  return popup.evaluate(({ id, store }) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("video-downloader-hls");
+    open.onerror = () => reject(open.error);
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(store, "readonly");
+      const read = tx.objectStore(store).get(id);
+      tx.oncomplete = () => { db.close(); resolve(read.result); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }), { id: taskId, store: live ? "liveTasks" : "tasks" });
+}
+
+function nativeDownloads(popup) {
+  return popup.evaluate(async () => (await chrome.downloads.search({})).map(
+    ({ id, state, filename, url, startTime, error, totalBytes }) =>
+      ({ id, state, filename, url, startTime, error, totalBytes })
+  ).sort((a, b) => a.id - b.id));
+}
+
+function verifyNewFile(before, after, record, expected) {
+  const name = path.relative(downloadsPath, record.filename);
+  assert.ok(name && !name.startsWith("..") && !path.isAbsolute(name), `原生下载路径不在隔离目录：${record.filename}（预期 ${downloadsPath}）`);
+  assert.ok(!Object.hasOwn(before, name));
+  assert.deepEqual(after, { ...before, [name]: expected });
+  assert.equal(record.totalBytes, expected.bytes);
+  return { name, ...after[name] };
+}
+
+async function holdExportReceipt(context, popup, documentUrl, taskId) {
+  const cdp = await context.newCDPSession(popup);
+  let sessionId;
+  try {
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    const target = targetInfos.find((item) => item.url === documentUrl);
+    assert.ok(target, `未找到 Offscreen CDP target：${documentUrl}`);
+    ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: false }));
+    const expression = `(${((id) => {
+      const original = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = function (message, ...rest) {
+        const response = original.call(this, message, ...rest);
+        if (message?.type !== "EXPORT_MERGED_BLOB" || message.taskId !== id) return response;
+        chrome.runtime.sendMessage = original;
+        globalThis.__vdHeldExportReceipt = { dispatched: true };
+        Promise.resolve(response).then(
+          () => { globalThis.__vdHeldExportReceipt.settled = true; },
+          () => { globalThis.__vdHeldExportReceipt.settled = true; }
+        );
+        // 不改请求、回执值或原生下载 API：只让这一条回执无法交付给业务代码。
+        return new Promise(() => {});
+      };
+    }).toString()})(${JSON.stringify(taskId)})`;
+    let commandId = 0;
+    return {
+      async evaluate(expression) {
+        const id = ++commandId;
+        let listener;
+        let timer;
+        try {
+          const answer = new Promise((resolve, reject) => {
+            listener = (event) => {
+              if (event.sessionId !== sessionId) return;
+              const reply = JSON.parse(event.message);
+              if (reply.id === id) resolve(reply);
+            };
+            cdp.on("Target.receivedMessageFromTarget", listener);
+            timer = setTimeout(() => reject(new Error("Offscreen Runtime.evaluate 超时")), 5000);
+          });
+          const [, reply] = await Promise.all([
+            cdp.send("Target.sendMessageToTarget", {
+              sessionId,
+              message: JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true } }),
+            }),
+            answer,
+          ]);
+          assert.ok(!reply.error && !reply.result?.exceptionDetails, JSON.stringify(reply));
+          return reply.result.result.value;
+        } finally {
+          clearTimeout(timer);
+          cdp.off("Target.receivedMessageFromTarget", listener);
+        }
+      },
+      expression,
+      async close() {
+        await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        await cdp.detach();
+      },
+    };
+  } catch (error) {
+    await cdp.detach().catch(() => {});
+    throw error;
+  }
+}
+
+function probeMedia(file) {
+  const probe = JSON.parse(execFileSync(process.env.FFPROBE || "ffprobe", [
+    "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", file,
+  ], { encoding: "utf8", timeout: 30000 }));
+  assert.equal(probe.streams.length, 2);
+  const audio = probe.streams.find(({ codec_type }) => codec_type === "audio");
+  const video = probe.streams.find(({ codec_type }) => codec_type === "video");
+  assert.equal(audio?.codec_name, "aac");
+  assert.equal(video?.codec_name, "h264");
+  return { audio, video, format: probe.format };
+}
+
+async function verifyMp4(context, file) {
+  const sourceFile = path.join(ARTIFACTS, "source.ts");
+  if (!fs.existsSync(sourceFile)) {
+    fs.writeFileSync(sourceFile, Buffer.concat(tsFiles.map((name) => fs.readFileSync(path.join(ROOT, SAMPLE_DIR, name)))));
+  }
+  const source = probeMedia(sourceFile);
+  const output = probeMedia(file);
+  assert.ok(output.format.format_name.split(",").includes("mp4"));
+  for (const track of ["audio", "video"]) {
+    const sourceFrames = Number(source[track].nb_read_frames);
+    assert.ok(sourceFrames > 0);
+    assert.equal(output[track].nb_read_frames, source[track].nb_read_frames, `${track} 样本数变化`);
+  }
+  const offset = ({ audio, video }) => Number(audio.start_time) - Number(video.start_time);
+  assert.ok(Math.abs(offset(output) - offset(source)) < 0.08, "音画起点偏差超出 80ms");
+  execFileSync(process.env.FFMPEG || "ffmpeg", [
+    "-v", "error", "-xerror", "-i", file, "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-",
+  ], { timeout: 30000 });
+
+  // 直接播放扩展落盘的文件，不在测试侧二次转封装。
+  const player = await context.newPage();
+  try {
+    await player.evaluate((data) => {
+      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      const video = document.createElement("video");
+      video.muted = true;
+      video.src = URL.createObjectURL(new Blob([bytes], { type: "video/mp4" }));
+      document.body.append(video);
+    }, fs.readFileSync(file).toString("base64"));
+    await player.waitForFunction(() => document.querySelector("video").readyState >= 2, null, { timeout: 10000 });
+    await player.evaluate(() => document.querySelector("video").play());
+    await player.waitForFunction(() => document.querySelector("video").currentTime > 0.15, null, { timeout: 10000 });
+    const target = await player.evaluate(() => {
+      const video = document.querySelector("video");
+      video.pause();
+      video.currentTime = video.duration / 2;
+      return video.currentTime;
+    });
+    assert.ok(Number.isFinite(target) && target > 1);
+    await player.waitForFunction((time) => {
+      const video = document.querySelector("video");
+      return !video.error && !video.seeking && Math.abs(video.currentTime - time) < 0.1;
+    }, target, { timeout: 10000 });
+    await player.evaluate(() => document.querySelector("video").play());
+    await player.waitForFunction((time) => document.querySelector("video").currentTime > time + 0.15, target, { timeout: 10000 });
+  } finally {
+    await player.close();
+  }
+  const sourceDuration = Number(source.format.duration);
+  const outputDuration = Number(output.format.duration);
+  assert.ok(Math.abs(outputDuration - sourceDuration) < 0.1,
+    `容器时长偏差超出 100ms：TS ${sourceDuration}s，MP4 ${outputDuration}s（播放与跳转已通过）`);
+}
+
+async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
+  const { id, filename, terminal, live, outputFormat } = scenario;
+  const beforeDisk = diskSnapshot();
+  const beforeNative = await nativeDownloads(popup);
+  const page = await context.newPage();
+  await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+  await refreshFrom(popup, page);
+  const card = popup.locator(".video-card").filter({ hasText: filename });
+  const waitForExport = (status) => live
+    ? card.locator(`[data-live-export="${status}"]`).waitFor({ timeout: 20000 })
+    : waitForCardAttr(popup, filename, "data-export-status", status, 20000).then(assert.ok);
+  await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout: 20000 });
+  if (live) {
+    await card.locator(`[data-live-segments="${tsFiles.length}"]`).waitFor({ timeout: 20000 });
+    if (live === "stop") await card.getByRole("button", { name: "停止录制", exact: true }).click();
+    else endedLive.add(filename);
+    await card.locator('[data-live-status="stopped"]').waitFor({ timeout: 20000 });
+  } else {
+    assert.ok(await waitForCardAttr(popup, filename, "data-task-status", "completed", 15000), JSON.stringify(await popup.evaluate(readCardStateFn, filename)));
+  }
+  const taskId = await getTaskId(popup, filename);
+  assert.ok(taskId, `缺少恢复测试任务 ID：${filename}`);
+  const readTask = () => persistedTask(popup, taskId, live);
+  const ready = await until(`${id} 终态已落库`, async () => {
+    const task = await readTask();
+    return task?.status === (live ? "stopped" : "completed") && task;
+  });
+  assert.equal(ready.export, undefined);
+  assert.equal(ready.outputFormat, undefined);
+  assert.deepEqual(await nativeDownloads(popup), beforeNative);
+  assert.deepEqual(diskSnapshot(), beforeDisk);
+
+  const contexts = () => worker.evaluate(() => chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] }));
+  const [oldDocument] = await contexts();
+  assert.ok(oldDocument?.documentId);
+  const newRecords = async () => (await nativeDownloads(popup)).filter(
+    (item) => !beforeNative.some((old) => old.id === item.id)
+  );
+
+  const receipt = await holdExportReceipt(context, popup, oldDocument.documentUrl, taskId);
+  let intent;
+  let native;
+  let firstFile;
+  try {
+    await receipt.evaluate(receipt.expression);
+    if (terminal === "interrupted") {
+      // 在浏览器原生文件名决定阶段调用 cancel，避免与小 Blob 的落盘速度赛跑。
+      // 不覆盖任何下载 API，不提交替代文件名，也不构造 DownloadItem。
+      await popup.evaluate(() => {
+        const listener = (item) => {
+          if (item.byExtensionId !== chrome.runtime.id || !item.url.startsWith("blob:")) return;
+          chrome.downloads.onDeterminingFilename.removeListener(listener);
+          globalThis.__vdNativeCancel = chrome.downloads.cancel(item.id).then(
+            () => ({ id: item.id }),
+            (error) => ({ id: item.id, error: String(error) })
+          );
+          return true;
+        };
+        chrome.downloads.onDeterminingFilename.addListener(listener);
+      });
+    }
+    console.log(`[INJECT] ${id} task=${taskId}: 仅挂起 Offscreen EXPORT_MERGED_BLOB 回执${terminal === "interrupted" ? "；通过浏览器原生 downloads.cancel 中断" : ""}`);
+    const waitForReceipt = () => until(`${id} 真实回执已返回但未交付`, () => receipt.evaluate("globalThis.__vdHeldExportReceipt?.settled"));
+    if (outputFormat === "mp4" && process.env.VD_MP4_VIA_MESSAGE === "1") {
+      const send = popup.evaluate(({ taskId, live }) => chrome.runtime.sendMessage({
+        type: live ? "MERGE_LIVE_RECORDING" : "MERGE_HLS_DOWNLOAD", taskId, outputFormat: "mp4",
+      }), { taskId, live });
+      await Promise.race([waitForReceipt(), send.then((response) => {
+        throw new Error(`持有 ACK 前保存请求已返回：${JSON.stringify(response)}`);
+      })]);
+    } else {
+      if (outputFormat === "mp4") await card.getByLabel("输出格式").selectOption("mp4", { timeout: 10000 });
+      await card.locator(".hls-download-merge").click({ timeout: 20000 });
+      await waitForReceipt();
+    }
+    native = await until(`${id} 原生 ${terminal}`, async () => {
+      const records = await newRecords();
+      assert.ok(records.length <= 1, JSON.stringify(records));
+      return records[0]?.state === terminal && records[0];
+    });
+    assert.ok(native.url.startsWith("blob:"));
+    const pending = await readTask();
+    intent = pending?.export;
+    if (outputFormat) assert.equal(pending.outputFormat, outputFormat);
+    assert.equal(intent?.status, "saving");
+    assert.ok(Number.isFinite(intent.startedAt));
+    assert.ok(Date.parse(native.startTime) >= intent.startedAt);
+    assert.ok(path.basename(intent.filename).startsWith(path.parse(filename).name));
+    assert.equal(path.extname(intent.filename), outputFormat === "mp4" ? ".mp4" : ".ts");
+    if (terminal === "interrupted") {
+      // 原生取消早于文件名决定时，DownloadItem.filename 可以为空。
+      assert.deepEqual(await popup.evaluate(() => globalThis.__vdNativeCancel), { id: native.id });
+      assert.equal(native.error, "USER_CANCELED");
+      assert.deepEqual(diskSnapshot(), beforeDisk);
+    } else {
+      assert.equal(path.relative(downloadsPath, native.filename), path.normalize(intent.filename));
+      const files = diskSnapshot();
+      const relativeFile = path.relative(downloadsPath, native.filename);
+      firstFile = verifyNewFile(beforeDisk, files, native, outputFormat === "mp4" ? files[relativeFile] : expected);
+    }
+  } finally {
+    await receipt.close();
+  }
+
+  const beforeRecovery = diskSnapshot();
+  await worker.evaluate(() => chrome.offscreen.closeDocument());
+  assert.ok(!(await contexts()).some((item) => item.documentId === oldDocument.documentId));
+  await worker.evaluate(async () => {
+    if (!(await chrome.offscreen.hasDocument())) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html", reasons: ["BLOBS"], justification: "E2E lost export receipt recovery",
+      });
+    }
+  });
+  const [newDocument] = await contexts();
+  assert.ok(newDocument?.documentId && newDocument.documentId !== oldDocument.documentId);
+
+  const status = terminal === "complete" ? "saved" : "failed";
+  const reconciled = await until(`${id} 对账持久化为 ${status}`, async () => {
+    const task = await readTask();
+    return task?.export?.status === status && task;
+  });
+  assert.equal(reconciled.export.filename, intent.filename);
+  if (outputFormat) assert.equal(reconciled.outputFormat, outputFormat);
+  // 重载 Popup，从持久化恢复状态开始验证，而不是依赖旧页面收到广播。
+  await popup.reload({ waitUntil: "load" });
+  await refreshFrom(popup, page);
+  assert.deepEqual(await newRecords(), [native]);
+  assert.deepEqual(diskSnapshot(), beforeRecovery);
+  if (outputFormat === "mp4") console.log(`[VERIFIED] ${id}: 冷恢复后仅一条原生下载、文件与哈希不变`);
+  await waitForExport(status).catch(async (error) => {
+    const cards = await popup.locator(".video-card").evaluateAll((nodes, fragment) => nodes
+      .filter((node) => node.querySelector(".video-url")?.textContent?.includes(fragment))
+      .map((node) => [...node.querySelectorAll("[data-live-status], [data-task-status]")].map((statusNode) => ({
+        status: statusNode.getAttribute("data-live-status") ?? statusNode.getAttribute("data-task-status"),
+        export: statusNode.getAttribute("data-live-export") ?? statusNode.getAttribute("data-export-status"),
+      }))), filename);
+    throw new Error(`${id} 已对账落库为 ${status}，Popup 未显示对应状态：${JSON.stringify(cards)}`, { cause: error });
+  });
+  assert.equal(await getTaskId(popup, filename), taskId);
+  if (outputFormat === "mp4") await verifyMp4(context, native.filename);
+
+  let retry;
+  if (terminal === "interrupted") {
+    await card.locator(".hls-download-export").click({ timeout: 20000 });
+    assert.ok(await waitForCardAttr(popup, filename, "data-export-status", "saved", 20000));
+    const [interrupted, completed, ...extra] = await newRecords();
+    assert.deepEqual(interrupted, native);
+    assert.equal(completed?.state, "complete");
+    assert.equal(extra.length, 0);
+    assert.ok(completed.url.startsWith("blob:") && completed.url !== native.url);
+    assert.equal((await readTask())?.export?.status, "saved");
+    retry = { native: completed, file: verifyNewFile(beforeRecovery, diskSnapshot(), completed, expected) };
+  }
+  check(id, terminal === "complete" ? "已落盘对账不重复下载" : "原生中断后仅显式重试落盘", true, JSON.stringify({
+    taskId, oldDocumentId: oldDocument.documentId, newDocumentId: newDocument.documentId,
+    intent, native, reconciled, firstFile, retry,
+    counts: [Object.keys(beforeDisk).length, Object.keys(beforeRecovery).length, Object.keys(diskSnapshot()).length],
+  }));
+  await page.close();
+}
+
+async function launchChromeStable() {
+  const { chromium } = await import("playwright-core");
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    channel: "chrome",
+    headless: false,
+    viewport: { width: 420, height: 900 },
+    downloadsPath,
+    ignoreDefaultArgs: ["--disable-extensions"],
+    // Chrome Stable ignores --load-extension. Playwright uses a local CDP pipe.
+    args: ["--enable-unsafe-extension-debugging"],
+  });
+  try {
+    const browserCdp = await context.browser().newBrowserCDPSession();
+    try {
+      const { product } = await browserCdp.send("Browser.getVersion");
+      const { id: extensionId } = await browserCdp.send("Extensions.loadUnpacked", { path: DIST });
+      const isExtensionWorker = (worker) => worker.url().startsWith(`chrome-extension://${extensionId}/`);
+      const worker = context.serviceWorkers().find(isExtensionWorker) ?? await context.waitForEvent("serviceworker", {
+        predicate: isExtensionWorker, timeout: 20000,
+      });
+      const actualVersion = await worker.evaluate(() => chrome.runtime.getManifest().version);
+      assert.equal(actualVersion, JSON.parse(fs.readFileSync(path.join(DIST, "manifest.json"), "utf8")).version);
+      console.log(`${product}; worker=${worker.url()}; extensionVersion=${actualVersion}`);
+      return { context, extensionId };
+    } finally {
+      await browserCdp.detach();
+    }
+  } catch (error) {
+    await context.close().catch(() => {});
+    throw error;
+  }
+}
+
+const staticServer = await startStaticServer({ root: ROOT, port: PORT, routes: recoveryRoutes });
 let session;
 
 try {
-  session = await launchExtension({
+  // Chromium 的真实文件名模式由浏览器处理目标路径；预先为隔离 profile 指定下载根目录。
+  const defaultProfile = path.join(userDataDir, "Default");
+  fs.mkdirSync(defaultProfile);
+  fs.writeFileSync(path.join(defaultProfile, "Preferences"), JSON.stringify({
+    download: { default_directory: downloadsPath, prompt_for_download: false },
+  }));
+  session = selected === "chrome" ? await launchChromeStable() : await launchExtension({
     dist: DIST,
     browsersPath: path.join(ROOT, ".pw-browsers"),
     userDataDir,
     downloadsPath,
+    channel: channels[selected],
   });
 
+  console.log(`channel=${selected}; dist=${DIST}; downloads=${downloadsPath}; artifacts=${ARTIFACTS}`);
   console.log("extension id:", session.extensionId);
 
+  const popup = await openPopup(session.context, session.extensionId);
+  let expected;
+  if (!mp4Only) {
   const testPage = await session.context.newPage();
   await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
-
-  const popup = await openPopup(session.context, session.extensionId);
   await refreshFrom(popup, testPage);
 
   const detected = await popup
@@ -292,115 +723,47 @@ try {
   );
 
   await installDownloadHook(session.context, DOWNLOAD_DELAY_MS);
-  const hookInstalled = await isHookInstalled(session.context);
-  if (!hookInstalled) {
-    check(
-      "F1",
-      "连续点击两次「重新导出」只产生 1 个新下载文件",
-      false,
-      "chrome.downloads 钩子未安装，并发结果无效"
-    );
-    throw new Error("download hook missing");
-  }
-
-  const doubleClick = await popup.evaluate(doubleClickReexportFn, FRAG);
-  const midHook = await readDownloadHook(session.context);
-  const midCard = await popup.evaluate(readCardStateFn, FRAG);
-  const midFiles = listDownloadedFiles(downloadsPath);
-
-  const reSaved = await waitForCardAttr(
-    popup,
-    FRAG,
-    "data-export-status",
-    "saved",
-    60000
-  );
-  const afterClick = listDownloadedFiles(downloadsPath);
-  const clickHook = await readDownloadHook(session.context);
-  const newFromClick = afterClick.filter((name) => !afterAuto.includes(name));
-
-  check(
-    "F1",
-    "连续点击两次「重新导出」只产生 1 个新下载文件",
-    hookInstalled &&
-      doubleClick.first === "clicked" &&
-      doubleClick.second === "clicked" &&
-      reSaved &&
-      newFromClick.length === 1 &&
-      clickHook.calls === 1 &&
-      midFiles.length === afterAuto.length,
-    JSON.stringify({
-      hookInstalled,
-      doubleClick,
-      midHook,
-      midCard,
-      midFiles,
-      reSaved,
-      afterClick,
-      newFromClick,
-      clickHook,
-    })
-  );
+  const savedCard = await popup.evaluate(readCardStateFn, FRAG);
+  check("F1", "已保存的任务不再展示重复保存入口", savedCard.exportStatus === "saved" && !savedCard.hasReexport, JSON.stringify(savedCard));
 
   const taskId = await getTaskId(popup, FRAG);
-  await resetDownloadHook(session.context);
-  const beforeMessages = listDownloadedFiles(downloadsPath);
-
-  const dual = await popup.evaluate(async (id) => {
-    if (!id) return { error: "missing-task-id" };
-    return Promise.all([
-      chrome.runtime.sendMessage({ type: "EXPORT_HLS_DOWNLOAD", taskId: id }),
-      chrome.runtime.sendMessage({ type: "EXPORT_HLS_DOWNLOAD", taskId: id }),
-    ]);
-  }, taskId);
-
-  const responses = Array.isArray(dual) ? dual : [];
-  const okCount = responses.filter((item) => item?.ok === true).length;
-  const rejected = responses.filter(
-    (item) =>
-      item?.ok === false && item?.error === "任务正在合并或导出"
-  );
-  const midMsgFiles = listDownloadedFiles(downloadsPath);
-  const midMsgHook = await readDownloadHook(session.context);
-
-  const msgSaved = await waitForCardAttr(
-    popup,
-    FRAG,
-    "data-export-status",
-    "saved",
-    60000
-  );
+  const dual = await popup.evaluate(async (id) => Promise.all([
+    chrome.runtime.sendMessage({ type: "EXPORT_HLS_DOWNLOAD", taskId: id }),
+    chrome.runtime.sendMessage({ type: "EXPORT_HLS_DOWNLOAD", taskId: id }),
+  ]), taskId);
   const afterMessages = listDownloadedFiles(downloadsPath);
   const msgHook = await readDownloadHook(session.context);
-  const newFromMessages = afterMessages.filter(
-    (name) => !beforeMessages.includes(name)
-  );
-
-  check(
-    "F2",
-    "两个独立导出请求同时到达时只执行一次，第二次被拒绝",
-    hookInstalled &&
-      Boolean(taskId) &&
-      okCount === 1 &&
-      rejected.length === 1 &&
-      msgSaved &&
-      newFromMessages.length === 1 &&
-      msgHook.calls === 1,
-    JSON.stringify({
-      taskId,
-      dual,
-      okCount,
-      rejected,
-      midMsgHook,
-      midMsgFiles,
-      msgSaved,
-      afterMessages,
-      newFromMessages,
-      msgHook,
-    })
-  );
+  check("F2", "已保存的任务收到并发重试时不再派发下载", Boolean(taskId) && msgHook?.calls === 0 &&
+    JSON.stringify(afterMessages) === JSON.stringify(afterAuto), JSON.stringify({ dual, msgHook, afterMessages }));
 
   await shoot(popup, path.join(ARTIFACTS, "v033f2-export.png"));
+  expected = diskSnapshot()[afterAuto[0]];
+  assert.ok(expected?.bytes > 0, "缺少原用例的真实合并导出基准");
+  }
+
+  // Playwright 默认用 allowAndName（GUID 文件名），会绕开产品按文件名对账。
+  // 切到 Chromium 原生命名，但仍只允许写入本次运行的隔离下载目录。
+  const downloadCdp = await session.context.newCDPSession(popup);
+  try {
+    await downloadCdp.send("Browser.setDownloadBehavior", {
+      behavior: "allow", downloadPath: downloadsPath,
+    });
+  } finally {
+    await downloadCdp.detach();
+  }
+
+  const worker = session.context.serviceWorkers()[0];
+  if (!mp4Only) await worker.evaluate(() => {
+    chrome.downloads.download = globalThis.__vdOrigDownload;
+    globalThis.__vdDownloadHookInstalled = false;
+  });
+  for (const scenario of mp4Only ? mp4Cases : recoveryCases) {
+    try {
+      await runRecoveryCase({ context: session.context, popup, worker, expected, scenario });
+    } catch (error) {
+      check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
+    }
+  }
 } catch (error) {
   check("FX", "脚本执行", false, String(error));
 } finally {

@@ -30,7 +30,7 @@ import {
   dashTaskFromRecord,
   recordFromDashTask,
 } from "./types/dashStorage";
-import { liveTaskFromRecord } from "./types/liveStorage";
+import { hasLiveRecordingContext, liveTaskFromRecord } from "./types/liveStorage";
 import {
   queuedHlsStorageTask,
   queuedLiveStorageTask,
@@ -58,7 +58,7 @@ import type {
 
 import type { DashFetchResult, DashDownloadTask } from "./types/dash";
 
-import type { HlsDownloadTask } from "./types/download";
+import type { HlsDownloadTask, HlsOutputFormat } from "./types/download";
 import type { LiveRecordingTask } from "./types/live";
 import { collectUnifiedTasks } from "./services/taskRegistry";
 import { canDeleteUnifiedTask } from "./services/taskHistory";
@@ -1051,11 +1051,13 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
   for (const record of records) {
     assertOffscreenEpoch(epoch);
     const task = liveTaskFromRecord(record);
-    if (!liveTasks.has(task.id) || record.status === "queued") {
-      const existing = liveTasks.get(task.id);
-      if (!existing || existing.updatedAt < task.updatedAt) {
-        liveTasks.set(task.id, task);
-      }
+    const existing = liveTasks.get(task.id);
+    if (!existing || (existing.updatedAt <= task.updatedAt &&
+        (record.status === "queued" || (record.status === "paused" && existing.status === "queued")))) {
+      liveTasks.set(task.id, task);
+    }
+    if (record.status === "paused" && hasLiveRecordingContext(record)) {
+      dispatchedTaskIds.add(task.id);
     }
 
     rememberStartPayload({
@@ -1381,7 +1383,10 @@ function mergeEngineSnapshot(engine: OffscreenEngine, task: EngineSnapshot, reco
   else if (engine === "dash") dashTasks.set(task.id, task as DashDownloadTask);
   else liveTasks.set(task.id, task as LiveRecordingTask);
 
-  if (task.status !== "queued") dispatchedTaskIds.add(task.id);
+  // 直播的暂停快照也可能只是排队占位；冷启动由持久录制上下文确认接管。
+  if (task.status !== "queued" && !(engine === "hls-live" && task.status === "paused")) {
+    dispatchedTaskIds.add(task.id);
+  }
   if (recover && active) {
     offscreenOwners.set(task.id, offscreenDocumentId);
     queue.adoptRunning({
@@ -1992,15 +1997,6 @@ function startOrResumeMode(taskId: string): "start" | "resume" {
   if (hls && (hls.total ?? 0) === 0 && (hls.completed ?? 0) === 0) {
     return "start";
   }
-  const dash = dashTasks.get(taskId);
-  if (
-    dash &&
-    (dash.video?.total ?? 0) === 0 &&
-    (dash.video?.completed ?? 0) === 0
-  ) {
-    return "start";
-  }
-  // 有恢复上下文的直播即使尚无分片，也要保留原始 Variant 和录制状态。
   return "resume";
 }
 
@@ -2793,10 +2789,15 @@ async function controlOffscreenExit(
   return { ok: true };
 }
 
+function readHlsOutputFormat(value: unknown): HlsOutputFormat | undefined {
+  return value === "original" || value === "mp4" ? value : undefined;
+}
+
 async function controlLiveRecording(
   action: "pause" | "resume" | "stop" | "merge" | "retry-save",
   taskId: string,
-  priority = 0
+  priority = 0,
+  outputFormat?: HlsOutputFormat
 ): Promise<{ ok: boolean; error?: string }> {
   await hydrateDownloadTasks();
   const queue = getDefaultTaskQueue();
@@ -2877,6 +2878,7 @@ async function controlLiveRecording(
     const result = (await chrome.runtime.sendMessage({
       type,
       taskId,
+      ...(action === "merge" && outputFormat !== undefined ? { outputFormat } : {}),
     })) as { ok?: boolean; error?: string };
 
     return {
@@ -3036,7 +3038,8 @@ async function controlHlsDownload(
   type: string,
   taskId: string,
   tabId: number,
-  priority = 0
+  priority = 0,
+  outputFormat?: HlsOutputFormat
 ): Promise<{ ok: boolean; error?: string }> {
   void tabId;
   // Service Worker 重启后内存快照为空，这里先以 IndexedDB 为准补齐，
@@ -3125,6 +3128,7 @@ async function controlHlsDownload(
   const response = (await chrome.runtime.sendMessage({
     type: target,
     taskId,
+    ...(type === "MERGE_HLS_DOWNLOAD" && outputFormat !== undefined ? { outputFormat } : {}),
   })) as { ok?: boolean; error?: string } | undefined;
 
   if (response && response.ok === false) {
@@ -3254,7 +3258,7 @@ async function controlDashDownload(
       id: taskId,
       pool: "vod",
       engine: "dash",
-      mode: startOrResumeMode(taskId),
+      mode: local.status === "paused" ? "resume" : startOrResumeMode(taskId),
       tabId: local.tabId,
       sourceUrl: local.sourceUrl,
       videoRepresentationId:
@@ -3705,7 +3709,8 @@ chrome.runtime.onMessage.addListener(
       controlLiveRecording(
         action,
         String(message.taskId ?? ""),
-        readPriority(message.priority)
+        readPriority(message.priority),
+        readHlsOutputFormat(message.outputFormat)
       )
         .then(sendResponse)
         .catch((error) =>
@@ -3819,7 +3824,8 @@ chrome.runtime.onMessage.addListener(
         String(message.type),
         String(message.taskId ?? ""),
         Number(message.tabId),
-        readPriority(message.priority)
+        readPriority(message.priority),
+        readHlsOutputFormat(message.outputFormat)
       )
         .then(sendResponse)
         .catch((error) => {

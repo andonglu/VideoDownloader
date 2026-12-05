@@ -18,6 +18,7 @@
  */
 import {
   compareSegmentIndex,
+  getSegment,
   getSegments,
   getTask,
 } from "./hlsStorage";
@@ -199,6 +200,23 @@ export async function mergeTaskSegments(
     hasInit: !!init,
     bytes: blob.size,
   };
+}
+
+export async function* readVodTsParts(taskId: string, task: HlsStorageTask): AsyncGenerator<Blob> {
+  if (task.audio || task.format !== "ts" || task.plan?.init || await getSegment(taskId, "init", 0)) {
+    throw new Error("仅支持无独立音轨的 TS 转 MP4，请保存原格式");
+  }
+  if (task.plan?.hasTimelineBreaks) throw new Error("播放列表存在时间线断点，请保存原格式");
+  const total = task.plan?.segments.length ?? task.totalSegments;
+  if (total <= 0) throw new Error("没有可转换的分片");
+  for (let index = 0; index < total; index++) {
+    const part = await getSegment(taskId, "media", index);
+    const expected = task.plan?.segments[index];
+    if (!part?.blob?.size || part.blob.size !== part.size || (expected && expected.uri !== part.uri)) {
+      throw new Error(`缺少或损坏的 TS 分片（序号 ${index}）`);
+    }
+    yield part.blob;
+  }
 }
 
 /**

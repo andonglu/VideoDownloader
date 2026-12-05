@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize } from "../types/video";
@@ -13,7 +13,12 @@ import type {
   DashFetchResult,
   DashRepresentation,
 } from "../types/dash";
-import type { HlsDownloadTask, HlsDownloadAction } from "../types/download";
+import type {
+  HlsDownloadTask,
+  HlsDownloadAction,
+  HlsExportState,
+  HlsOutputFormat,
+} from "../types/download";
 import type { DirectDownloadTask } from "../types/task";
 import type {
   LiveRecordingAction,
@@ -50,6 +55,18 @@ import {
   summarizeRepresentation,
 } from "../services/dashSelection";
 
+export type HlsTaskActionHandler = (
+  task: HlsDownloadTask,
+  action: HlsDownloadAction,
+  outputFormat?: HlsOutputFormat
+) => void;
+
+export type LiveTaskActionHandler = (
+  task: LiveRecordingTask,
+  action: LiveRecordingAction,
+  outputFormat?: HlsOutputFormat
+) => void;
+
 interface Props {
   video: DetectedVideo;
   downloading: boolean;
@@ -70,16 +87,13 @@ interface Props {
     id: string | null
   ) => void;
   downloadTask?: HlsDownloadTask;
-  onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
+  onTaskAction: HlsTaskActionHandler;
   liveTask?: LiveRecordingTask;
   onLiveRecord: (
     video: DetectedVideo,
     variantUri: string | null
   ) => void;
-  onLiveAction: (
-    task: LiveRecordingTask,
-    action: LiveRecordingAction
-  ) => void;
+  onLiveAction: LiveTaskActionHandler;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -866,12 +880,72 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+function isBeforeNativeDispatch(state?: HlsExportState): boolean {
+  return !state || (
+    state.status === "failed" && state.startedAt === undefined && !state.filename
+  );
+}
+
+// 返回 null 时保留现有保存/对账入口，不再通过合并改变输出格式。
+export function hlsOutputAction(
+  task: HlsDownloadTask | LiveRecordingTask,
+  mp4Enabled = true
+): { format: HlsOutputFormat; canChoose: boolean; retry: boolean } | null {
+  const isLive = "hasAudio" in task;
+  const ready = isLive
+    ? task.status === "stopped" && task.segments > 0
+    : task.status === "completed";
+  if (
+    !ready || task.merge?.status === "merging" ||
+    !isBeforeNativeDispatch(task.export) || !isBeforeNativeDispatch(task.audioExport)
+  ) return null;
+
+  const retry = task.merge?.status === "failed" || task.merge?.status === "merged" ||
+    task.export?.status === "failed" || task.audioExport?.status === "failed";
+
+  const eligible = task.sourceFormat === "ts" && !(isLive ? task.hasAudio : task.audio);
+  return { format: task.outputFormat ?? "original", canChoose: mp4Enabled && eligible, retry };
+}
+
+function HlsOutputSave({
+  output,
+  onSave,
+}: {
+  output: NonNullable<ReturnType<typeof hlsOutputAction>>;
+  onSave: (format: HlsOutputFormat) => void;
+}) {
+  const [format, setFormat] = useState(output.format);
+  return (
+    <>
+      {output.canChoose && (
+        <label>
+          输出格式 {" "}
+          <select
+            value={format}
+            onChange={(event) => setFormat(event.target.value === "mp4" ? "mp4" : "original")}
+          >
+            <option value="original">原格式</option>
+            <option value="mp4">MP4（转封装）</option>
+          </select>
+        </label>
+      )}
+      <button
+        type="button"
+        className="hls-download-action hls-download-merge"
+        onClick={() => onSave(output.canChoose ? format : output.format)}
+      >
+        {format === "mp4"
+          ? output.retry ? "重试保存 MP4" : "保存 MP4"
+          : output.retry ? "重试保存原格式" : "保存原格式"}
+      </button>
+    </>
+  );
+}
+
 /**
- * 依据任务状态推导可用的操作按钮。
- *
- * 合并进行中不提供按钮；合并完成但保存失败时额外提供「重试保存」。
+ * HLS 分片下载的其他操作。输出格式与保存入口由 hlsOutputAction 决定。
  */
-function actionsFor(task: HlsDownloadTask): {
+function actionsFor(task: HlsDownloadTask, showSave: boolean): {
   key: HlsDownloadAction;
   label: string;
 }[] {
@@ -916,18 +990,7 @@ function actionsFor(task: HlsDownloadTask): {
     label: string;
   }[] = [];
 
-  if (task.merge?.status !== "merging") {
-    actions.push({
-      key: "merge",
-      label:
-        task.merge?.status === "merged" ||
-        task.merge?.status === "failed"
-          ? "重新合并"
-          : "合并",
-    });
-  }
-
-  const reexport = reexportActionLabel(item);
+  const reexport = showSave ? null : reexportActionLabel(item);
   if (reexport) {
     actions.push({ key: "export", label: reexport });
   }
@@ -972,7 +1035,7 @@ function audioText(task: HlsDownloadTask): string {
   }
 
   if (exp?.status === "unknown") {
-    return `${head} · 保存结果待确认，可重试保存`;
+    return `${head} · 保存结果待确认`;
   }
 
   if (exp?.status === "saved") {
@@ -1002,10 +1065,7 @@ export function HlsDownloadStatus({
   onAction,
 }: {
   task: HlsDownloadTask;
-  onAction: (
-    task: HlsDownloadTask,
-    action: HlsDownloadAction
-  ) => void;
+  onAction: HlsTaskActionHandler;
 }) {
   let text: string;
 
@@ -1057,7 +1117,7 @@ export function HlsDownloadStatus({
         if (exp?.status === "saving") {
           text = `${merged} · 正在保存…`;
         } else if (exp?.status === "unknown") {
-          text = `${merged} · 保存结果待确认，可重试保存`;
+          text = `${merged} · 保存结果待确认`;
         } else if (exp?.status === "saved") {
           text =
             `${merged} · 已保存（` +
@@ -1083,7 +1143,8 @@ export function HlsDownloadStatus({
       ? Math.round((task.completed / task.total) * 100)
       : 0;
 
-  const actions = actionsFor(task);
+  const output = hlsOutputAction(task);
+  const actions = actionsFor(task, output !== null);
 
   return (
     <div
@@ -1121,8 +1182,15 @@ export function HlsDownloadStatus({
         </div>
       )}
 
-      {actions.length > 0 && (
+      {(output || actions.length > 0) && (
         <div className="hls-download-actions">
+          {output && (
+            <HlsOutputSave
+              key={`${task.id}:${output.format}`}
+              output={output}
+              onSave={(format) => onAction(task, "merge", format)}
+            />
+          )}
           {actions.map((action) => (
             <button
               key={action.key}
@@ -1252,10 +1320,7 @@ export function LiveRecordingStatus({
   onAction,
 }: {
   task: LiveRecordingTask;
-  onAction: (
-    task: LiveRecordingTask,
-    action: LiveRecordingAction
-  ) => void;
+  onAction: LiveTaskActionHandler;
 }) {
   const text = (() => {
     switch (task.status) {
@@ -1290,7 +1355,7 @@ export function LiveRecordingStatus({
             : task.export.status === "failed"
               ? ` · 保存失败：${normalizeErrorMessage(task.export.error)}`
               : task.export.status === "unknown"
-                ? " · 保存结果待确认，可重试保存"
+                ? " · 保存结果待确认"
                 : " · 保存中…"
           : "";
 
@@ -1301,7 +1366,8 @@ export function LiveRecordingStatus({
     }
   })();
 
-  const actions: LiveRecordingAction[] = [];
+  const output = hlsOutputAction(task);
+  const actions: Exclude<LiveRecordingAction, "merge">[] = [];
 
   if (task.status === "queued") {
     actions.push("stop");
@@ -1315,19 +1381,15 @@ export function LiveRecordingStatus({
     actions.push("pause", "stop");
   } else if (task.status === "stopped" || task.status === "failed") {
     const item = wrapLiveTask(task);
-    if (task.status === "stopped" && task.merge?.status === "failed") {
-      actions.push("merge");
-    }
-    const reexport = reexportActionLabel(item);
+    const reexport = output ? null : reexportActionLabel(item);
     if (reexport) actions.push("retry-save");
     if (canDeleteUnifiedTask(item)) actions.push("delete");
   }
 
-  const labels: Record<LiveRecordingAction, string> = {
+  const labels: Record<Exclude<LiveRecordingAction, "merge">, string> = {
     pause: "暂停",
     resume: "继续",
     stop: "停止录制",
-    merge: "重新合并",
     "retry-save": reexportActionLabel(wrapLiveTask(task)) ?? "重试保存",
     delete: "删除",
   };
@@ -1348,8 +1410,15 @@ export function LiveRecordingStatus({
     >
       <div className="hls-download-text">{text}</div>
       <TaskProgressMeta item={wrapLiveTask(task)} />
-      {actions.length > 0 && (
+      {(output || actions.length > 0) && (
         <div className="hls-download-actions">
+          {output && (
+            <HlsOutputSave
+              key={`${task.id}:${output.format}`}
+              output={output}
+              onSave={(format) => onAction(task, "merge", format)}
+            />
+          )}
           {actions.map((action) => (
             <button
               key={action}
@@ -1360,11 +1429,9 @@ export function LiveRecordingStatus({
                     ? "hls-download-pause"
                     : action === "resume"
                       ? "hls-download-resume"
-                      : action === "merge"
-                        ? "hls-download-merge"
-                        : action === "delete"
-                          ? "hls-download-delete"
-                          : "hls-download-retry-save"
+                      : action === "delete"
+                        ? "hls-download-delete"
+                        : "hls-download-retry-save"
               }`}
               onClick={() => onAction(task, action)}
             >
@@ -1452,7 +1519,7 @@ export function DashDownloadStatus({
         if (exp?.status === "saving") {
           text = `${merged} · 正在保存…`;
         } else if (exp?.status === "unknown") {
-          text = `${merged} · 保存结果待确认，可重试保存`;
+          text = `${merged} · 保存结果待确认`;
         } else if (exp?.status === "saved") {
           text =
             `${merged} · 已保存（` +

@@ -27,7 +27,9 @@ import {
 } from "./lib.mjs";
 
 const ROOT = path.resolve(".");
-const DIST = path.join(ROOT, "dist");
+const DIST = path.resolve(process.env.VD_RC_DIST || path.join(ROOT, "dist"));
+const CHANNEL = process.env.E2E_CHANNEL || undefined;
+const COMMITTED = process.env.VD_RESTORE_COMMITTED === "1";
 const ARTIFACTS = fs.mkdtempSync(
   path.join(os.tmpdir(), "vd-e2e-h3-restore-artifacts-")
 );
@@ -39,27 +41,13 @@ const DASH_PREFIX = "/e2e/h3-restore/dash";
 const LIVE_PREFIX = "/e2e/h3-restore/live";
 
 const dashHits = { mpd: 0, chosenVideo: 0, otherVideo: 0, chosenAudio: 0, otherAudio: 0 };
-const liveHits = { master: 0, high: 0, low: 0 };
+const liveHits = { master: 0, high: 0, low: 0, committed: 0, next: 0 };
+const dashCommittedHits = { video: 0, audio: 0 };
+let liveAfterRestart = false;
 
-function hangHandler(_req, res) {
-  setTimeout(() => {
-    res.writeHead(200, { "content-type": "video/iso.segment" });
-    res.end(Buffer.alloc(64));
-  }, 5 * 60 * 1000);
-}
-
-function tsSegment() {
-  const body = Buffer.alloc(512);
-  body[0] = 0x47;
-  body.write("h3-live".padEnd(body.length - 1, "."), 1, "utf8");
-  return body;
-}
-
-function hangTsHandler(_req, res) {
-  setTimeout(() => {
-    res.writeHead(200, { "content-type": "video/mp2t" });
-    res.end(tsSegment());
-  }, 5 * 60 * 1000);
+function sendSegment(res, filename, contentType) {
+  res.writeHead(200, { "content-type": contentType, "cache-control": "no-store" });
+  res.end(fs.readFileSync(filename));
 }
 
 const LIVE_MEDIA = [
@@ -71,6 +59,7 @@ const LIVE_MEDIA = [
   "seg.ts",
   "",
 ].join("\n");
+const LIVE_MEDIA_EXTENDED = `${LIVE_MEDIA}#EXTINF:5.0,\nnext.ts\n`;
 
 const LIVE_MASTER = [
   "#EXTM3U",
@@ -116,12 +105,27 @@ function parseDashRepresentations(mpdText) {
 }
 
 const dashDir = path.join(ROOT, DASH_SAMPLE);
-const dashManifest = fs.readFileSync(path.join(dashDir, "manifest.mpd"), "utf8");
+// 用同一套真实媒体为两个轨道各提供一个默认选项，确保恢复误选默认 ID 会被发现。
+const dashManifest = fs.readFileSync(path.join(dashDir, "manifest.mpd"), "utf8")
+  .replace(/<Representation id="([01])"[\s\S]*?<\/Representation>/g, (representation, id) => {
+    const alternative = representation.replace(`id="${id}"`, `id="${Number(id) + 2}"`)
+      .replace(/bandwidth="(\d+)"/, (_match, bandwidth) => `bandwidth="${Number(bandwidth) * 2}"`);
+    return `${alternative}\n${representation}`;
+  });
 const dashChoice = parseDashRepresentations(dashManifest);
 
 const dashRoutes = {};
 for (const name of fs.readdirSync(dashDir)) {
+  const otherName = name.replace(/^(init|seg)-([01])/, (_match, kind, id) => `${kind}-${Number(id) + 2}`);
   const url = `${DASH_PREFIX}/${name}`;
+  if (otherName !== name) {
+    dashRoutes[`${DASH_PREFIX}/${otherName}`] = {
+      handler: (_req, res) => {
+        if (name.startsWith("seg-")) dashHits[name.startsWith("seg-0-") ? "otherVideo" : "otherAudio"] += 1;
+        sendSegment(res, path.join(dashDir, name), "video/iso.segment");
+      },
+    };
+  }
   if (/^seg-/i.test(name)) {
     dashRoutes[url] = {
       handler: (req, res) => {
@@ -140,7 +144,10 @@ for (const name of fs.readdirSync(dashDir)) {
             dashHits.otherAudio += 1;
           }
         }
-        hangHandler(req, res);
+        if (name.endsWith("-00001.m4s")) {
+          dashCommittedHits[isVideo ? "video" : "audio"] += 1;
+          if (COMMITTED) sendSegment(res, path.join(dashDir, name), "video/iso.segment");
+        }
       },
     };
   }
@@ -172,11 +179,18 @@ const liveRoutes = {
   [`${LIVE_PREFIX}/low.m3u8`]: {
     handler: (_req, res) => {
       liveHits.low += 1;
-      res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl" });
-      res.end(LIVE_MEDIA);
+      res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
+      res.end(liveAfterRestart && COMMITTED ? LIVE_MEDIA_EXTENDED : LIVE_MEDIA);
     },
   },
-  [`${LIVE_PREFIX}/seg.ts`]: { handler: hangTsHandler },
+  [`${LIVE_PREFIX}/seg.ts`]: { handler: (_req, res) => {
+    liveHits.committed += 1;
+    if (COMMITTED) sendSegment(res, path.join(ROOT, "e2e/media/samples/s1-ts/seg000.ts"), "video/mp2t");
+  } },
+  [`${LIVE_PREFIX}/next.ts`]: { handler: (_req, res) => {
+    liveHits.next += 1;
+    if (liveAfterRestart && COMMITTED) sendSegment(res, path.join(ROOT, "e2e/media/samples/s1-ts/seg001.ts"), "video/mp2t");
+  } },
 };
 
 const routes = { ...dashRoutes, ...liveRoutes };
@@ -267,9 +281,12 @@ async function readStoreRecord(session, storeName, taskId) {
     try {
       return await new Promise((resolve, reject) => {
         const tx = db.transaction(store, "readonly");
-        const get = tx.objectStore(store).get(id);
+        const objectStore = tx.objectStore(store);
+        const get = store === "segments" ? objectStore.index("taskId").getAll(id) : objectStore.get(id);
         get.onerror = () => reject(get.error ?? new Error("idb get failed"));
-        get.onsuccess = () => resolve(get.result ?? null);
+        get.onsuccess = () => resolve(store === "segments"
+          ? get.result.map(({ uri, blob }) => ({ uri, bytes: blob.size }))
+          : get.result ?? null);
       });
     } finally {
       db.close();
@@ -277,12 +294,25 @@ async function readStoreRecord(session, storeName, taskId) {
   }, { storeName, taskId });
 }
 
+async function waitForCommitted(session, taskId, suffixes) {
+  const deadline = Date.now() + 10000;
+  let records;
+  do {
+    records = await readStoreRecord(session, "segments", taskId);
+    if (suffixes.every((suffix) => records.some(({ uri, bytes }) => bytes > 0 && uri.endsWith(suffix)))) {
+      return { found: true, records };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  return { found: false, records };
+}
+
 async function relaunch(userDataDir) {
-  await new Promise((resolve) => setTimeout(resolve, 800));
   return launchExtension({
     dist: DIST,
-    browsersPath: path.join(ROOT, ".pw-browsers"),
     userDataDir,
+    channel: CHANNEL,
+    browsersPath: path.join(ROOT, ".pw-browsers"),
   });
 }
 
@@ -300,6 +330,7 @@ async function runDashImmediateContinue() {
   try {
     session = await launchExtension({
       dist: DIST,
+      channel: CHANNEL,
       browsersPath: path.join(ROOT, ".pw-browsers"),
       userDataDir,
     });
@@ -332,6 +363,12 @@ async function runDashImmediateContinue() {
       JSON.stringify({ started, taskId, running: running?.task })
     );
 
+    if (COMMITTED) {
+      const suffixes = [dashChoice.chosenVideo, dashChoice.chosenAudio]
+        .filter(Boolean).map((id) => `/seg-${id}-00001.m4s`);
+      const evidence = await waitForCommitted(session, taskId, suffixes);
+      check("D-commit", "重启前已实存 DASH 视频与音频分片", evidence.found, JSON.stringify(evidence));
+    }
     if (running?.task?.status === "downloading") {
       const paused = await control(popup, "PAUSE_DASH_DOWNLOAD", taskId);
       const afterPause = await waitForStatus(popup, "h3-restore/dash", "paused", 10000);
@@ -348,13 +385,15 @@ async function runDashImmediateContinue() {
     const storedBefore = await readStoreRecord(session, "dashTasks", taskId);
     check(
       "D0d",
-      "IndexedDB 保留所选清晰度与音轨",
-      storedBefore?.videoRepresentationId === dashChoice.chosenVideo &&
+      "IndexedDB 已提交暂停状态并保留所选清晰度与音轨",
+      storedBefore?.status === "paused" &&
+        storedBefore?.videoRepresentationId === dashChoice.chosenVideo &&
         (dashChoice.chosenAudio == null || storedBefore?.audioRepresentationId === dashChoice.chosenAudio),
       JSON.stringify({ storedBefore, dashChoice })
     );
 
     const hitsBeforeRestart = { ...dashHits };
+    const committedHitsBefore = { ...dashCommittedHits };
 
     await popup.close();
     await session.context.close();
@@ -387,14 +426,12 @@ async function runDashImmediateContinue() {
     const storedAfter = await readStoreRecord(session, "dashTasks", taskId);
     const after = findByUrl(await listAll(popup), "h3-restore/dash");
     const listed = after?.task;
-    // 零进度任务重启后会走 start，IndexedDB 可能短暂仍是刚写入的 queued 快照；
-    // 以统一列表里的任务对象为准，并允许记录稍后跟上。
     const videoId = listed?.videoRepresentationId ?? storedAfter?.videoRepresentationId;
     const audioId = listed?.audioRepresentationId ?? storedAfter?.audioRepresentationId;
     check(
       "D2",
       "继续后任务可找到，沿用原清晰度 / 音轨，并实际请求所选分片",
-      Boolean(listed) &&
+      listed?.id === taskId &&
         videoId === dashChoice.chosenVideo &&
         (dashChoice.chosenAudio == null || audioId === dashChoice.chosenAudio) &&
         dashHits.chosenVideo > hitsBeforeRestart.chosenVideo &&
@@ -413,6 +450,14 @@ async function runDashImmediateContinue() {
       })
     );
 
+    if (COMMITTED) {
+      check("D-no-refetch", "DASH 下载缺失分片时未重抓已提交分片",
+        dashHits.chosenVideo > hitsBeforeRestart.chosenVideo &&
+        (!hasChosenAudio || dashHits.chosenAudio > hitsBeforeRestart.chosenAudio) &&
+        dashCommittedHits.video === committedHitsBefore.video &&
+        dashCommittedHits.audio === committedHitsBefore.audio,
+        JSON.stringify({ committedHitsBefore, after: dashCommittedHits }));
+    }
     await shoot(popup, path.join(ARTIFACTS, "v033-h3-dash-resume.png"));
   } catch (error) {
     check("D-error", "DASH 重启用例未抛出异常", false, String(error?.stack ?? error));
@@ -430,6 +475,7 @@ async function runLiveVariantRestart() {
   try {
     session = await launchExtension({
       dist: DIST,
+      channel: CHANNEL,
       browsersPath: path.join(ROOT, ".pw-browsers"),
       userDataDir,
     });
@@ -458,6 +504,10 @@ async function runLiveVariantRestart() {
       JSON.stringify({ started, taskId, running: running?.task, hits: { ...liveHits } })
     );
 
+    if (COMMITTED) {
+      const evidence = await waitForCommitted(session, taskId, ["/seg.ts"]);
+      check("L-commit", "重启前已实存 Live 分片", evidence.found, JSON.stringify(evidence));
+    }
     if (running?.task?.status && running.task.status !== "paused") {
       const paused = await control(popup, "PAUSE_LIVE_RECORDING", taskId);
       const afterPause = await waitForStatus(popup, "h3-restore/live", ["paused", "observing"], 20000);
@@ -479,8 +529,8 @@ async function runLiveVariantRestart() {
     const storedBefore = await readStoreRecord(session, "liveTasks", taskId);
     check(
       "L0c",
-      "IndexedDB 保留所选直播 Variant",
-      storedBefore?.variantUri === liveLowUri,
+      "IndexedDB 已提交暂停状态与所选直播 Variant",
+      storedBefore?.status === "paused" && storedBefore?.variantUri === liveLowUri,
       JSON.stringify({ storedBefore, liveLowUri, hits: { ...liveHits } })
     );
 
@@ -489,6 +539,7 @@ async function runLiveVariantRestart() {
     await session.context.close();
     session = await relaunch(userDataDir);
 
+    liveAfterRestart = true;
     popup = await openPopup(session.context, session.extensionId);
     const resumed = await control(popup, "RESUME_LIVE_RECORDING", taskId);
     check(
@@ -509,12 +560,19 @@ async function runLiveVariantRestart() {
     check(
       "L2",
       "继续后仍使用原来的低码率 Variant，且未改去高码率",
-      storedAfter?.variantUri === liveLowUri &&
+      after?.task?.id === taskId && storedAfter?.variantUri === liveLowUri &&
+        liveHits.master === hitsBefore.master &&
         liveHits.low > hitsBefore.low &&
         liveHits.high === hitsBefore.high,
       JSON.stringify({ after: after?.task, storedAfter, hits: { ...liveHits }, hitsBefore })
     );
 
+    if (COMMITTED) {
+      const evidence = await waitForCommitted(session, taskId, ["/seg.ts", "/next.ts"]);
+      check("L-no-refetch", "Live 落库新分片且未重抓已提交分片",
+        evidence.found && liveHits.next > hitsBefore.next && liveHits.committed === hitsBefore.committed,
+        JSON.stringify({ evidence, hits: liveHits, hitsBefore }));
+    }
     await shoot(popup, path.join(ARTIFACTS, "v033-h3-live-resume.png"));
   } catch (error) {
     check("L-error", "Live 重启用例未抛出异常", false, String(error?.stack ?? error));

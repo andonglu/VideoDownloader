@@ -13,6 +13,7 @@ import type { SerializedHlsLiveSegmentIndex } from "../services/hlsLiveSegments"
 import type {
   HlsExportState,
   HlsMergeState,
+  HlsOutputFormat,
   StoredHlsSegmentType,
 } from "./download";
 import type {
@@ -52,6 +53,7 @@ export interface StoredLiveTask {
   refreshes: number;
   retries: number;
   hasAudio: boolean;
+  outputFormat?: HlsOutputFormat;
   merge?: HlsMergeState;
   export?: HlsExportState;
   audioExport?: HlsExportState;
@@ -61,6 +63,10 @@ export interface StoredLiveTask {
   updatedAt: number;
 }
 
+/** 首次观察清单即已接管，不能用已写入的分片数量判断。 */
+export function hasLiveRecordingContext(record: StoredLiveTask): boolean {
+  return record.recording?.observations > 0;
+}
 
 /** 重启后仍看到「保存中」说明已发起但终态未知，交给原生下载对账 */
 function pendingExport(
@@ -94,7 +100,9 @@ export function liveTaskFromRecord(
     refreshes: record.refreshes,
     retries: record.retries,
     hasAudio: Boolean(record.audio),
-    merge: record.merge,
+    sourceFormat: record.video?.index?.records.some((item) => item.segment.map) ? "fmp4" : "ts",
+    outputFormat: record.outputFormat,
+    merge: record.merge?.status === "merging" ? undefined : record.merge,
     export: pendingExport(record.export),
     audioExport: pendingExport(record.audioExport),
     error: record.error,

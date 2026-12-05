@@ -87,6 +87,7 @@ export interface HlsFragmentPlan {
   init?: HlsFragment;
 
   /** 媒体分片，按播放顺序排列 */
+  hasTimelineBreaks?: boolean;
   segments: HlsFragment[];
 }
 
@@ -151,5 +152,8 @@ export function planHlsFragments(
       }
     : undefined;
 
-  return { init, segments };
+  const hasTimelineBreaks = playlist.segments.some((segment, index, all) =>
+    segment.gap || (index > 0 && segment.discontinuitySequence !== all[index - 1].discontinuitySequence)
+  );
+  return hasTimelineBreaks ? { init, segments, hasTimelineBreaks } : { init, segments };
 }

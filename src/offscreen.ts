@@ -53,6 +53,7 @@ import {
   deleteLiveTask,
   deleteTaskData,
   getLiveTask,
+  getTask,
   getSegments,
   listDashTasks,
   listLiveTasks,
@@ -89,6 +90,7 @@ import {
 import {
   mergeTaskProduct,
   mergeTaskSegments,
+  readVodTsParts,
   type HlsMergeResult,
 } from "./services/hlsMerger";
 import {
@@ -98,7 +100,9 @@ import {
 import {
   mergeLiveProduct,
   mergeLiveTrack,
+  readLiveTsParts,
 } from "./services/liveMerge";
+import { transmuxTsToMp4 } from "./services/tsTransmux";
 import {
   buildExportFilename,
   verifyMergedBlob,
@@ -114,6 +118,7 @@ import type {
   HlsDownloadTask,
   HlsExportState,
   HlsMergeState,
+  HlsOutputFormat,
   HlsStorageTask,
   StoredHlsSegment,
   StoredHlsSegmentType,
@@ -129,7 +134,7 @@ import type {
   StoredLiveTask,
   StoredLiveTrack,
 } from "./types/liveStorage";
-import { liveTaskFromRecord } from "./types/liveStorage";
+import { hasLiveRecordingContext, liveTaskFromRecord } from "./types/liveStorage";
 import {
   resolveSaveOutcome,
   type ExportSaveResponse,
@@ -819,6 +824,7 @@ async function writeSummary(
         }
       : undefined,
     merge: task?.merge,
+    outputFormat: task?.outputFormat,
     export: task?.export,
     audioExport: task?.audioExport,
     createdAt: task?.startedAt ?? now,
@@ -826,24 +832,6 @@ async function writeSummary(
   };
 
   await putTask(record);
-}
-
-/**
- * 把当前任务快照（含合并 / 导出状态）写回 IndexedDB。
- *
- * 合并与导出发生在下载完成之后，若只更新内存，重启后会丢失这些状态，
- * 导致卡片重新出现「合并」按钮、或已保存的任务再次自动导出。
- */
-async function persistRecord(runtime: TaskRuntime): Promise<void> {
-  const task = tasks.get(runtime.taskId);
-  if (!task) return;
-
-  await writeSummary(
-    runtime,
-    videoSummary(runtime),
-    audioSummary(runtime),
-    task.status
-  );
 }
 
 /** 汇总分片结果（含初始化段字节） */
@@ -1176,6 +1164,7 @@ async function execute(runtime: TaskRuntime): Promise<void> {
 
     update(runtime.taskId, {
       status: finalStatus,
+      sourceFormat: runtime.plan.init ? "fmp4" : "ts",
       completed: video.summary.completed,
       failed: video.summary.failed,
       bytes: video.summary.bytes,
@@ -1464,13 +1453,10 @@ async function restoreTasks(): Promise<void> {
 
       // 对账结果落库，避免下次重启重复查询；失败只告警
       if (needsReconcile) {
-        const runtime = runtimes.get(record.taskId);
-
-        if (runtime) {
-          void persistRecord(runtime).catch((error) => {
-            console.warn("导出对账结果持久化失败：", error);
-          });
-        }
+        await persistHlsExportPatch(record.taskId, {
+          export: snapshot.export,
+          audioExport: snapshot.audioExport,
+        }).catch((error) => console.warn("导出对账结果持久化失败：", error));
       }
     }
   })().finally(() => {
@@ -1719,16 +1705,10 @@ async function mergeTaskCore(taskId: string): Promise<{
       },
     });
 
-    // 合并成功状态落库，供重启后展示并避免重复导出。
     // 先落库再触发导出，避免两次写入乱序覆盖。
-    const runtime = runtimes.get(taskId);
-    if (runtime) {
-      try {
-        await persistRecord(runtime);
-      } catch (error) {
-        console.warn("合并状态持久化失败：", error);
-      }
-    }
+    await persistHlsExportPatch(taskId, { merge: tasks.get(taskId)?.merge }).catch((error) => {
+      console.warn("合并状态持久化失败：", error);
+    });
 
     return { ok: true };
   } catch (error) {
@@ -1742,25 +1722,49 @@ async function mergeTaskCore(taskId: string): Promise<{
       },
     });
 
-    // 合并失败同样落库，但已落库的分片保持原样，可重试
-    const runtime = runtimes.get(taskId);
-    if (runtime) {
-      try {
-        await persistRecord(runtime);
-      } catch (persistError) {
-        console.warn("合并状态持久化失败：", persistError);
-      }
-    }
+    // 已落库的分片保持原样，可重试。
+    await persistHlsExportPatch(taskId, { merge: tasks.get(taskId)?.merge }).catch((error) => {
+      console.warn("合并状态持久化失败：", error);
+    });
 
     return { ok: false, error: message };
   }
 }
 
-async function mergeTask(taskId: string): Promise<{
+function exportHasAttempt(state: HlsExportState | undefined): boolean {
+  return !!state && (state.status !== "failed" || !!state.filename || state.startedAt !== undefined);
+}
+
+function exportIsLocked(state: HlsExportState | undefined): boolean {
+  return state?.status === "saved" || state?.status === "saving" || state?.status === "unknown";
+}
+
+function attemptFilename(filename: string, outputFormat: HlsOutputFormat | undefined): string {
+  return outputFormat ? filename.replace(/(\.[^.]+)$/, `-${crypto.randomUUID()}$1`) : filename;
+}
+
+async function mergeTask(taskId: string, requested?: HlsOutputFormat): Promise<{
   ok: boolean;
   error?: string;
 }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const task = tasks.get(taskId);
+    if (!task || task.status !== "completed") return { ok: false, error: "任务尚未下载完成，无法合并" };
+    if (exportIsLocked(task.export) || exportIsLocked(task.audioExport)) {
+      return { ok: false, error: "任务已有保存记录，请先确认保存结果" };
+    }
+    if (requested !== undefined) {
+      if (requested !== "original" && requested !== "mp4") return { ok: false, error: "不支持的输出格式" };
+      if ((exportHasAttempt(task.export) || exportHasAttempt(task.audioExport)) && requested !== (task.outputFormat ?? "original")) {
+        return { ok: false, error: "保存已发起，不能更改输出格式" };
+      }
+      try {
+        await persistHlsExportPatch(taskId, { outputFormat: requested });
+        update(taskId, { outputFormat: requested });
+      } catch (error) {
+        return { ok: false, error: errorText(error) };
+      }
+    }
     const result = await mergeTaskCore(taskId);
     if (!result.ok) {
       return result;
@@ -1773,25 +1777,26 @@ async function mergeTask(taskId: string): Promise<{
   });
 }
 
+async function persistHlsExportPatch(taskId: string, patch: Partial<HlsStorageTask>): Promise<void> {
+  const record = await getTask(taskId);
+  if (!record) throw new Error("任务数据不存在，无法保存");
+  await putTask({ ...record, ...patch, updatedAt: Date.now() });
+}
+
 /** 更新某个轨道的导出状态（视频用 export，音轨用 audioExport） */
-function setExportState(
+async function setExportState(
   taskId: string,
   kind: HlsExportKind,
   state: HlsExportState
 ): Promise<void> {
-  update(
-    taskId,
-    kind === "audio"
-      ? { audioExport: state }
-      : { export: state }
-  );
-
-  const runtime = runtimes.get(taskId);
-  if (!runtime) return Promise.resolve();
-
-  // 「保存中」也要落库：保存可能恰好在此刻中断，重启后需要用这条意图
-  // 对账原生下载记录，而不是直接判失败重试。
-  return persistRecord(runtime).catch((error) => {
+  const patch = kind === "audio" ? { audioExport: state } : { export: state };
+  if (state.status === "saving") {
+    await persistHlsExportPatch(taskId, patch);
+    update(taskId, patch);
+    return;
+  }
+  update(taskId, patch);
+  await persistHlsExportPatch(taskId, patch).catch((error) => {
     console.warn("导出状态持久化失败：", error);
   });
 }
@@ -1802,6 +1807,25 @@ function setExportState(
  * 视频轨在有独立音轨且两者都是 fMP4 时会复用为单个 MP4，
  * 因此导出只需处理这一个产物。
  */
+async function convertTsProduct(taskId: string, parts: AsyncIterable<Blob>): Promise<HlsMergeResult> {
+  let segmentCount = 0;
+  async function* countParts() {
+    for await (const part of parts) {
+      segmentCount++;
+      yield part;
+    }
+  }
+  const blob = await transmuxTsToMp4(countParts());
+  return { taskId, blob, bytes: blob.size, segmentCount, format: "fmp4", mimeType: blob.type, hasInit: true, remuxed: true };
+}
+
+async function mergedVideoProduct(taskId: string): Promise<HlsMergeResult> {
+  if (tasks.get(taskId)?.outputFormat !== "mp4") return mergeTaskProduct(taskId);
+  const stored = await getTask(taskId);
+  if (!stored) throw new Error("找不到任务分片");
+  return convertTsProduct(taskId, readVodTsParts(taskId, stored));
+}
+
 async function mergedProduct(
   taskId: string,
   kind: HlsExportKind
@@ -1814,7 +1838,7 @@ async function mergedProduct(
   const product =
     kind === "audio"
       ? await mergeTaskSegments(taskId, "audio")
-      : await mergeTaskProduct(taskId);
+      : await mergedVideoProduct(taskId);
 
   cache.set(taskId, product);
 
@@ -1836,14 +1860,17 @@ async function exportTrack(
   kind: HlsExportKind
 ): Promise<string | undefined> {
   let product: HlsMergeResult;
+  const previous = kind === "audio" ? task.audioExport : task.export;
+  const priorAttempt = { filename: previous?.filename, startedAt: previous?.startedAt };
 
   try {
     product = await mergedProduct(taskId, kind);
   } catch (error) {
     const message = errorText(error);
 
-    void setExportState(taskId, kind, {
+    await setExportState(taskId, kind, {
       status: "failed",
+      ...priorAttempt,
       error: message,
       updatedAt: Date.now(),
     });
@@ -1851,39 +1878,20 @@ async function exportTrack(
     return message;
   }
 
-  const filename = buildExportFilename(
-    task.sourceUrl,
-    product.format,
-    taskId,
-    kind
-  );
-
+  const filename = attemptFilename(buildExportFilename(
+    task.sourceUrl, product.format, taskId, kind
+  ), task.outputFormat);
   const startedAt = Date.now();
-
-  // 先落库保存意图再发起原生保存：若进程在保存期间退出，
-  // 重启后据此对账，既不会误报成功，也不会重复保存。
-  await setExportState(taskId, kind, {
-    status: "saving",
-    filename,
-    startedAt,
-    updatedAt: startedAt,
-  });
-
   let dispatched = false;
 
   try {
-    // 先校验再落盘，避免把残缺容器写进下载目录
-    const integrity = await verifyMergedBlob(
-      product.blob,
-      product.format
-    );
-
+    const integrity = await verifyMergedBlob(product.blob, product.format);
     const objectUrl = URL.createObjectURL(product.blob);
-
     let response: ExportSaveResponse | undefined;
 
     try {
-      // 发送后原生下载可能已经生效，回执丢失时只能算「待确认」
+      // 保存意图必须落库，失败时不交给原生下载。
+      await setExportState(taskId, kind, { status: "saving", filename, startedAt, updatedAt: startedAt });
       dispatched = true;
 
       response = (await chrome.runtime.sendMessage({
@@ -1897,12 +1905,13 @@ async function exportTrack(
       URL.revokeObjectURL(objectUrl);
     }
 
-    const outcome = resolveSaveOutcome(response);
+    const outcome = resolveSaveOutcome(response ?? { pending: true, error: "未收到原生保存回执，请确认保存结果" });
 
     if (outcome.status === "failed") {
-      void setExportState(taskId, kind, {
+      await setExportState(taskId, kind, {
         status: "failed",
         filename,
+        startedAt,
         error: outcome.error,
         updatedAt: Date.now(),
       });
@@ -1911,7 +1920,7 @@ async function exportTrack(
     }
 
     if (outcome.status === "unknown") {
-      void setExportState(taskId, kind, {
+      await setExportState(taskId, kind, {
         status: "unknown",
         filename,
         startedAt,
@@ -1922,7 +1931,7 @@ async function exportTrack(
       return outcome.error;
     }
 
-    void setExportState(taskId, kind, {
+    await setExportState(taskId, kind, {
       status: "saved",
       // 记录应用声明的相对路径（不含下载目录），而非背景返回的绝对路径
       filename,
@@ -1937,16 +1946,30 @@ async function exportTrack(
 
     // 已发起保存后的异常：下载可能已经生效，标记待确认交给对账，
     // 不能直接判失败，否则显式重试会多出一个文件。
-    void setExportState(taskId, kind, {
+    await setExportState(taskId, kind, {
       status: dispatched ? "unknown" : "failed",
-      filename,
-      startedAt,
+      ...(dispatched ? { filename, startedAt } : priorAttempt),
       error: message,
       updatedAt: Date.now(),
     });
 
     return message;
   }
+}
+
+async function exportTrackIfReady(
+  taskId: string,
+  state: HlsExportState | undefined,
+  persist: (next: HlsExportState) => Promise<void>,
+  save: () => Promise<string | undefined>
+): Promise<string | undefined> {
+  if (state?.status === "saving") return "正在保存，请稍候";
+  if (state?.status === "unknown") {
+    const reconciled = await reconcileExportState(state, taskId);
+    if (reconciled && reconciled !== state) await persist(reconciled);
+    return reconciled?.status === "saved" ? undefined : (reconciled?.error ?? "保存结果待确认");
+  }
+  return state?.status === "saved" ? undefined : save();
 }
 
 /**
@@ -1963,16 +1986,22 @@ async function exportTaskCore(taskId: string): Promise<{
     return { ok: false, error: "任务不存在" };
   }
 
+  if (task.status !== "completed") return { ok: false, error: "任务尚未下载完成" };
   const errors: string[] = [];
+  const save = (kind: HlsExportKind) => exportTrackIfReady(
+    taskId, kind === "video" ? task.export : task.audioExport,
+    (state) => setExportState(taskId, kind, state),
+    () => exportTrack(taskId, task, kind)
+  );
 
-  const videoError = await exportTrack(taskId, task, "video");
+  const videoError = await save("video");
   if (videoError) errors.push(videoError);
 
   // 音视频已复用为单个 MP4 时，音轨不再单独导出
-  const remuxed = merged.get(taskId)?.remuxed === true;
+  const remuxed = (merged.get(taskId)?.remuxed ?? task.merge?.remuxed) === true;
 
   if (task.audio && !remuxed) {
-    const audioError = await exportTrack(taskId, task, "audio");
+    const audioError = await save("audio");
     if (audioError) errors.push(audioError);
   }
 
@@ -3001,6 +3030,7 @@ function liveTaskRecord(
     retries: task.retries,
     hasAudio: task.hasAudio,
     merge: task.merge,
+    outputFormat: task.outputFormat,
     export: task.export,
     audioExport: task.audioExport,
     error: task.error,
@@ -3340,6 +3370,7 @@ async function refreshLive(
   if (stopped) {
     const task = liveTasks.get(runtime.taskId)!;
     const next = { ...task, ...progress, updatedAt: Date.now() };
+    next.sourceFormat = liveTaskFromRecord(liveTaskRecord(runtime, task)).sourceFormat;
     await persistLiveTask(runtime, next);
     if (alive()) {
       liveTasks.set(runtime.taskId, next);
@@ -3374,10 +3405,6 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
 
       await liveSleep(refreshMs, runtime.controller.signal);
     }
-
-    if (!alive()) return;
-
-    void mergeLiveTask(runtime.taskId);
   } catch (error) {
     if (!alive()) return;
 
@@ -3735,11 +3762,9 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
       liveRuntimes.delete(taskId);
       liveStarting.delete(taskId);
       liveStopping.delete(taskId);
+      next.sourceFormat = liveTaskFromRecord(record).sourceFormat;
       liveTasks.set(taskId, next);
       broadcastLive(next);
-      if (next.segments > 0) {
-        void mergeLiveTask(taskId).catch((error) => console.warn("直播自动合并失败：", error));
-      }
       return { ok: true };
     } catch (error) {
       const message = `停止状态持久化失败，请重试停止：${errorText(error)}`;
@@ -3815,9 +3840,15 @@ function restoreLiveTasks(): Promise<void> {
     const records = await listLiveTasks();
 
     for (const record of records) {
-      if (liveTasks.has(record.taskId)) continue;
+      const existing = liveTasks.get(record.taskId);
+      const canRestore = () => !liveTasks.has(record.taskId) || (
+        liveTasks.get(record.taskId) === existing && existing?.status === "queued" &&
+        record.status === "paused" && !liveRuntimes.has(record.taskId)
+      );
+      if (!canRestore()) continue;
 
-      if (record.status === "queued" || record.status === "stopped" || record.status === "failed") {
+      if (record.status === "queued" || record.status === "stopped" || record.status === "failed" ||
+          (record.status === "paused" && !hasLiveRecordingContext(record))) {
         const snapshot = liveTaskFromRecord(record);
 
         // 上次保存结果未确认：先用原生下载记录对账
@@ -3854,8 +3885,8 @@ function restoreLiveTasks(): Promise<void> {
         ? await restoreLiveTrack(record.audio, record.taskId)
         : undefined;
 
-      // 新任务可能在读分片期间已被接纳，不覆盖它的实时状态。
-      if (liveTasks.has(record.taskId)) continue;
+      // 读分片期间不覆盖新状态。
+      if (!canRestore()) continue;
 
       const state: HlsRecordingState = {
         ...restoreRecordingState(record.recording),
@@ -3903,7 +3934,7 @@ async function updateStoredLiveTask(
   patch: Partial<StoredLiveTask>
 ): Promise<void> {
   const stored = await getLiveTask(taskId);
-  if (!stored) return;
+  if (!stored) throw new Error("直播任务数据不存在，无法保存");
 
   await putLiveTask({
     ...stored,
@@ -3912,32 +3943,26 @@ async function updateStoredLiveTask(
   });
 }
 
-function setLiveMergeState(
-  taskId: string,
-  state: HlsMergeState
-): void {
+async function setLiveMergeState(taskId: string, state: HlsMergeState): Promise<void> {
   updateLive(taskId, { merge: state });
-  void updateStoredLiveTask(taskId, { merge: state }).catch(
-    (error) => {
-      console.warn("直播合并状态持久化失败：", error);
-    }
-  );
+  await updateStoredLiveTask(taskId, { merge: state }).catch((error) => {
+    console.warn("直播合并状态持久化失败：", error);
+  });
 }
 
-function setLiveExportState(
+async function setLiveExportState(
   taskId: string,
   kind: "video" | "audio",
   state: HlsExportState
 ): Promise<void> {
-  const patch =
-    kind === "audio"
-      ? { audioExport: state }
-      : { export: state };
-
+  const patch = kind === "audio" ? { audioExport: state } : { export: state };
+  if (state.status === "saving") {
+    await updateStoredLiveTask(taskId, patch);
+    updateLive(taskId, patch);
+    return;
+  }
   updateLive(taskId, patch);
-
-  // 返回持久化 Promise，调用方可在发起原生保存前等待「保存意图」落库
-  return updateStoredLiveTask(taskId, patch).catch((error) => {
+  await updateStoredLiveTask(taskId, patch).catch((error) => {
     console.warn("直播导出状态持久化失败：", error);
   });
 }
@@ -3959,7 +3984,7 @@ async function mergeLiveTaskCore(
     };
   }
 
-  setLiveMergeState(taskId, {
+  await setLiveMergeState(taskId, {
     status: "merging",
     updatedAt: Date.now(),
   });
@@ -3968,15 +3993,11 @@ async function mergeLiveTaskCore(
   liveMergedAudio.delete(taskId);
 
   try {
-    const product = await mergeLiveProduct(
-      taskId,
-      stored.video,
-      stored.audio
-    );
+    const product = await mergedLiveVideoProduct(taskId, stored);
 
     liveMerged.set(taskId, product);
 
-    setLiveMergeState(taskId, {
+    await setLiveMergeState(taskId, {
       status: "merged",
       format: product.format,
       remuxed: product.remuxed,
@@ -3989,7 +4010,7 @@ async function mergeLiveTaskCore(
   } catch (error) {
     const message = errorText(error);
 
-    setLiveMergeState(taskId, {
+    await setLiveMergeState(taskId, {
       status: "failed",
       error: message,
       updatedAt: Date.now(),
@@ -4000,9 +4021,27 @@ async function mergeLiveTaskCore(
 }
 
 async function mergeLiveTask(
-  taskId: string
+  taskId: string,
+  requested?: HlsOutputFormat
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const task = liveTasks.get(taskId);
+    if (!task || task.status !== "stopped") return { ok: false, error: "请先停止录制再保存" };
+    if (exportIsLocked(task.export) || exportIsLocked(task.audioExport)) {
+      return { ok: false, error: "任务已有保存记录，请先确认保存结果" };
+    }
+    if (requested !== undefined) {
+      if (requested !== "original" && requested !== "mp4") return { ok: false, error: "不支持的输出格式" };
+      if ((exportHasAttempt(task.export) || exportHasAttempt(task.audioExport)) && requested !== (task.outputFormat ?? "original")) {
+        return { ok: false, error: "保存已发起，不能更改输出格式" };
+      }
+      try {
+        await updateStoredLiveTask(taskId, { outputFormat: requested });
+        updateLive(taskId, { outputFormat: requested });
+      } catch (error) {
+        return { ok: false, error: errorText(error) };
+      }
+    }
     const result = await mergeLiveTaskCore(taskId);
     if (!result.ok) {
       return result;
@@ -4013,6 +4052,12 @@ async function mergeLiveTask(
     }
     return { ok: true };
   });
+}
+
+async function mergedLiveVideoProduct(taskId: string, stored: StoredLiveTask): Promise<HlsMergeResult> {
+  return liveTasks.get(taskId)?.outputFormat === "mp4"
+    ? convertTsProduct(taskId, readLiveTsParts(taskId, stored.video, stored.audio))
+    : mergeLiveProduct(taskId, stored.video, stored.audio);
 }
 
 async function liveMergedProduct(
@@ -4027,11 +4072,7 @@ async function liveMergedProduct(
   const product =
     kind === "audio"
       ? await mergeLiveTrack(taskId, stored.audio as StoredLiveTrack)
-      : await mergeLiveProduct(
-          taskId,
-          stored.video,
-          stored.audio
-        );
+      : await mergedLiveVideoProduct(taskId, stored);
 
   cache.set(taskId, product);
 
@@ -4045,48 +4086,35 @@ async function exportLiveTrack(
   kind: "video" | "audio"
 ): Promise<string | undefined> {
   let product: HlsMergeResult;
+  const previous = kind === "audio" ? task.audioExport : task.export;
+  const priorAttempt = { filename: previous?.filename, startedAt: previous?.startedAt };
 
   try {
     product = await liveMergedProduct(taskId, kind, stored);
   } catch (error) {
     const message = errorText(error);
-    void setLiveExportState(taskId, kind, {
+    await setLiveExportState(taskId, kind, {
       status: "failed",
+      ...priorAttempt,
       error: message,
       updatedAt: Date.now(),
     });
     return message;
   }
 
-  const filename = buildExportFilename(
-    task.sourceUrl,
-    product.format,
-    taskId,
-    kind
-  );
-
+  const filename = attemptFilename(buildExportFilename(
+    task.sourceUrl, product.format, taskId, kind
+  ), task.outputFormat);
   const startedAt = Date.now();
-
-  // 先落库保存意图再发起原生保存，供重启后对账
-  await setLiveExportState(taskId, kind, {
-    status: "saving",
-    filename,
-    startedAt,
-    updatedAt: startedAt,
-  });
-
   let dispatched = false;
 
   try {
-    const integrity = await verifyMergedBlob(
-      product.blob,
-      product.format
-    );
+    const integrity = await verifyMergedBlob(product.blob, product.format);
     const objectUrl = URL.createObjectURL(product.blob);
-
     let response: ExportSaveResponse | undefined;
 
     try {
+      await setLiveExportState(taskId, kind, { status: "saving", filename, startedAt, updatedAt: startedAt });
       dispatched = true;
 
       response = (await chrome.runtime.sendMessage({
@@ -4100,12 +4128,13 @@ async function exportLiveTrack(
       URL.revokeObjectURL(objectUrl);
     }
 
-    const outcome = resolveSaveOutcome(response);
+    const outcome = resolveSaveOutcome(response ?? { pending: true, error: "未收到原生保存回执，请确认保存结果" });
 
     if (outcome.status === "failed") {
-      void setLiveExportState(taskId, kind, {
+      await setLiveExportState(taskId, kind, {
         status: "failed",
         filename,
+        startedAt,
         error: outcome.error,
         updatedAt: Date.now(),
       });
@@ -4114,7 +4143,7 @@ async function exportLiveTrack(
     }
 
     if (outcome.status === "unknown") {
-      void setLiveExportState(taskId, kind, {
+      await setLiveExportState(taskId, kind, {
         status: "unknown",
         filename,
         startedAt,
@@ -4125,7 +4154,7 @@ async function exportLiveTrack(
       return outcome.error;
     }
 
-    void setLiveExportState(taskId, kind, {
+    await setLiveExportState(taskId, kind, {
       status: "saved",
       filename,
       bytes: product.bytes,
@@ -4138,10 +4167,9 @@ async function exportLiveTrack(
     const message = errorText(error);
 
     // 已发起保存后的异常：下载可能已经生效，交给对账判定
-    void setLiveExportState(taskId, kind, {
+    await setLiveExportState(taskId, kind, {
       status: dispatched ? "unknown" : "failed",
-      filename,
-      startedAt,
+      ...(dispatched ? { filename, startedAt } : priorAttempt),
       error: message,
       updatedAt: Date.now(),
     });
@@ -4159,22 +4187,18 @@ async function exportLiveTaskCore(
     return { ok: false, error: "任务不存在" };
   }
 
+  if (task.status !== "stopped") return { ok: false, error: "请先停止录制再保存" };
   const errors: string[] = [];
-  const videoError = await exportLiveTrack(
-    taskId,
-    task,
-    stored,
-    "video"
+  const save = (kind: HlsExportKind) => exportTrackIfReady(
+    taskId, kind === "video" ? task.export : task.audioExport,
+    (state) => setLiveExportState(taskId, kind, state),
+    () => exportLiveTrack(taskId, task, stored, kind)
   );
+  const videoError = await save("video");
   if (videoError) errors.push(videoError);
 
-  if (stored.audio && liveMerged.get(taskId)?.remuxed !== true) {
-    const audioError = await exportLiveTrack(
-      taskId,
-      task,
-      stored,
-      "audio"
-    );
+  if (stored.audio && (liveMerged.get(taskId)?.remuxed ?? task.merge?.remuxed) !== true) {
+    const audioError = await save("audio");
     if (audioError) errors.push(audioError);
   }
 
@@ -4380,7 +4404,12 @@ function restoreDashTasks(): Promise<void> {
     const keepIds = new Set(records.map((record) => record.taskId));
 
     for (const record of records) {
-      if (dashTasks.has(record.taskId)) continue;
+      const existing = dashTasks.get(record.taskId);
+      // 排队期间的暂停由 Background 直接落库，Offscreen 可能还缓存着 queued。
+      const canRestore = () => dashTasks.get(record.taskId) === existing && (
+        !existing || (existing.status === "queued" && record.status === "paused" && !dashRuntimes.has(record.taskId))
+      );
+      if (!canRestore()) continue;
 
       const task = dashTaskFromRecord(record);
       const active =
@@ -4391,6 +4420,7 @@ function restoreDashTasks(): Promise<void> {
 
       if (needsReconcile) {
         task.export = await reconcileExportState(task.export, task.id);
+        if (!canRestore()) continue;
       }
 
       if (active) {
@@ -4708,14 +4738,14 @@ chrome.runtime.onMessage.addListener(
 
     if (message?.type === "OFFSCREEN_START_LIVE") {
       const payload = message as StartLiveMessage;
-      const status = liveTasks.get(payload.taskId)?.status;
-      if (liveStopping.has(payload.taskId) || liveRuntimes.has(payload.taskId) || status === "starting" || status === "observing" || status === "recording") {
-        sendResponse({ ok: false, error: "录制已启动，请勿重复派发" });
-      } else {
+      return runAfterRestore(sendResponse, restoreLiveTasks, "直播任务恢复失败", () => {
+        const status = liveTasks.get(payload.taskId)?.status;
+        if (liveStopping.has(payload.taskId) || liveRuntimes.has(payload.taskId) || status === "starting" || status === "observing" || status === "recording") {
+          return { ok: false, error: "录制已启动，请勿重复派发" };
+        }
         void startLiveTask(payload);
-        sendResponse({ ok: true });
-      }
-      return false;
+        return { ok: true };
+      }, payload.taskId);
     }
 
     if (message?.type === "OFFSCREEN_STOP_LIVE") {
@@ -4728,7 +4758,7 @@ chrome.runtime.onMessage.addListener(
       void restoreLiveTasks()
         .catch(() => {})
         .then(() =>
-          mergeLiveTask(String(message.taskId))
+          mergeLiveTask(String(message.taskId), message.outputFormat)
         )
         .then(sendResponse);
 
@@ -4856,7 +4886,7 @@ chrome.runtime.onMessage.addListener(
       // 合并需要读取全部分片，异步完成后回报结果
       void restoreTasks()
         .catch(() => {})
-        .then(() => mergeTask(String(message.taskId)))
+        .then(() => mergeTask(String(message.taskId), message.outputFormat))
         .then(sendResponse);
 
       return true;

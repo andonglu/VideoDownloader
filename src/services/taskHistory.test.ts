@@ -210,13 +210,11 @@ describe("canDeleteUnifiedTask", () => {
 describe("canReexportUnifiedTask", () => {
   const merged = { status: "merged" as const, updatedAt: 3 };
 
-  it("已合并且未在保存中的任务可重新导出", () => {
+  it("HLS 已保存不重复导出，保存失败或待确认仍可处理", () => {
     expect(
       canReexportUnifiedTask(hls({ merge: merged, export: { status: "saved", updatedAt: 4 } }))
-    ).toBe(true);
-    expect(reexportActionLabel(hls({ merge: merged, export: { status: "saved", updatedAt: 4 } }))).toBe(
-      "重新导出"
-    );
+    ).toBe(false);
+    expect(reexportActionLabel(hls({ merge: merged, export: { status: "saved", updatedAt: 4 } }))).toBeNull();
     expect(
       reexportActionLabel(hls({ merge: merged, export: { status: "failed", updatedAt: 4 } }))
     ).toBe("重试保存");

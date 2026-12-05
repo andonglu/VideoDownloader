@@ -10,6 +10,8 @@ import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { DashDownloadTask } from "./types/dash";
+import { recordFromDashTask } from "./types/dashStorage";
+import { queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import type {
   HlsDownloadTask,
   StoredHlsSegment,
@@ -508,7 +510,41 @@ afterEach(async () => {
   await closeHlsStorage();
 });
 
-describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
+describe("Offscreen 派发 ACK 与冷恢复", () => {
+  it.each(["cold", "queued-cache"] as const)("DASH 暂停 %s 恢复原 Representation，跳过已保存分片", async (scenario) => {
+    const taskId = `dash-resume-${scenario}`;
+    const sourceUrl = `${BASE}/dash/manifest.mpd`;
+    const record = recordFromDashTask({
+      id: taskId, tabId: 5, sourceUrl, status: "paused", videoRepresentationId: "v",
+      video: { total: 0, completed: 0, bytes: 0, failed: 0 },
+      retries: 0, startedAt: 1, updatedAt: 2,
+    });
+    if (scenario === "queued-cache") {
+      await hlsStorage.putDashTask({ ...record, status: "queued", videoRepresentationId: "default" });
+      await send({ type: "OFFSCREEN_GET_DASH_TASKS" });
+      const snapshot = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
+      expect(snapshot.dash.find(({ id }) => id === taskId)?.status).toBe("queued");
+    }
+    await hlsStorage.putDashTask(record);
+    await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/dash/seg-0.m4s`)]);
+    const mpd = MINI_MPD
+      .replace("</SegmentList>", '<SegmentURL media="seg-1.m4s"/></SegmentList>')
+      .replace("</AdaptationSet>", `<Representation id="default" bandwidth="5000">
+        <SegmentList timescale="1000" duration="1000"><Initialization sourceURL="default-init.mp4"/>
+        <SegmentURL media="default-0.m4s"/></SegmentList></Representation></AdaptationSet>`);
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === sourceUrl) return new Response(mpd);
+      return new Response(url.endsWith(".mp4") ? initSegment("v") : mediaSegment(url));
+    });
+
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.status === "completed");
+    expect(lastDash(taskId)).toMatchObject({ videoRepresentationId: "v", video: { completed: 2 } });
+    expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([
+      sourceUrl, `${BASE}/dash/init.mp4`, `${BASE}/dash/seg-1.m4s`,
+    ]);
+  });
   it("DASH 网络失败后显式继续沿用原任务和已保存分片", async () => {
     const taskId = "dash-network-retry";
     let offline = true;
@@ -618,6 +654,39 @@ describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
     }
   });
 
+  it("Live 暂停占位的 START 在恢复期间独立登记 pending，并沿用显式 Variant", async () => {
+    const taskId = "live-paused-placeholder";
+    const sourceUrl = `${BASE}/master.m3u8`;
+    const variantUri = `${BASE}/selected.m3u8`;
+    await putLiveTask(queuedLiveStorageTask({ taskId, tabId: 5, sourceUrl, variantUri, startedAt: 1, status: "paused" }));
+    const restore = gate();
+    const list = hlsStorage.listLiveTasks;
+    vi.spyOn(hlsStorage, "listLiveTasks").mockImplementationOnce(async () => {
+      await restore.wait;
+      return list();
+    });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === sourceUrl) {
+        return new Response(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\n${variantUri}\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\ndefault.m3u8\n`);
+      }
+      return new Response(null, { status: 404 });
+    });
+    const start = send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl, variantUri });
+    try {
+      expect(await pendingDispatchIds()).toEqual([taskId]);
+      expect(fetch).not.toHaveBeenCalled();
+      expect((await getLiveTask(taskId))?.status).toBe("paused");
+      restore.open();
+      expect(await start).toEqual({ ok: true });
+      expect(await pendingDispatchIds()).not.toContain(taskId);
+      await waitUntil(() => lastLive(taskId)?.status === "failed");
+      expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([sourceUrl, variantUri]);
+    } finally {
+      restore.open();
+      await start;
+    }
+  });
+
   it("冷恢复的零分片直播不自行抓取；resume 等待恢复并沿用所选清单和未落库索引", async () => {
     await seedLive("cold-live-base");
     const base = (await getLiveTask("cold-live-base"))!;
@@ -627,16 +696,16 @@ describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
       taskId,
       sourceUrl: `${BASE}/master.m3u8`,
       variantUri: "live.m3u8",
-      status: "observing",
+      status: "paused",
       kind: "undetermined",
-      recording: { ...createRecordingState(), phase: "observing" },
+      recording: { ...createRecordingState(), phase: "paused", observations: 1 },
       video: { ...base.video, segments: 0, bytes: 0 },
       segments: 0,
       bytes: 0,
       stopReason: undefined,
     };
     const dormantId = "cold-live-dormant";
-    await putLiveTask({ ...record, taskId: dormantId });
+    await putLiveTask({ ...record, taskId: dormantId, status: "observing" });
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       if (String(input) === base.playlistUrl) {
         return new Response("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:1,\nlive-seg-2.ts\n");
@@ -659,21 +728,26 @@ describe("Offscreen 派发 ACK 与 Live 冷恢复", () => {
       return list();
     });
     try {
-      const hydration = send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+      // 首条业务命令就是继续；错误或迟到的 START 也必须等待同一恢复屏障。
       let settled = false;
       const resume = send({ type: "OFFSCREEN_RESUME_LIVE", taskId }).then((result) => {
         settled = true;
         return result;
       });
-      await Promise.resolve();
+      const duplicate = send({
+        type: "OFFSCREEN_START_LIVE", taskId, tabId: 5,
+        sourceUrl: record.sourceUrl, variantUri: "wrong.m3u8",
+      });
       const before = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
+      expect(await pendingDispatchIds()).toContain(taskId);
       expect(before.live.some(({ id }) => id === taskId)).toBe(false);
       expect(settled).toBe(false);
       expect(fetch).not.toHaveBeenCalled();
-      expect((await getLiveTask(taskId))?.status).toBe("observing");
+      expect((await getLiveTask(taskId))?.status).toBe("paused");
       release();
-      await hydration;
       expect(await resume).toEqual({ ok: true });
+      expect(await duplicate).toMatchObject({ ok: false, error: expect.stringContaining("重复派发") });
+      expect(await pendingDispatchIds()).not.toContain(taskId);
       const after = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Snapshot;
       expect(after.live.find(({ id }) => id === taskId)?.status).toMatch(/^(observing|recording)$/);
       await waitUntil(() => lastLive(taskId)?.segments === 3);
@@ -755,10 +829,38 @@ describe("Offscreen 直播停止提交屏障", () => {
       expect(await hlsStorage.getSegments(taskId)).toHaveLength(1);
       expect(lastLive(taskId)).toMatchObject({ status: "stopped", segments: 1 });
       expect(fetch).toHaveBeenCalledTimes(requests);
+      await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+      expect((await getLiveTask(taskId))?.export).toBeUndefined();
+      expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toEqual([]);
+      expect(await send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" })).toEqual({ ok: true });
       await waitUntil(() => lastLive(taskId)?.export?.status === "saved");
     } finally {
       writeRelease.open();
       stopRelease.open();
+      await stopLive(taskId);
+    }
+  });
+
+  it("直播清单自然结束只提交终态，显式选择原格式后才保存", async () => {
+    const taskId = "live-ended-await-format";
+    let ended = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (!String(url).endsWith(".m3u8")) return new Response(tsBytes(SEGMENT_BYTES));
+      const body = playlist.replace("TARGETDURATION:10", "TARGETDURATION:1");
+      return new Response(ended ? `${body}#EXT-X-ENDLIST\n` : body);
+    });
+    try {
+      expect(await startLive(taskId)).toEqual({ ok: true });
+      await waitUntil(() => lastLive(taskId)?.segments === 2);
+      ended = true;
+      await waitUntil(() => lastLive(taskId)?.status === "stopped");
+      expect(await getLiveTask(taskId)).toMatchObject({ status: "stopped", segments: 2 });
+      expect((await getLiveTask(taskId))?.export).toBeUndefined();
+      expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toEqual([]);
+      expect(await send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" })).toEqual({ ok: true });
+      expect(lastLive(taskId)).toMatchObject({ outputFormat: "original", export: { status: "saved" } });
+      expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toHaveLength(1);
+    } finally {
       await stopLive(taskId);
     }
   });
@@ -1102,8 +1204,8 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     env.gates.exportDelayMs = 80;
 
     const [first, second] = await Promise.all([
-      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId }),
-      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId }),
+      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" }),
+      send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" }),
     ]);
 
     const results = [first, second] as { ok?: boolean; error?: string }[];
@@ -1113,6 +1215,47 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     );
     expect(ok).toHaveLength(1);
     expect(rejected).toHaveLength(1);
+  });
+
+  it.each(["hls", "live"] as const)("%s 保存意图写入失败时不派发，保留分片与已选格式供重试", async (kind) => {
+    const taskId = `${kind}-save-intent-write-failure`;
+    if (kind === "hls") await seedHls(taskId);
+    else await seedLive(taskId);
+    const putHls = hlsStorage.putTask;
+    const putLive = hlsStorage.putLiveTask;
+    const checkIntent = (record: Parameters<typeof putTask>[0] | StoredLiveTask) => {
+      if (record.taskId === taskId && record.export?.status === "saving") {
+        throw new Error("save intent write failed");
+      }
+    };
+    const writer = kind === "hls"
+      ? vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+          checkIntent(record);
+          await putHls(record);
+        })
+      : vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async (record) => {
+          checkIntent(record);
+          await putLive(record);
+        });
+    const request = {
+      type: kind === "hls" ? "OFFSCREEN_MERGE_TASK" : "OFFSCREEN_MERGE_LIVE_TASK",
+      taskId,
+      outputFormat: "original",
+    };
+    const read = () => kind === "hls" ? getTask(taskId) : getLiveTask(taskId);
+    const dispatches = () => env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB");
+    const segments = await hlsStorage.getSegments(taskId);
+    expect(segments.length).toBeGreaterThan(0);
+    expect(await send(request)).toMatchObject({ ok: false, error: expect.stringContaining("save intent write failed") });
+    expect(dispatches()).toHaveLength(0);
+    expect(await read()).toMatchObject({ outputFormat: "original" });
+    expect((await read())?.export?.status).not.toBe("saving");
+    expect((await hlsStorage.getSegments(taskId)).map(({ index, size }) => ({ index, size })))
+      .toEqual(segments.map(({ index, size }) => ({ index, size })));
+
+    writer.mockRestore();
+    expect(await send(request)).toEqual({ ok: true });
+    expect(dispatches()).toHaveLength(1);
   });
 
   it("合并期间请求删除必须被拒绝", async () => {
@@ -1138,13 +1281,14 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
   it("导出期间请求删除必须被拒绝", async () => {
     const taskId = "f3-del-during-export";
     await seedHls(taskId);
-    env.gates.exportResult = { ok: true };
+    env.gates.exportResult = { ok: false, error: "retryable save failure" };
     await send({ type: "OFFSCREEN_MERGE_TASK", taskId });
-    expect(lastHls(taskId)?.export?.status).toBe("saved");
+    expect(lastHls(taskId)?.export?.status).toBe("failed");
 
+    env.gates.exportResult = { ok: true };
     env.gates.exportDelayMs = 80;
     const exporting = send({ type: "OFFSCREEN_EXPORT_TASK", taskId });
-    await delay(15);
+    await waitUntil(() => lastHls(taskId)?.export?.status === "saving");
     const deleted = (await send({
       type: "OFFSCREEN_DELETE_TASK",
       taskId,
@@ -1253,6 +1397,7 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     const result = (await send({
       type: "OFFSCREEN_MERGE_LIVE_TASK",
       taskId,
+      outputFormat: "original",
     })) as { ok?: boolean; error?: string };
 
     expect(result).toEqual({
@@ -1294,12 +1439,11 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
   it("HLS 数据库删除失败时返回失败，内存任务无需再次恢复即可导出，随后仍可删除", async () => {
     const taskId = "f4-hls-idb-delete-fail";
     await seedHls(taskId);
-    const prepared = (await send({
-      type: "OFFSCREEN_MERGE_TASK",
-      taskId,
-    })) as { ok?: boolean; error?: string };
-    expect(prepared?.ok).toBe(true);
-    expect(lastHls(taskId)?.export?.status).toBe("saved");
+    env.gates.exportResult = { ok: false, error: "retryable save failure" };
+    const prepared = await send({ type: "OFFSCREEN_MERGE_TASK", taskId, outputFormat: "original" });
+    expect(prepared).toMatchObject({ ok: false, error: "retryable save failure" });
+    expect(lastHls(taskId)?.export?.status).toBe("failed");
+    env.gates.exportResult = { ok: true };
 
     vi.spyOn(hlsStorage, "deleteTaskData").mockRejectedValueOnce(
       new Error("simulated idb delete failure")
@@ -1352,6 +1496,7 @@ describe("V0.3.3-F4 IndexedDB 删除失败后内存任务仍可立即使用", ()
     const prepared = (await send({
       type: "OFFSCREEN_MERGE_LIVE_TASK",
       taskId,
+      outputFormat: "original",
     })) as { ok?: boolean; error?: string };
     expect(prepared?.ok).toBe(true);
     expect(lastLive(taskId)?.export?.status).toBe("saved");

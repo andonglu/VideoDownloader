@@ -116,7 +116,11 @@ export interface HlsMergeState {
   updatedAt: number;
 }
 
+export type HlsOutputFormat = "original" | "mp4";
+
 export interface HlsDownloadTask {
+  sourceFormat?: "ts" | "fmp4";
+  outputFormat?: HlsOutputFormat;
   /** 任务 ID */
   id: string;
 
@@ -209,6 +213,7 @@ export interface HlsDownloadControlMessage {
     | "MERGE_HLS_DOWNLOAD"
     | "EXPORT_HLS_DOWNLOAD"
     | "DELETE_HLS_DOWNLOAD";
+  outputFormat?: HlsOutputFormat;
   taskId: string;
   tabId: number;
 }
@@ -290,6 +295,7 @@ export interface StoredFragment {
 /** 一个轨道的可恢复分片计划（初始化段 + 媒体分片） */
 export interface StoredTrackPlan {
   init?: StoredFragment;
+  hasTimelineBreaks?: boolean;
   segments: StoredFragment[];
 }
 
@@ -370,6 +376,9 @@ export interface HlsStorageTask {
 
   /** 独立音轨的持久化摘要；没有独立音轨时缺省 */
   audio?: HlsStorageAudioTrack;
+
+  /** 用户选择的保存格式；旧任务按原格式处理 */
+  outputFormat?: HlsOutputFormat;
 
   /** 合并状态（恢复用；旧记录缺失） */
   merge?: HlsMergeState;

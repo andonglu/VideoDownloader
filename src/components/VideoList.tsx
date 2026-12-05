@@ -1,4 +1,8 @@
-import { VideoCard } from "./VideoCard";
+import {
+  VideoCard,
+  type HlsTaskActionHandler,
+  type LiveTaskActionHandler,
+} from "./VideoCard";
 import type { DetectedVideo } from "../types/video";
 import type { HlsFetchResult } from "../types/hls";
 import type {
@@ -6,14 +10,8 @@ import type {
   DashDownloadTask,
   DashFetchResult,
 } from "../types/dash";
-import type {
-  HlsDownloadAction,
-  HlsDownloadTask,
-} from "../types/download";
-import type {
-  LiveRecordingAction,
-  LiveRecordingTask,
-} from "../types/live";
+import type { HlsDownloadTask } from "../types/download";
+import type { LiveRecordingTask } from "../types/live";
 
 interface Props {
   videos: DetectedVideo[];
@@ -36,16 +34,13 @@ interface Props {
   downloadTasks: Map<string, HlsDownloadTask>;
   downloadingId: string | null;
   onDownload: (video: DetectedVideo) => void;
-  onTaskAction: (task: HlsDownloadTask, action: HlsDownloadAction) => void;
+  onTaskAction: HlsTaskActionHandler;
   liveTasks: Map<string, LiveRecordingTask>;
   onLiveRecord: (
     video: DetectedVideo,
     variantUri: string | null
   ) => void;
-  onLiveAction: (
-    task: LiveRecordingTask,
-    action: LiveRecordingAction
-  ) => void;
+  onLiveAction: LiveTaskActionHandler;
 }
 
 export function VideoList({

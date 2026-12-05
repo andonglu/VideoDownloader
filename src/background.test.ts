@@ -78,6 +78,7 @@ const env = vi.hoisted(() => {
     downloads: {
       onChanged: { addListener: () => {}, removeListener: () => {} },
       download: vi.fn(async () => 1),
+      search: vi.fn(async (_query: chrome.downloads.DownloadQuery): Promise<Partial<chrome.downloads.DownloadItem>[]> => []),
     },
     storage: {
       local: {
@@ -598,6 +599,80 @@ function mockQueueOffscreen() {
 
   return calls;
 }
+
+describe.each([
+  {
+    engine: "HLS 点播",
+    merge: "MERGE_HLS_DOWNLOAD",
+    offscreenMerge: "OFFSCREEN_MERGE_TASK",
+    retry: "EXPORT_HLS_DOWNLOAD",
+    offscreenRetry: "OFFSCREEN_EXPORT_TASK",
+  },
+  {
+    engine: "Live",
+    merge: "MERGE_LIVE_RECORDING",
+    offscreenMerge: "OFFSCREEN_MERGE_LIVE_TASK",
+    retry: "EXPORT_LIVE_RECORDING",
+    offscreenRetry: "OFFSCREEN_EXPORT_LIVE_TASK",
+  },
+])("$engine 输出格式转发", ({ merge, offscreenMerge, retry, offscreenRetry }) => {
+  const taskId = "bg-merge-output-format";
+
+  beforeEach(async () => {
+    mockQueueOffscreen();
+    if (merge === "MERGE_HLS_DOWNLOAD") {
+      await putTask(record(taskId, { status: "completed" }));
+    }
+  });
+
+  it.each(["original", "mp4"])("合并时原样转发 %s", async (outputFormat) => {
+    expect(await send({ type: merge, taskId, outputFormat })).toMatchObject({ ok: true });
+    expect(env.sendMessage.mock.lastCall?.[0]).toStrictEqual({
+      type: offscreenMerge,
+      taskId,
+      outputFormat,
+    });
+  });
+
+  it("合并未指定格式时保持旧消息形状", async () => {
+    expect(await send({ type: merge, taskId })).toMatchObject({ ok: true });
+    expect(env.sendMessage.mock.lastCall?.[0]).toStrictEqual({ type: offscreenMerge, taskId });
+  });
+
+  it("重试保存时不转发格式", async () => {
+    expect(await send({ type: retry, taskId, outputFormat: "mp4" })).toMatchObject({ ok: true });
+    expect(env.sendMessage.mock.lastCall?.[0]).toStrictEqual({ type: offscreenRetry, taskId });
+  });
+});
+
+it("合并产物保存保留尝试后缀，对账只匹配该次尝试", async () => {
+  const filename = "VideoDownloader/clip-attempt-a1.mp4";
+  const url = "blob:chrome-extension://test/export";
+  const search = env.chromeMock.downloads.search;
+
+  search.mockResolvedValueOnce([{ id: 1, state: "complete" }]);
+  expect(await send({ type: "EXPORT_MERGED_BLOB", url, filename })).toEqual({ ok: true });
+  expect(env.chromeMock.downloads.download).toHaveBeenLastCalledWith({
+    url,
+    filename,
+    saveAs: false,
+    conflictAction: "uniquify",
+  });
+
+  search.mockImplementationOnce(async ({ filenameRegex }) => {
+    const pattern = new RegExp(filenameRegex ?? "");
+    expect(pattern.test(`C:/Downloads/${filename}`)).toBe(true);
+    expect(pattern.test("C:/Downloads/VideoDownloader/clip.mp4")).toBe(false);
+    expect(pattern.test("C:/Downloads/VideoDownloader/clip-attempt-b2.mp4")).toBe(false);
+    const downloads = [
+      { id: 2, filename: "C:/Downloads/VideoDownloader/clip-attempt-b2.mp4", state: "complete" },
+      { id: 1, filename: "C:/Downloads/VideoDownloader/clip-attempt-a1 (1).mp4", state: "in_progress" },
+    ] as const;
+    return downloads.filter(({ filename }) => pattern.test(filename));
+  });
+  expect(await send({ type: "RECONCILE_MERGED_EXPORT", filename, startedAt: Date.now() }))
+    .toEqual({ status: "pending", downloadId: 1 });
+});
 
 function startTypes(calls: { type: string }[]): string[] {
   return calls

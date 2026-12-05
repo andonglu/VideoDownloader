@@ -1,8 +1,8 @@
 import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 
-import { mergeTaskSegments } from "./hlsMerger";
-import { putTask, saveSegments } from "./hlsStorage";
+import { mergeTaskSegments, readVodTsParts } from "./hlsMerger";
+import { getTask, putTask, saveSegments } from "./hlsStorage";
 import type {
   HlsStorageTask,
   StoredHlsSegment,
@@ -62,6 +62,21 @@ async function seed(
 
   return taskId;
 }
+
+describe("TS 转封装输入", () => {
+  it("从 IndexedDB 逐片按数字索引读取，发现缺片时拒绝", async () => {
+    const taskId = nextTaskId("mp4-input");
+    await seed("ts", 3, [segment(taskId, "media", 2, "last"), segment(taskId, "media", 0, "first")]);
+    const task = (await getTask(taskId))!;
+    const parts = readVodTsParts(taskId, task);
+    expect(await (await parts.next()).value.text()).toBe("first");
+    await expect(parts.next()).rejects.toThrow("序号 1");
+    await saveSegments([segment(taskId, "media", 1, "middle")]);
+    const ordered: string[] = [];
+    for await (const blob of readVodTsParts(taskId, task)) ordered.push(await blob.text());
+    expect(ordered).toEqual(["first", "middle", "last"]);
+  });
+});
 
 describe("HLS 分片合并", () => {
   it("TS：按序拼接为 MPEG-TS", async () => {

@@ -1372,7 +1372,7 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     expect(start?.variantUri).toBe(variantUri);
   });
 
-  it("Live variantUri 在暂停重启后继续时仍然沿用", async () => {
+  it("Live 暂停占位是冷启动首条继续命令时，仍用原 Variant 首次启动", async () => {
     resetDefaultTaskQueue({ liveConcurrency: 0 });
     const variantUri = "https://cdn.test/live/720p.m3u8";
     const second = await send({
@@ -1393,9 +1393,14 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     env.chromeMock.runtime.sendMessage.mockClear();
     await resetPersistedHydrateStateForTests({ clearIdb: false });
     resetDefaultTaskQueue({ liveConcurrency: 1 });
-    await listUnified();
-
-    expect((await getLiveTask(second.task!.id))?.variantUri).toBe(variantUri);
+    const placeholder = (await getLiveTask(second.task!.id))!;
+    expect(placeholder.variantUri).toBe(variantUri);
+    presentOffscreen("live-placeholder");
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) =>
+      message.type === "OFFSCREEN_SYNC_TASKS"
+        ? { ok: true, hls: [], dash: [], live: [{ ...second.task, status: "paused", updatedAt: placeholder.updatedAt }] }
+        : happyOffscreenResponse(message)
+    );
     const resumed = await send({
       type: "RESUME_LIVE_RECORDING",
       taskId: second.task?.id,
@@ -1408,7 +1413,44 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     expect(start?.variantUri).toBe(variantUri);
   });
 
-  it("DASH 清晰度与音轨 ID 在暂停重启后继续时仍然沿用", async () => {
+  it("Live 持久暂停零分片直接继续；待确认时不二次派发且保留执行槽", async () => {
+    const queue = resetDefaultTaskQueue({ liveConcurrency: 1 });
+    const taskId = "live-paused-observed";
+    const variantUri = "https://cdn.test/live/720p.m3u8";
+    const placeholder = queuedLiveStorageTask({
+      taskId, tabId: 8, sourceUrl: "https://cdn.test/live/master.m3u8", variantUri,
+      startedAt: 1, status: "paused",
+    });
+    const record = {
+      ...placeholder,
+      playlistUrl: variantUri,
+      recording: { ...placeholder.recording, observations: 1 },
+    };
+    await putLiveTask(record);
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    presentOffscreen("live-resume-pending");
+    let pending = false;
+    env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => {
+      if (message.taskId === taskId && offscreenStartTypes.has(message.type ?? "")) {
+        pending = true;
+        throw new Error("ack lost");
+      }
+      if (message.type === "OFFSCREEN_SYNC_TASKS" && pending) {
+        return { ok: true, hls: [], dash: [], live: [], pendingDispatchTaskIds: [taskId] };
+      }
+      return happyOffscreenResponse(message);
+    });
+
+    const resume = { type: "RESUME_LIVE_RECORDING", taskId };
+    for (let i = 0; i < 2; i += 1) {
+      expect(await send(resume)).toMatchObject({ ok: false, error: expect.stringContaining("待确认") });
+    }
+    expect(startedOffscreenFor(taskId)).toEqual(["OFFSCREEN_RESUME_LIVE"]);
+    expect(queue.isRunning(taskId)).toBe(true);
+    expect(await getLiveTask(taskId)).toEqual(record);
+  });
+
+  it("DASH 暂停占位冷启动直接走 RESUME，清晰度与音轨保留在原任务", async () => {
     resetDefaultTaskQueue({ vodConcurrency: 0 });
     const second = await send({
       type: "START_DASH_DOWNLOAD",
@@ -1429,7 +1471,6 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     env.chromeMock.runtime.sendMessage.mockClear();
     await resetPersistedHydrateStateForTests({ clearIdb: false });
     resetDefaultTaskQueue({ vodConcurrency: 1 });
-    await listUnified();
 
     const stored = await getDashTask(second.taskId!);
     expect(stored?.videoRepresentationId).toBe("video-720");
@@ -1440,16 +1481,7 @@ describe("V0.3.3-H2 启动参数恢复与持久化边界", () => {
     }) as { ok?: boolean; error?: string };
     expect(resumed).toEqual({ ok: true });
 
-    const start = env.chromeMock.runtime.sendMessage.mock.calls
-      .map((call) => call[0] as {
-        type?: string;
-        taskId?: string;
-        videoRepresentationId?: string | null;
-        audioRepresentationId?: string | null;
-      })
-      .find((message) => message.type === "OFFSCREEN_START_DASH_TASK" && message.taskId === second.taskId);
-    expect(start?.videoRepresentationId).toBe("video-720");
-    expect(start?.audioRepresentationId).toBe("audio-it");
+    expect(startedOffscreenFor(second.taskId!)).toEqual(["OFFSCREEN_RESUME_DASH_TASK"]);
   });
 
   it("HLS 初始写入失败时不入队，返回错误，重启也不会发明任务", async () => {

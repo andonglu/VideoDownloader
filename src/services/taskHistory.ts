@@ -48,6 +48,10 @@ export function canReexportUnifiedTask(
   if (item.kind !== "dash") {
     const audioExp = item.task.audioExport?.status;
     if (audioExp === "saving") return false;
+    const hasSeparateAudio = !item.task.merge?.remuxed &&
+      (item.kind === "hls" ? !!item.task.audio : !!item.task.hasAudio);
+    if (exp === "saved" && (!hasSeparateAudio || audioExp === "saved") &&
+      audioExp !== "failed" && audioExp !== "unknown") return false;
   }
 
   return true;

@@ -55,7 +55,9 @@ const env = vi.hoisted(() => {
       // Background 在 READY 响应中下发本文档令牌
       return { ok: true, documentId: "offscreen-recovery-fixture" };
     }
-    // 默认「无接收者」：导出会据此判定保存失败，正好用于覆盖重试路径
+    if ((message as SentMessage).type === "EXPORT_MERGED_BLOB") {
+      return { ok: false, error: "原生保存失败" };
+    }
     return undefined;
   });
 
