@@ -10,8 +10,9 @@
  * P1 原生下载完成但保存回执丢失：恢复对账，不再次落盘
  * P2 原生下载中断且保存回执丢失：恢复不自动重试，只在点击后落盘
  *
- * MP4（VOD、直播手动停止、直播自然结束）：使用真 TS 样本，模拟 ACK 丢失，
+ * MP4（VOD、B 帧 VOD、直播手动停止、直播自然结束）：使用真 TS 样本，模拟 ACK 丢失，
  * 对账后检查文件只落盘一次，并验证音画、解码、浏览器播放与 seek。
+ * 无 AUD 的 VOD：MP4 转封装失败后，同一任务无需重拉分片即可保存原始 TS。
  * $env:E2E_CHANNEL='msedge'; $env:VD_MP4_ONLY='1'; node e2e/v033f2-export.mjs
  * MP4 需要 PATH 中的 ffmpeg/ffprobe，或通过 FFMPEG/FFPROBE 指定绝对路径。
  * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
@@ -232,14 +233,31 @@ async function resetDownloadHook(context) {
 }
 
 const SAMPLE_DIR = "/e2e/media/samples/s1-ts";
-// 同一套真实 TS 同时用于 VOD、直播手动停止和直播自然结束。
-const tsPlaylist = fs.readFileSync(path.join(ROOT, SAMPLE_DIR, "index.m3u8"), "utf8");
-const tsFiles = tsPlaylist.split(/\r?\n/).filter((line) => line.endsWith(".ts"));
+const NO_AUD_DIR = `${SAMPLE_DIR}-no-aud`;
+const BFRAMES_DIR = `${SAMPLE_DIR}-bframes`;
+const segmentRequests = new Map();
+function readFixturePlaylist(sampleDir) {
+  return fs.readFileSync(path.join(ROOT, sampleDir, "index.m3u8"), "utf8");
+}
+
+function listFixtureSegments(playlist) {
+  return playlist.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.endsWith(".ts"));
+}
+
+function concatenateFixture(sampleDir, segments) {
+  assert.ok(segments.length > 0, `样本未列出 TS 分片：${sampleDir}`);
+  return Buffer.concat(segments.map((name) => fs.readFileSync(path.join(ROOT, sampleDir, name))));
+}
+
+// 基准 TS 同时用于 VOD、直播手动停止和直播自然结束。
+const tsPlaylist = readFixturePlaylist(SAMPLE_DIR);
+const tsFiles = listFixtureSegments(tsPlaylist);
 const livePlaylist = tsPlaylist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "");
 const mp4Cases = [
   { id: "MP4-VOD", filename: "mp4-vod.m3u8" },
   { id: "MP4-LIVE-STOP", filename: "mp4-live-stop.m3u8", live: "stop" },
   { id: "MP4-LIVE-END", filename: "mp4-live-end.m3u8", live: "end" },
+  { id: "MP4-VOD-BFRAMES", filename: "mp4-vod-bframes.m3u8", sampleDir: BFRAMES_DIR },
 ].map((scenario) => ({ ...scenario, terminal: "complete", outputFormat: "mp4" }));
 const endedLive = new Set();
 const recoveryCases = [
@@ -247,18 +265,28 @@ const recoveryCases = [
   { id: "P2", filename: "pending-interrupt.m3u8", terminal: "interrupted" },
   ...mp4Cases,
 ];
-const recoveryRoutes = Object.fromEntries(recoveryCases.flatMap(({ filename, live }) => [
+const recoveryRoutes = Object.fromEntries(recoveryCases.flatMap(({ filename, live, sampleDir = SAMPLE_DIR }) => [
   [`/e2e/${filename}.html`, {
     headers: { "content-type": "text/html; charset=utf-8" },
-    body: `<!doctype html><script>fetch('${SAMPLE_DIR}/${filename}').then(r => r.text())</script>`,
+    body: `<!doctype html><script>fetch('${sampleDir}/${filename}').then(r => r.text())</script>`,
   }],
-  [`${SAMPLE_DIR}/${filename}`, {
+  [`${sampleDir}/${filename}`, {
     handler(_request, response) {
+      if (sampleDir !== SAMPLE_DIR && !fs.existsSync(path.join(ROOT, sampleDir, "index.m3u8"))) {
+        response.writeHead(404).end("Missing fixture");
+        return;
+      }
       response.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
-      response.end(live ? `${livePlaylist}${endedLive.has(filename) ? "#EXT-X-ENDLIST\n" : ""}` : tsPlaylist);
+      response.end(live ? `${livePlaylist}${endedLive.has(filename) ? "#EXT-X-ENDLIST\n" : ""}`
+        : sampleDir === SAMPLE_DIR ? tsPlaylist : readFixturePlaylist(sampleDir));
     },
   }],
 ]));
+const NO_AUD_PAGE = "/e2e/mp4-vod-no-aud.html";
+recoveryRoutes[NO_AUD_PAGE] = {
+  headers: { "content-type": "text/html; charset=utf-8" },
+  body: `<!doctype html><script>fetch('${NO_AUD_DIR}/index.m3u8').then(r => r.text())</script>`,
+};
 
 async function until(label, read, timeout = 20000) {
   const end = Date.now() + timeout;
@@ -385,14 +413,21 @@ function probeMedia(file) {
   return { audio, video, format: probe.format };
 }
 
-async function verifyMp4(context, file) {
-  const sourceFile = path.join(ARTIFACTS, "source.ts");
+async function verifyMp4(context, file, sampleDir = SAMPLE_DIR) {
+  const sourceFile = path.join(ARTIFACTS, sampleDir === SAMPLE_DIR ? "source.ts" : `${path.basename(sampleDir)}.ts`);
   if (!fs.existsSync(sourceFile)) {
-    fs.writeFileSync(sourceFile, Buffer.concat(tsFiles.map((name) => fs.readFileSync(path.join(ROOT, SAMPLE_DIR, name)))));
+    const segments = sampleDir === SAMPLE_DIR ? tsFiles : listFixtureSegments(readFixturePlaylist(sampleDir));
+    fs.writeFileSync(sourceFile, concatenateFixture(sampleDir, segments));
   }
   const source = probeMedia(sourceFile);
   const output = probeMedia(file);
   assert.ok(output.format.format_name.split(",").includes("mp4"));
+  if (sampleDir === BFRAMES_DIR) {
+    assert.ok(Number(source.video.has_b_frames) > 0 && Number(output.video.has_b_frames) > 0, "预期源和产物都有 B 帧");
+    assert.equal(Number(source.video.nb_read_frames), 150);
+    assert.equal(Number(source.audio.nb_read_frames), 283);
+    assert.ok(Math.abs(Number(source.format.duration) - 6) < 0.1, "B 帧样本时长应约为 6 秒");
+  }
   for (const track of ["audio", "video"]) {
     const sourceFrames = Number(source[track].nb_read_frames);
     assert.ok(sourceFrames > 0);
@@ -440,7 +475,8 @@ async function verifyMp4(context, file) {
 }
 
 async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
-  const { id, filename, terminal, live, outputFormat } = scenario;
+  const { id, filename, terminal, live, outputFormat, sampleDir } = scenario;
+  if (sampleDir) assert.ok(fs.existsSync(path.join(ROOT, sampleDir, "index.m3u8")), `缺少样本：${sampleDir}/index.m3u8`);
   const beforeDisk = diskSnapshot();
   const beforeNative = await nativeDownloads(popup);
   const page = await context.newPage();
@@ -568,7 +604,11 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
   await refreshFrom(popup, page);
   assert.deepEqual(await newRecords(), [native]);
   assert.deepEqual(diskSnapshot(), beforeRecovery);
-  if (outputFormat === "mp4") console.log(`[VERIFIED] ${id}: 冷恢复后仅一条原生下载、文件与哈希不变`);
+  if (outputFormat === "mp4") {
+    console.log(`[VERIFIED] ${id}: 冷恢复后仅一条原生下载、文件与哈希不变`);
+    await verifyMp4(context, native.filename, sampleDir);
+    console.log(`[MEDIA OK] ${id}: 解码、播放及跳转通过`);
+  }
   await waitForExport(status).catch(async (error) => {
     const cards = await popup.locator(".video-card").evaluateAll((nodes, fragment) => nodes
       .filter((node) => node.querySelector(".video-url")?.textContent?.includes(fragment))
@@ -579,7 +619,6 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
     throw new Error(`${id} 已对账落库为 ${status}，Popup 未显示对应状态：${JSON.stringify(cards)}`, { cause: error });
   });
   assert.equal(await getTaskId(popup, filename), taskId);
-  if (outputFormat === "mp4") await verifyMp4(context, native.filename);
 
   let retry;
   if (terminal === "interrupted") {
@@ -599,6 +638,87 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
     counts: [Object.keys(beforeDisk).length, Object.keys(beforeRecovery).length, Object.keys(diskSnapshot()).length],
   }));
   await page.close();
+}
+
+async function runNoAudCase({ context, popup }) {
+  const frag = `${NO_AUD_DIR}/index.m3u8`;
+  const segments = listFixtureSegments(readFixturePlaylist(NO_AUD_DIR));
+  const bytes = concatenateFixture(NO_AUD_DIR, segments);
+  const expected = { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  const requestCounts = () => segments.map((name) => segmentRequests.get(`${NO_AUD_DIR}/${name}`) ?? 0);
+  const beforeDisk = diskSnapshot();
+  const beforeNative = await nativeDownloads(popup);
+  const beforeRequests = requestCounts();
+  const page = await context.newPage();
+  try {
+    await page.goto(`${BASE}${NO_AUD_PAGE}`, { waitUntil: "load" });
+    await refreshFrom(popup, page);
+    const card = popup.locator(".video-card").filter({ hasText: frag });
+    const task = card.locator('.hls-download[data-task-status="completed"]');
+    await card.locator(".download-btn:not(.live-record-btn)").click({ timeout: 20000 });
+    await task.waitFor({ timeout: 20000 });
+    const taskId = await getTaskId(popup, frag);
+    assert.ok(taskId);
+    const afterFetch = requestCounts();
+    assert.ok(afterFetch.every((count, index) => count > beforeRequests[index]), "应真实下载全部 TS 分片");
+
+    const format = task.getByLabel("输出格式");
+    const save = task.locator(".hls-download-merge");
+    const viaMessage = process.env.VD_MP4_VIA_MESSAGE === "1";
+    const sendMerge = (outputFormat) => popup.evaluate(({ taskId, outputFormat }) => chrome.runtime.sendMessage({
+      type: "MERGE_HLS_DOWNLOAD", taskId, outputFormat,
+    }), { taskId, outputFormat });
+    const audError = /\bAUD\b/i;
+    if (viaMessage) {
+      const response = await sendMerge("mp4");
+      assert.equal(response?.ok, false);
+      assert.match(response?.error ?? "", audError);
+    } else {
+      await format.selectOption("mp4", { timeout: 10000 });
+      await save.click({ timeout: 20000 });
+      // Popup 顶部状态来自操作回执：在发送下一次保存请求前等待合并锁释放。
+      await popup.locator(".status").filter({ hasText: audError }).waitFor({ timeout: 20000 });
+    }
+    const error = task.locator('.hls-download-text').filter({ hasText: /合并失败.*\bAUD\b/i });
+    await error.waitFor({ timeout: 20000 });
+    const errorText = await error.innerText();
+    const failed = await persistedTask(popup, taskId, false);
+    assert.equal(failed?.outputFormat, "mp4");
+    assert.equal(failed?.merge?.status, "failed");
+    assert.equal(failed?.export, undefined);
+    assert.deepEqual(await nativeDownloads(popup), beforeNative, "转封装失败不应创建原生下载");
+    assert.deepEqual(diskSnapshot(), beforeDisk, "转封装失败不应落盘");
+    assert.deepEqual(requestCounts(), afterFetch, "转封装失败期间不应重拉分片");
+
+    if (viaMessage) {
+      const response = await sendMerge("original");
+      assert.equal(response?.ok, true, JSON.stringify(response));
+    } else {
+      await format.selectOption("original", { timeout: 10000 });
+      await save.click({ timeout: 20000 });
+    }
+    await card.locator('[data-task-status="completed"][data-export-status="saved"]').waitFor({ timeout: 20000 });
+    const native = await until("原始 TS 原生下载完成", async () => {
+      const records = (await nativeDownloads(popup)).filter((item) => !beforeNative.some((old) => old.id === item.id));
+      assert.ok(records.length <= 1, JSON.stringify(records));
+      return records[0]?.state === "complete" && records[0];
+    });
+    assert.ok(native.url.startsWith("blob:"));
+    assert.equal(path.extname(native.filename), ".ts");
+    const file = verifyNewFile(beforeDisk, diskSnapshot(), native, expected);
+    assert.ok(fs.readFileSync(native.filename).equals(bytes), "原始 TS 必须与按清单顺序拼接的分片逐字节相同");
+    assert.equal(await getTaskId(popup, frag), taskId);
+    const saved = await until("同一任务的原始 TS 已落库", async () => {
+      const record = await persistedTask(popup, taskId, false);
+      return record?.export?.status === "saved" && record;
+    });
+    assert.equal(saved.outputFormat, "original");
+    assert.deepEqual(requestCounts(), afterFetch, "保存原始 TS 不应重拉分片");
+    check("MP4-VOD-NO-AUD", "无 AUD 时 MP4 未落盘，同任务原始 TS 无需重拉且字节一致", true,
+      JSON.stringify({ taskId, error: errorText, native, file, segmentRequests: afterFetch }));
+  } finally {
+    await page.close();
+  }
 }
 
 async function launchChromeStable() {
@@ -634,7 +754,16 @@ async function launchChromeStable() {
   }
 }
 
-const staticServer = await startStaticServer({ root: ROOT, port: PORT, routes: recoveryRoutes });
+const staticServer = await startStaticServer({
+  root: ROOT,
+  port: PORT,
+  routes: recoveryRoutes,
+  onRequest(_request, pathname) {
+    if (pathname.startsWith(`${NO_AUD_DIR}/`) && pathname.endsWith(".ts")) {
+      segmentRequests.set(pathname, (segmentRequests.get(pathname) ?? 0) + 1);
+    }
+  },
+});
 let session;
 
 try {
@@ -763,6 +892,11 @@ try {
     } catch (error) {
       check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
     }
+  }
+  try {
+    await runNoAudCase({ context: session.context, popup });
+  } catch (error) {
+    check("MP4-VOD-NO-AUD", "MP4 失败并保存原始 TS", false, error.stack ?? String(error));
   }
 } catch (error) {
   check("FX", "脚本执行", false, String(error));

@@ -101,6 +101,17 @@ const SAMPLES = [
     ],
     targets: [{ label: "video+audio", playlist: "index.m3u8" }],
   },
+  ...[
+    { id: "s1-ts-bframes", title: "H.264 B 帧 + AAC，MPEG-TS", video: ["-bf", "2", "-b_strategy", "0"] },
+    { id: "s1-ts-no-aud", title: "无 AUD 的 H.264 + AAC，MPEG-TS", video: ["-bf", "0"], noAud: true },
+  ].map(({ id, title, video, noAud }) => ({
+    id, title, noAud,
+    args: (dir) => [
+      ...inputs(), ...DURATION, ...VENC, ...video, ...AENC, ...HLS_COMMON,
+      "-hls_segment_type", "mpegts", "-hls_segment_filename", `${dir}/seg%03d.ts`, `${dir}/index.m3u8`,
+    ],
+    targets: [{ label: "video+audio", playlist: "index.m3u8" }],
+  })),
   {
     id: "s2-fmp4",
     title: "H.264 + AAC，fMP4",
@@ -678,6 +689,30 @@ function main() {
 
       console.log(`[gen ] ${sample.id} — ${sample.title}`);
       runFfmpeg(sample.args(dir));
+      if (sample.noAud) {
+        // FFmpeg's TS muxer inserts AUD even if a bitstream filter removes it.
+        // Replace the first NAL in each video PES with same-size filler to keep
+        // timestamps, TS packetization and the decodable H.264 pictures intact.
+        for (const file of walk(absDir).filter((name) => name.endsWith(".ts"))) {
+          const bytes = fs.readFileSync(file);
+          let removed = 0;
+          for (let i = 0; i < bytes.length; i += 188) {
+            if (!(bytes[i + 1] & 0x40) || !(bytes[i + 3] & 0x10)) continue;
+            const pes = i + 4 + ((bytes[i + 3] & 0x20) ? 1 + bytes[i + 4] : 0);
+            if (!bytes.subarray(pes, pes + 4).equals(Buffer.from([0, 0, 1, 0xe0]))) continue;
+            let nal = pes + 9 + bytes[pes + 8];
+            if (bytes[nal + 2] === 0) nal++;
+            if (nal + 5 > i + 188 || !bytes.subarray(nal, nal + 4).equals(Buffer.from([0, 0, 1, 9]))) {
+              throw new Error(`视频 PES 未以预期的 AUD 起始：${file}`);
+            }
+            bytes[nal + 3] = 0x0c; // filler_data
+            bytes[nal + 4] = 0x80; // rbsp_trailing_bits
+            removed++;
+          }
+          if (!removed) throw new Error(`未找到可替换的 AUD：${file}`);
+          fs.writeFileSync(file, bytes);
+        }
+      }
       if (sample.encrypt) encryptFmp4Segments(dir);
       if (sample.cenc) cencSplitFmp4(dir);
       if (sample.gpac) gpacCencFmp4(dir, mp4box);

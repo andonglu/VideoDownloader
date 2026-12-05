@@ -22,6 +22,23 @@ const hasSamples = ["s1-ts", "s4-ts-audio/0", "s4-ts-audio/1", "s5-ts-aes"].ever
   dir => existsSync(join(root, dir, "seg000.ts")),
 );
 
+const hasCompatibilitySamples = ["s1-ts-bframes", "s1-ts-no-aud"].every(
+  dir => existsSync(join(root, dir, "seg000.ts")),
+);
+
+function pid(bytes: Buffer, at: number): number {
+  return ((bytes[at + 1] & 31) << 8) | bytes[at + 2];
+}
+
+function pesOffset(bytes: Buffer, streamId: number, withDts = false): number {
+  for (let at = 0; at < bytes.length; at += 188) {
+    if (!(bytes[at + 1] & 0x40) || !(bytes[at + 3] & 0x10)) continue;
+    const p = at + 4 + ((bytes[at + 3] & 0x20) ? 1 + bytes[at + 4] : 0);
+    if (bytes.readUInt32BE(p) === (0x100 | streamId) && (!withDts || bytes[p + 7] >>> 6 === 3)) return p;
+  }
+  throw new Error(`PES ${streamId} not found`);
+}
+
 function run(exe: string, args: string[]): string {
   const result = spawnSync(exe, ["-v", "error", ...args], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   if (result.error || result.status !== 0 || result.stderr) throw new Error(String(result.error ?? result.stderr));
@@ -64,6 +81,55 @@ describe("transmuxTsToMp4", () => {
     const [segment] = fixture("s1-ts");
     await expect(transmuxTsToMp4(blobs([segment, segment]))).rejects.toThrow(/分片 2.*不连续/);
     await expect(transmuxTsToMp4(blobs([segment, fixture("s4-ts-audio/1")[0]]))).rejects.toThrow(/分片 2.*轨道发生变化/);
+  });
+
+  it.skipIf(!hasSamples).each([0, 0x1000])("rejects missing PAT/PMT (PID %i)", async (tablePid) => {
+    const [segment] = fixture("s1-ts"); // FFmpeg fixture uses PMT PID 0x1000.
+    let found = false;
+    for (let at = 0; at < segment.length; at += 188) {
+      if (pid(segment, at) !== tablePid) continue;
+      found = true;
+      segment[at + 1] |= 0x1f;
+      segment[at + 2] = 0xff; // map the table packets to null packets
+    }
+    expect(found).toBe(true);
+    await expect(transmuxTsToMp4(blobs([segment]))).rejects.toThrow("缺少 PAT/PMT");
+  });
+
+  it.skipIf(!hasSamples)("rejects malformed PES length, timestamps and continuity before muxing", async () => {
+    const [source] = fixture("s1-ts");
+    const audio = pesOffset(source, 0xc0);
+    const badLength = Buffer.from(source);
+    badLength.writeUInt16BE(source.readUInt16BE(audio + 4) + 1, audio + 4);
+    await expect(transmuxTsToMp4(blobs([badLength]))).rejects.toThrow("PES 长度不匹配");
+    const badPts = Buffer.from(source);
+    badPts[audio + 13] &= 0xfe;
+    await expect(transmuxTsToMp4(blobs([badPts]))).rejects.toThrow("PES 时间戳字段无效");
+    const badCounter = Buffer.from(source);
+    const packet = audio - audio % 188;
+    badCounter[packet + 3] ^= 1;
+    await expect(transmuxTsToMp4(blobs([badCounter]))).rejects.toThrow("连续计数异常");
+  });
+
+  it.skipIf(!hasCompatibilitySamples)("rejects a decodable H.264 TS with no AUD", async () => {
+    await expect(transmuxTsToMp4(blobs(fixture("s1-ts-no-aud")))).rejects.toThrow(/分片 1.*AUD/);
+  });
+
+  it.skipIf(!hasCompatibilitySamples)("rejects negative CTS explicitly on a real B-frame bitstream", async () => {
+    const parts = fixture("s1-ts-bframes");
+    const p = pesOffset(parts[0], 0xe0, true);
+    const stamp = (at: number) => [...parts[0].subarray(at, at + 5)].reduce((value, byte, index) =>
+      index === 0 ? (byte >>> 1) & 7 : index % 2 ? value * 256 + byte : value * 128 + (byte >>> 1), 0);
+    expect(stamp(p + 9)).toBeGreaterThan(stamp(p + 14));
+    const pts = Uint8Array.from(parts[0].subarray(p + 9, p + 14));
+    const dts = parts[0].subarray(p + 14, p + 19);
+    // Swap the timestamp values while preserving their PES field prefixes.
+    parts[0].set(dts, p + 9);
+    parts[0].set(pts, p + 14);
+    parts[0][p + 9] |= 0x20;
+    parts[0][p + 14] &= ~0x20;
+    expect(stamp(p + 9)).toBeLessThan(stamp(p + 14));
+    await expect(transmuxTsToMp4(blobs(parts))).rejects.toThrow(/分片 1.*负合成偏移.*保存原格式/);
   });
 
   it.skipIf(!hasSamples)("enforces limits, does not read oversized input and closes the iterator", async () => {
@@ -109,6 +175,14 @@ describe("transmuxTsToMp4", () => {
           (p: { pts_time: string; dts_time: string; duration_time: string }) => [+p.pts_time, +p.dts_time, +p.duration_time] as const,
         ) as [number, number, number][];
         const source = kinds.map(kind => packets(input, kind));
+        if (name === "bframes") {
+          expect(source[0].some(([pts, dts]) => pts > dts)).toBe(true);
+          expect(source[0].some(([pts], i, track) => i > 0 && pts < track[i - 1][0])).toBe(true);
+          expect(source[0].every(([pts, dts]) => pts >= dts)).toBe(true);
+        }
+        const codecs = (file: string) => JSON.parse(run(ffprobe!, ["-show_entries", "stream=codec_name", "-of", "json", file])).streams
+          .map(({ codec_name }: { codec_name: string }) => codec_name).sort();
+        expect(codecs(output)).toEqual(codecs(input));
         const origin = Math.min(...source.map(track => track[0][1]));
         expect(origin, `${name} fixture has a nonzero TS clock origin`).toBeGreaterThan(1);
         const duration = (file: string) => Number(run(ffprobe!, ["-show_entries", "format=duration", "-of", "csv=p=0", file]).trim());
@@ -134,6 +208,11 @@ describe("transmuxTsToMp4", () => {
         return input;
       };
       const input = await compare("s1", fixture("s1-ts"), ["v", "a"]);
+      expect(hasCompatibilitySamples, "请先运行 npm run e2e:media:generate").toBe(true);
+      await compare("bframes", fixture("s1-ts-bframes"), ["v", "a"]);
+      const noAud = join(dir, "no-aud.ts");
+      writeFileSync(noAud, Buffer.concat(fixture("s1-ts-no-aud")));
+      run(ffmpeg!, ["-xerror", "-i", noAud, "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"]);
       await compare("s4-video", fixture("s4-ts-audio/0"), ["v"]);
       await compare("s4-audio", fixture("s4-ts-audio/1"), ["a"]);
       const key = readFileSync(join(root, "s5-ts-aes", "key.bin"));

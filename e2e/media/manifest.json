@@ -1,7 +1,7 @@
 {
   "stage": "V0.2.5-D3-A",
-  "generatedAt": "2026-12-04T03:15:27.153Z",
-  "ffmpeg": "ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "generatedAt": "2026-12-05T00:41:07.543Z",
+  "ffmpeg": "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
   "crypto": {
     "algorithm": "AES-128",
     "keyHex": "000102030405060708090a0b0c0d0e0f",
@@ -29,7 +29,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "1.480000",
+              "start_time": "1.458667",
               "time_base": "1/90000"
             },
             "audio": {
@@ -67,6 +67,120 @@
       ]
     },
     {
+      "id": "s1-ts-bframes",
+      "title": "H.264 B 帧 + AAC，MPEG-TS",
+      "dir": "samples/s1-ts-bframes",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s1-ts-bframes/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 197,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "1.458667",
+              "time_base": "1/90000"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "1.458667",
+              "time_base": "1/90000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s1-ts-bframes/index.m3u8",
+          "size": 197,
+          "sha256": "9f32516ad1aff60dd7efaca536ebc5c6c86001ca5ed5b8627410d8fcf3112dc3"
+        },
+        {
+          "path": "samples/s1-ts-bframes/seg000.ts",
+          "size": 200220,
+          "sha256": "6142070f9d54aa2773eef9c2fe3a7951e5743d3cbab1f3f5ebc6b817f3164568"
+        },
+        {
+          "path": "samples/s1-ts-bframes/seg001.ts",
+          "size": 219020,
+          "sha256": "8b99d5bce48d995a0e7c6c72599e94f41356dc75d47e0f3e611facedeb92066c"
+        },
+        {
+          "path": "samples/s1-ts-bframes/seg002.ts",
+          "size": 205108,
+          "sha256": "2af1a191219cfaf54daf112653b7330c0cc5830f2190912b293f313476a173c8"
+        }
+      ]
+    },
+    {
+      "id": "s1-ts-no-aud",
+      "title": "无 AUD 的 H.264 + AAC，MPEG-TS",
+      "dir": "samples/s1-ts-no-aud",
+      "master": null,
+      "targets": [
+        {
+          "label": "video+audio",
+          "playlist": "samples/s1-ts-no-aud/index.m3u8",
+          "media": {
+            "format_name": "hls",
+            "duration": 6,
+            "size": 197,
+            "video": {
+              "codec_name": "h264",
+              "profile": "High",
+              "width": 640,
+              "height": 360,
+              "r_frame_rate": "25/1",
+              "avg_frame_rate": "25/1",
+              "start_time": "1.400000",
+              "time_base": "1/90000"
+            },
+            "audio": {
+              "codec_name": "aac",
+              "sample_rate": 48000,
+              "channels": 2,
+              "start_time": "1.400000",
+              "time_base": "1/90000"
+            }
+          }
+        }
+      ],
+      "segmentFiles": 3,
+      "files": [
+        {
+          "path": "samples/s1-ts-no-aud/index.m3u8",
+          "size": 197,
+          "sha256": "9f32516ad1aff60dd7efaca536ebc5c6c86001ca5ed5b8627410d8fcf3112dc3"
+        },
+        {
+          "path": "samples/s1-ts-no-aud/seg000.ts",
+          "size": 224284,
+          "sha256": "982bb3a3c623ff3e3acae225c6cd8c69a5d5a844f0f464748177726c6183a888"
+        },
+        {
+          "path": "samples/s1-ts-no-aud/seg001.ts",
+          "size": 241204,
+          "sha256": "1f80a90f7284d1783a5a301468bbf3e5c09d0be356fdc2f69bbefbe00a0406a7"
+        },
+        {
+          "path": "samples/s1-ts-no-aud/seg002.ts",
+          "size": 228420,
+          "sha256": "e6160454111ba0fc3918fd9041a08e308c1cb6855020011af15b2fb22317bb51"
+        }
+      ]
+    },
+    {
       "id": "s2-fmp4",
       "title": "H.264 + AAC，fMP4",
       "dir": "samples/s2-fmp4",
@@ -86,7 +200,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "0.080000",
+              "start_time": "0.058672",
               "time_base": "1/12800"
             },
             "audio": {
@@ -354,7 +468,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "1.480000",
+              "start_time": "1.458667",
               "time_base": "1/90000"
             },
             "audio": {
@@ -421,7 +535,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "0.080000",
+              "start_time": "0.058672",
               "time_base": "1/12800"
             },
             "audio": {
@@ -493,7 +607,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "0.080000",
+              "start_time": "0.058672",
               "time_base": "1/12800"
             },
             "audio": {
@@ -540,7 +654,7 @@
               "height": 360,
               "r_frame_rate": "25/1",
               "avg_frame_rate": "25/1",
-              "start_time": "0.080000",
+              "start_time": "0.000000",
               "time_base": "1/12800"
             },
             "audio": {

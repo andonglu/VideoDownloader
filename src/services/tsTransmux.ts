@@ -82,8 +82,17 @@ function inspectTs(bytes: Bytes): Track[] {
           checkPes(pid);
           requireMedia(pos + 9 <= end && bytes[pos] === 0 && bytes[pos + 1] === 0 && bytes[pos + 2] === 1 &&
             pos + 9 + bytes[pos + 8] <= end, `TS PID ${pid} 的 PES 头无效或跨包`);
+          const headerLength = bytes[pos + 8];
+          const timestampFlags = bytes[pos + 7] >>> 6;
+          const validTimestamp = (at: number, prefix: number) => (bytes[at] >>> 4) === prefix &&
+            (bytes[at] & bytes[at + 2] & bytes[at + 4] & 1) === 1;
+          requireMedia((bytes[pos + 6] & 0xc0) === 0x80 &&
+            ((timestampFlags === 2 && headerLength >= 5 && validTimestamp(pos + 9, 2)) ||
+              (timestampFlags === 3 && headerLength >= 10 && validTimestamp(pos + 9, 3) && validTimestamp(pos + 14, 1))),
+          `TS PID ${pid} 的 PES 时间戳字段无效`);
           const length = (bytes[pos + 4] << 8) | bytes[pos + 5];
           requireMedia(length || track.kind === "video", "AAC PES 缺少长度");
+          requireMedia(!length || length > 3 + headerLength, `TS PID ${pid} 的 PES 长度不匹配`);
           pes.set(pid, { size: 0, expected: length ? length + 6 : 0 });
         }
         const pending = pes.get(pid);
@@ -226,7 +235,9 @@ export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: Ts
     const { h264Stream, adtsStream } = mux.transmuxPipeline_;
     h264Stream.on("data", ({ data, dts, pts }) => {
       requireMedia(data.length && Number.isSafeInteger(dts) && dts >= 0 &&
-        Number.isSafeInteger(pts) && pts >= dts, "不支持的 H.264 NAL 或时戳");
+        Number.isSafeInteger(pts) && pts >= 0, "H.264 NAL 或时间戳无效");
+      // Reordered PTS is fine (B-frames); mux.js 6.3.0 emits only unsigned trun v0 CTS.
+      requireMedia(pts >= dts, "H.264 负合成偏移（PTS < DTS）不受当前 MP4 转封装支持，请保存原格式");
       const nalType = data[0] & 31;
       if (nalType === 9) {
         requireMedia(!accessUnit || hasVcl, "H.264 access unit 缺少图像");
