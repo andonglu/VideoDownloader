@@ -30,10 +30,11 @@ import type {
   StoredHlsSegmentType,
   StoredTrackPlan,
 } from "./types/download";
+import type { LiveRecordingTask } from "./types/live";
 
 interface SentMessage {
   type?: string;
-  task?: HlsDownloadTask;
+  task?: HlsDownloadTask | LiveRecordingTask;
 }
 
 type MessageListener = (
@@ -82,9 +83,11 @@ const env = vi.hoisted(() => {
 import "./offscreen";
 import {
   closeHlsStorage,
+  putLiveTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
+import { queuedLiveStorageTask } from "./services/queuedTaskRecords";
 
 const BASE = "https://cdn.test";
 const SEGMENT_BYTES = 64;
@@ -515,6 +518,14 @@ describe("V0.2.5-D2 跨运行环境恢复（Offscreen）", () => {
 });
 
 describe("V0.3.4 导出恢复对账（Offscreen）", () => {
+  // 模拟落库后、文档销毁前，Background 收到的「保存中」任务级时间戳。
+  const publishedSavingAt = 3_200;
+
+  function expectFreshBroadcastWithoutExport(task: SentMessage["task"]) {
+    expect(task?.updatedAt).toBeGreaterThan(publishedSavingAt);
+    expect(env.sent.some((message) => message.type === "EXPORT_MERGED_BLOB")).toBe(false);
+  }
+
   /** 造一条「已合并、保存已发起但结果未确认」的持久化记录 */
   async function seedPendingExport(
     taskId: string,
@@ -566,6 +577,7 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
     expect(last?.export?.status).toBe("saved");
     expect(last?.export?.error).toBeUndefined();
     expect(last?.audioExport?.status).toBe("saved");
+    expectFreshBroadcastWithoutExport(last);
 
     const queries = reconcileMessages();
     expect(queries.map((item) => item.filename).sort()).toEqual([
@@ -587,6 +599,39 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
     const last = broadcasts(taskId).at(-1);
     expect(last?.export?.status).toBe("unknown");
     expect(last?.audioExport?.status).toBe("unknown");
+    expectFreshBroadcastWithoutExport(last);
+  });
+
+  it.each([
+    { status: "saved", expected: "saved" },
+    { status: "pending", expected: "unknown" },
+  ])("直播冷恢复发布更新的保存状态（原生对账：$status）", async ({ status, expected }) => {
+    const taskId = `v034-live-reconcile-${status}`;
+    await putLiveTask({
+      ...queuedLiveStorageTask({
+        taskId,
+        tabId: 5,
+        sourceUrl: `${BASE}/live.m3u8`,
+        startedAt: 1_000,
+        updatedAt: 2_000,
+        status: "stopped",
+      }),
+      merge: { status: "merged", updatedAt: 2_000 },
+      export: {
+        status: "saving",
+        filename: `VideoDownloader/${taskId}.mp4`,
+        startedAt: 3_000,
+        updatedAt: 3_000,
+      },
+    });
+
+    await withReconcile({ status }, () => send({ type: "OFFSCREEN_GET_LIVE_TASKS" }));
+
+    const last = env.sent.filter(
+      (message) => message.type === "LIVE_RECORDING_UPDATED" && message.task?.id === taskId
+    ).at(-1)?.task;
+    expect(last?.export?.status).toBe(expected);
+    expectFreshBroadcastWithoutExport(last);
   });
 
   it("对账无结论时保持待确认，等待用户显式重试", async () => {

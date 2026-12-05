@@ -1416,6 +1416,8 @@ async function restoreTasks(): Promise<void> {
           snapshot.audioExport,
           record.taskId
         );
+        // 对账发布的是新快照，Background 按任务级时间戳过滤旧消息。
+        snapshot.updatedAt = Date.now();
       }
 
       tasks.set(record.taskId, snapshot);
@@ -3865,6 +3867,8 @@ function restoreLiveTasks(): Promise<void> {
             snapshot.audioExport,
             record.taskId
           );
+          // 对账发布的是新快照，Background 按任务级时间戳过滤旧消息。
+          snapshot.updatedAt = Date.now();
 
           await updateStoredLiveTask(record.taskId, {
             export: snapshot.export,
