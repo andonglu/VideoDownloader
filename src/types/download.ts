@@ -43,6 +43,9 @@ export interface HlsExportState {
   /** 此次保存的可信原生下载 ID */
   chromeDownloadId?: number;
 
+  /** 派发前记录的唯一 Blob URL，用于丢失原生回执时对账 */
+  attemptUrl?: string;
+
   /** 落盘字节数 */
   bytes?: number;
 
@@ -139,6 +142,9 @@ export interface HlsDownloadTask {
 
   /** 卡片上展示的原始播放列表地址，可能是 Master */
   sourceUrl: string;
+
+  /** 启动时确定的下载文件基名 */
+  filenameStem?: string;
 
   /** 实际下载分片的媒体播放列表地址 */
   url: string;
@@ -368,6 +374,7 @@ export interface HlsStorageTask {
 
   /** 卡片上展示的原始播放列表地址（恢复用；旧记录缺失） */
   sourceUrl?: string;
+  filenameStem?: string;
 
   /** 用户手动选择的 Variant URI（恢复用；旧记录缺失） */
   variantUri?: string | null;

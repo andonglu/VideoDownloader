@@ -498,6 +498,8 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
   await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
   await refreshFrom(popup, page);
   const card = popup.locator(".video-card").filter({ hasText: filename });
+  const customStem = outputFormat === "mp4" && !workerRestart ? `恢复验收-${path.parse(filename).name}` : undefined;
+  if (customStem) await card.getByLabel("文件名（不含扩展名）").fill(`${customStem}.mp4`);
   const waitForExport = (status) => live
     ? card.locator(`[data-live-export="${status}"]`).waitFor({ timeout: 20000 })
     : waitForCardAttr(popup, filename, "data-export-status", status, 20000).then(assert.ok);
@@ -578,8 +580,8 @@ async function runRecoveryCase({ context, popup, worker, expected, scenario }) {
     assert.equal(intent?.status, "saving");
     assert.ok(Number.isFinite(intent.startedAt));
     assert.ok(Date.parse(native.startTime) >= intent.startedAt);
-    assert.ok(path.basename(intent.filename).startsWith(path.parse(filename).name));
-    assert.equal(path.extname(intent.filename), outputFormat === "mp4" ? ".mp4" : ".ts");
+    assert.equal(intent.attemptUrl, native.url, "落盘前应持久化这次原生下载的精确 Blob URL");
+    assert.equal(path.basename(intent.filename), `${customStem ?? path.parse(filename).name}${outputFormat === "mp4" ? ".mp4" : ".ts"}`);
     if (terminal === "interrupted") {
       // 原生取消早于文件名决定时，DownloadItem.filename 可以为空。
       assert.deepEqual(await popup.evaluate(() => globalThis.__vdNativeCancel), { id: native.id });
@@ -720,6 +722,8 @@ async function runNoAudCase({ context, popup, scenario }) {
     await refreshFrom(popup, page);
     const card = popup.locator(".video-card").filter({ hasText: filename });
     const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    const customStem = `原始分片-${path.parse(filename).name}`;
+    await card.getByLabel("文件名（不含扩展名）").fill(`${customStem}.mp4`);
     await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout: 20000 });
     if (live) {
       await card.locator(`[data-live-segments="${segments.length}"]`).waitFor({ timeout: 20000 });
@@ -780,7 +784,7 @@ async function runNoAudCase({ context, popup, scenario }) {
       return records[0]?.state === "complete" && records[0];
     });
     assert.ok(native.url.startsWith("blob:"));
-    assert.equal(path.extname(native.filename), ".ts");
+    assert.equal(path.basename(native.filename), `${customStem}.ts`);
     const file = verifyNewFile(beforeDisk, diskSnapshot(), native, expected);
     assert.ok(fs.readFileSync(native.filename).equals(bytes), "原始 TS 必须与按清单顺序拼接的分片逐字节相同");
     assert.equal(await getTaskId(popup, frag), taskId);

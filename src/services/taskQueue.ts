@@ -24,6 +24,7 @@ export interface TaskQueueItem {
   enqueuedAt: number;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   variantUri?: string | null;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;

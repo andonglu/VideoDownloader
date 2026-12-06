@@ -164,6 +164,7 @@ interface StartTaskMessage {
   taskId: string;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   variantUri: string | null;
 }
 
@@ -930,6 +931,7 @@ async function writeSummary(
     taskId: runtime.taskId,
     tabId: task?.tabId,
     sourceUrl: task?.sourceUrl,
+    filenameStem: task?.filenameStem,
     variantUri: runtime.variantUri,
     playlistUrl: runtime.playlistUrl,
     status,
@@ -1379,6 +1381,7 @@ async function startTask(message: StartTaskMessage) {
     id: message.taskId,
     tabId: message.tabId,
     sourceUrl: message.sourceUrl,
+    filenameStem: message.filenameStem,
     url: message.sourceUrl,
     status: "downloading",
     total: 0,
@@ -1876,10 +1879,6 @@ async function mergeTaskCore(taskId: string): Promise<{
   }
 }
 
-function attemptFilename(filename: string, outputFormat: HlsOutputFormat | undefined): string {
-  return outputFormat ? filename.replace(/(\.[^.]+)$/, `-${crypto.randomUUID()}$1`) : filename;
-}
-
 async function mergeTask(taskId: string, requested?: HlsOutputFormat, saveOriginalTs = false): Promise<{
   ok: boolean;
   error?: string;
@@ -2019,7 +2018,11 @@ async function exportTrack(
 ): Promise<string | undefined> {
   let product: HlsMergeResult;
   const previous = kind === "audio" ? task.audioExport : task.export;
-  const priorAttempt = { filename: previous?.filename, startedAt: previous?.startedAt };
+  const priorAttempt = {
+    filename: previous?.filename,
+    startedAt: previous?.startedAt,
+    attemptUrl: previous?.attemptUrl,
+  };
 
   try {
     product = await mergedProduct(taskId, kind);
@@ -2037,9 +2040,7 @@ async function exportTrack(
     return message;
   }
 
-  const filename = attemptFilename(buildExportFilename(
-    task.sourceUrl, product.format, taskId, kind
-  ), task.outputFormat);
+  const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
   return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
     (state, fallback) => setExportState(taskId, kind, state, fallback));
 }
@@ -2050,7 +2051,7 @@ async function saveMergedProduct(
   tabId: number,
   product: HlsMergeResult,
   filename: string,
-  priorAttempt: Pick<HlsExportState, "filename" | "startedAt">,
+  priorAttempt: Pick<HlsExportState, "filename" | "startedAt" | "attemptUrl">,
   persist: (state: HlsExportState, publishOnWriteFailure?: boolean) => Promise<void>
 ): Promise<string | undefined> {
   let attempt: (typeof priorAttempt & ExportReceipt) | undefined;
@@ -2061,8 +2062,9 @@ async function saveMergedProduct(
 
     try {
       const startedAt = Date.now();
-      await persist({ status: "saving", filename, startedAt, updatedAt: startedAt });
-      attempt = { filename, startedAt };
+      const intent = { filename, startedAt, attemptUrl: objectUrl };
+      await persist({ ...intent, status: "saving", updatedAt: startedAt });
+      attempt = intent;
 
       const response = (await chrome.runtime.sendMessage({
         type: "EXPORT_MERGED_BLOB",
@@ -2181,6 +2183,7 @@ async function confirmTaskExports(taskId: string, engine: "hls" | "hls-live" | "
 interface ReconcilableExportState extends ExportReceipt {
   status: "saving" | "saved" | "failed" | "unknown";
   filename?: string;
+  attemptUrl?: string;
   error?: string;
   startedAt?: number;
   updatedAt: number;
@@ -2192,8 +2195,8 @@ interface ReconcilableExportState extends ExportReceipt {
  * 只查询原生下载记录，不发起新的保存：
  * - 已保存：直接转成 saved；
  * - 仍在下载：保持 unknown，等待下次确认；
- * - 中断或无记录：转成 failed，允许用户显式重试；
- * - 查询失败：保持 unknown，避免误判后重试产生重复文件。
+ * - 确认被中断：转成 failed，允许用户显式重试；
+ * - 查不到或无法唯一匹配新记录：保持 unknown；仅旧记录沿用原有规则。
  */
 async function reconcileExportState<T extends ReconcilableExportState>(
   state: T | undefined,
@@ -2201,7 +2204,7 @@ async function reconcileExportState<T extends ReconcilableExportState>(
 ): Promise<T | undefined> {
   if (!state || state.status !== "unknown") return state;
   const chromeDownloadId = state.chromeDownloadId;
-  if (!state.filename && !isChromeDownloadId(chromeDownloadId)) return state;
+  if (!state.filename && state.attemptUrl === undefined && !isChromeDownloadId(chromeDownloadId)) return state;
 
   try {
     const message: ReconcileMergedExportMessage = {
@@ -2210,15 +2213,22 @@ async function reconcileExportState<T extends ReconcilableExportState>(
       filename: state.filename ?? "",
       startedAt: state.startedAt ?? state.updatedAt,
       ...(isChromeDownloadId(chromeDownloadId) ? { chromeDownloadId } : {}),
+      ...(state.attemptUrl !== undefined ? { attemptUrl: state.attemptUrl } : {}),
     };
     const response = (await chrome.runtime.sendMessage(message)) as ReconcileMergedExportResponse | undefined;
+    const matchedId = response?.chromeDownloadId;
+    const trustedId = isChromeDownloadId(matchedId) && (isChromeDownloadId(chromeDownloadId)
+      ? matchedId === chromeDownloadId
+      : state.attemptUrl !== undefined);
+    // 新记录不能采用没有附带可信 ID 的结果（例如旧版的按名匹配）。
+    if (state.attemptUrl !== undefined && !trustedId) return state;
+    const receipt = trustedId ? { chromeDownloadId: matchedId } : {};
 
     if (response?.status === "saved") {
-      const actualFilename = isChromeDownloadId(chromeDownloadId) && response.chromeDownloadId === chromeDownloadId
-        ? downloadBasename(response.actualFilename)
-        : undefined;
+      const actualFilename = trustedId ? downloadBasename(response.actualFilename) : undefined;
       return {
         ...state,
+        ...receipt,
         status: "saved",
         ...(actualFilename ? { actualFilename } : {}),
         error: undefined,
@@ -2229,12 +2239,16 @@ async function reconcileExportState<T extends ReconcilableExportState>(
     if (response?.status === "failed") {
       return {
         ...state,
+        ...receipt,
         status: "failed",
         error: response.error ?? "未找到保存记录，可重试保存",
         updatedAt: Date.now(),
       } as T;
     }
 
+    if (response?.status === "pending" && trustedId && matchedId !== chromeDownloadId) {
+      return { ...state, ...receipt, updatedAt: Date.now() };
+    }
     return state;
   } catch {
     return state;
@@ -2255,6 +2269,7 @@ interface StartDashTaskMessage {
   taskId: string;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
 }
@@ -2655,6 +2670,7 @@ async function startDashTask(
       id: message.taskId,
       tabId: message.tabId,
       sourceUrl: message.sourceUrl,
+      filenameStem: message.filenameStem,
       status: "downloading",
       video: { total: 0, completed: 0, failed: 0, bytes: 0 },
       videoRepresentationId: message.videoRepresentationId ?? undefined,
@@ -2920,12 +2936,13 @@ async function exportDashTaskCore(taskId: string): Promise<{
   const filename = buildExportFilename(
     runtime.task.sourceUrl,
     product.format,
-    taskId,
-    product.kind
+    "download",
+    product.kind,
+    runtime.task.filenameStem
   );
 
   const error = await saveMergedProduct(taskId, runtime.task.tabId, product, filename,
-    { filename: previous?.filename, startedAt: previous?.startedAt },
+    { filename: previous?.filename, startedAt: previous?.startedAt, attemptUrl: previous?.attemptUrl },
     (state, fallback) => setDashExportState(runtime, state, fallback));
   return error === undefined ? { ok: true } : { ok: false, error };
 }
@@ -2946,6 +2963,7 @@ interface StartLiveMessage {
   taskId: string;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   variantUri: string | null;
 }
 
@@ -3063,6 +3081,7 @@ function liveTaskRecord(
     taskId: task.id,
     tabId: task.tabId,
     sourceUrl: task.sourceUrl,
+    filenameStem: task.filenameStem,
     playlistUrl: runtime.video.playlistUrl,
     variantUri: runtime.variantUri,
     status: task.status,
@@ -3499,6 +3518,7 @@ async function startLiveTask(
     id: message.taskId,
     tabId: message.tabId,
     sourceUrl: message.sourceUrl,
+    filenameStem: message.filenameStem,
     url: message.sourceUrl,
     status: "starting",
     kind: "undetermined",
@@ -4171,7 +4191,11 @@ async function exportLiveTrack(
 ): Promise<string | undefined> {
   let product: HlsMergeResult;
   const previous = kind === "audio" ? task.audioExport : task.export;
-  const priorAttempt = { filename: previous?.filename, startedAt: previous?.startedAt };
+  const priorAttempt = {
+    filename: previous?.filename,
+    startedAt: previous?.startedAt,
+    attemptUrl: previous?.attemptUrl,
+  };
 
   try {
     product = await liveMergedProduct(taskId, kind, stored);
@@ -4187,9 +4211,7 @@ async function exportLiveTrack(
     return message;
   }
 
-  const filename = attemptFilename(buildExportFilename(
-    task.sourceUrl, product.format, taskId, kind
-  ), task.outputFormat);
+  const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
   return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
     (state, fallback) => setLiveExportState(taskId, kind, state, fallback));
 }

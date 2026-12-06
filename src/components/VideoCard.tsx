@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { DetectedVideo } from "../types/video";
-import { formatFileSize } from "../types/video";
+import { formatFileSize, suggestedFilenameStem } from "../types/video";
 import type {
   HlsFetchResult,
   HlsPlaylist,
@@ -80,10 +80,12 @@ export type DirectTaskActionHandler = (
 
 interface Props {
   video: DetectedVideo;
+  filenameDraft?: string;
+  onFilenameDraftChange?: (draft: string | null) => void;
   directTask?: DirectDownloadTask;
   onDirectTaskAction?: DirectTaskActionHandler;
   downloading: boolean;
-  onDownload: (video: DetectedVideo) => void;
+  onDownload: (video: DetectedVideo, filenameStem: string) => void;
   hlsResults: Map<string, HlsFetchResult>;
   selectedVariantUri: string | null;
   onSelectVariant: (uri: string | null) => void;
@@ -104,7 +106,8 @@ interface Props {
   liveTask?: LiveRecordingTask;
   onLiveRecord: (
     video: DetectedVideo,
-    variantUri: string | null
+    variantUri: string | null,
+    filenameStem: string
   ) => void;
   onLiveAction: LiveTaskActionHandler;
 }
@@ -1739,6 +1742,8 @@ export function DashDownloadStatus({
 
 export function VideoCard({
   video,
+  filenameDraft,
+  onFilenameDraftChange,
   directTask,
   onDirectTaskAction,
   downloading,
@@ -1879,6 +1884,9 @@ export function VideoCard({
     liveKind !== "vod" &&
     !liveActive;
 
+  const suggestedStem = suggestedFilenameStem(video);
+  const filenameStem = filenameDraft?.trim() || suggestedStem;
+
   return (
     <div className="video-card">
       <div className="video-card-main">
@@ -1931,10 +1939,33 @@ export function VideoCard({
         {video.url}
       </div>
 
+      {supported && onFilenameDraftChange && (
+        <div style={{ display: "flex", alignItems: "end", gap: 6, marginBottom: 8 }}>
+          <label style={{ flex: 1, minWidth: 0 }}>
+            文件名（不含扩展名）
+            <input
+              type="text"
+              value={filenameDraft ?? suggestedStem}
+              placeholder={suggestedStem}
+              onChange={(event) => onFilenameDraftChange(event.currentTarget.value)}
+              onBlur={(event) => {
+                if (!event.currentTarget.value.trim()) onFilenameDraftChange(null);
+              }}
+              style={{ display: "block", width: "100%", boxSizing: "border-box" }}
+            />
+          </label>
+          {filenameDraft !== undefined && (
+            <button type="button" onClick={() => onFilenameDraftChange(null)}>
+              恢复推荐名
+            </button>
+          )}
+        </div>
+      )}
+
       <button
         className="download-btn"
         disabled={downloading || !supported || taskActive || dashActive}
-        onClick={() => onDownload(video)}
+        onClick={() => onDownload(video, filenameStem)}
       >
         {!supported
           ? "暂不支持下载"
@@ -1952,7 +1983,7 @@ export function VideoCard({
           className="download-btn live-record-btn"
           data-live-record={video.url}
           onClick={() =>
-            onLiveRecord(video, effectiveVariantUri)
+            onLiveRecord(video, effectiveVariantUri, filenameStem)
           }
         >
           录制直播

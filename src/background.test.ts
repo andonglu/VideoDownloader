@@ -64,6 +64,7 @@ const env = vi.hoisted(() => {
 
   const chromeMock = {
     runtime: {
+      id: "test",
       sendMessage,
       onMessage: {
         addListener: (listener: MessageListener) => {
@@ -323,6 +324,53 @@ describe("后台媒体聚合", () => {
       { url: `${BASE}/video.mp4?sig=b&exp=10`, pageTitle: "顶层标题" },
     ]);
     expect(await dispatch({ type: "GET_TAB_MEDIA", tabId: 999 })).toEqual({ response: null });
+  });
+
+  it("同一资源标题冲突时不猜；单条资源只使用可归属且无分歧的页面标题", async () => {
+    await push(main, report(main, [video(signed)], "同一页面标题"));
+    await push(child, report(child, [video(`${signed}#t=1`)], "同一页面标题"));
+    expect((await query()).response?.videos).toMatchObject([{ url: signed, filenamePageTitle: "同一页面标题" }]);
+
+    await push(child, report(child, [video(signed)], "不同页面标题"));
+    expect((await query()).response?.videos[0].filenamePageTitle).toBeUndefined();
+
+    await push(main, report(main, [video(signed, { videoTitle: "顶层视频标题" })], "同一页面标题"));
+    expect((await query()).response?.videos[0].videoTitle).toBe("顶层视频标题");
+    await push(child, report(child, [video(signed, { videoTitle: "嵌入视频标题" })], "同一页面标题"));
+    expect((await query()).response?.videos).toMatchObject([{ url: signed, videoTitle: null, filenamePageTitle: undefined }]);
+
+    await push(main, report(main, [video(signed), video(`${BASE}/other.mp4`)], "同一页面标题"));
+    expect((await query()).response?.videos.every((entry) => entry.filenamePageTitle === undefined)).toBe(true);
+  });
+
+  it("直链优先手改名；空值以后台聚合标题回退并保留资源扩展名", async () => {
+    const url = `${BASE}/clip.webm?token=a`;
+    const downloads = env.chromeMock.downloads;
+    mockQueueOffscreen();
+    try {
+      await push(main, report(main, [video(url, { videoTitle: "聚合标题" })]));
+      const cases = [
+        { requested: "自定/名称.mp4", url: `${url}#t=1`, expected: "自定_名称.webm" },
+        { requested: "", url: `${url}#t=2`, expected: "聚合标题.webm" },
+        { requested: undefined, url: `${BASE}/fallback.mov`, expected: "fallback.mov" },
+      ];
+      for (const [index, entry] of cases.entries()) {
+        downloads.download.mockResolvedValueOnce(50 + index);
+        downloads.search.mockImplementationOnce(async () => [{
+          id: 50 + index, state: "complete", filename: `C:/Downloads/${index} 浏览器编号.webm`,
+        }]);
+        const result = await send({ type: "DOWNLOAD_VIDEO", tabId, url: entry.url, kind: "file", filenameStem: entry.requested }) as { ok: boolean; taskId: string };
+        expect(result.ok).toBe(true);
+        expect(downloads.download).toHaveBeenLastCalledWith(expect.objectContaining({
+          filename: `VideoDownloader/${entry.expected}`, conflictAction: "uniquify",
+        }));
+        expect(await getDirectTask(result.taskId)).toMatchObject({
+          requestedFilename: entry.expected, filename: `${index} 浏览器编号.webm`,
+        });
+      }
+    } finally {
+      await resetDirectDownloadStateForTests();
+    }
   });
 
   it("重查时按文档寻址，部分帧不可注入仍返回活动帧结果", async () => {
@@ -944,6 +992,39 @@ it("已知下载 ID 只按 ID 对账，找不到时不回退同名", async () =>
   expect(search.mock.calls).toEqual([[{ id: 7 }], [{ id: 7 }]]);
 });
 
+it("新导出仅确认本扩展唯一的精确尝试 URL，且返回浏览器实际名称", async () => {
+  const attemptUrl = "blob:chrome-extension://test/12345678-abcd-4321-9012-123456789abc";
+  const search = env.chromeMock.downloads.search;
+  const message = { type: "RECONCILE_MERGED_EXPORT", filename: "clip.mp4", startedAt: 1, attemptUrl };
+  const match = { id: 8, url: attemptUrl, byExtensionId: "test", state: "complete", filename: "C:/Downloads/clip (2).mp4" } as const;
+  const unrelated = [
+    { ...match, id: 9, url: `${attemptUrl}0` },
+    { ...match, id: 10, byExtensionId: "other" },
+    { ...match, id: 11, byExtensionId: undefined },
+  ];
+  search.mockClear();
+  search.mockResolvedValueOnce([...unrelated, match]);
+  expect(await send(message)).toEqual({ status: "saved", chromeDownloadId: 8, actualFilename: "clip (2).mp4" });
+  search.mockResolvedValueOnce(unrelated).mockResolvedValueOnce([match, { ...match, id: 12 }]);
+  for (let i = 0; i < 2; i++) {
+    expect(await send(message)).toEqual({ status: "pending", error: expect.any(String) });
+  }
+  expect(search.mock.calls).toEqual([[{ url: attemptUrl }], [{ url: attemptUrl }], [{ url: attemptUrl }]]);
+});
+
+it("畸形尝试 URL 不使用旧名称查询，已知原生 ID 优先", async () => {
+  const search = env.chromeMock.downloads.search;
+  const message = { type: "RECONCILE_MERGED_EXPORT", filename: "clip.mp4", startedAt: 1 };
+  search.mockClear();
+  for (const attemptUrl of [null, undefined, 9, "", "blob:chrome-extension://test/not-an-identifier", "blob:chrome-extension://other/12345678-abcd-4321-9012-123456789abc"]) {
+    expect(await send({ ...message, attemptUrl })).toEqual({ status: "pending", error: expect.any(String) });
+  }
+  expect(search).not.toHaveBeenCalled();
+  search.mockResolvedValueOnce([]);
+  expect(await send({ ...message, attemptUrl: null, chromeDownloadId: 7 })).toMatchObject({ status: "pending", chromeDownloadId: 7 });
+  expect(search.mock.calls).toEqual([[{ id: 7 }]]);
+});
+
 it("完成事件已确认保存，补查名称失败仍保留 ID 和成功", async () => {
   const downloads = env.chromeMock.downloads;
   const subscribe = vi.spyOn(downloads.onChanged, "addListener");
@@ -957,6 +1038,33 @@ it("完成事件已确认保存，补查名称失败仍保留 ID 和成功", asy
     expect(await saving).toEqual({ ok: true, chromeDownloadId: 1 });
   } finally {
     subscribe.mockRestore();
+  }
+});
+
+it("HLS、DASH 与直播排队后从持久化记录恢复冻结名称", async () => {
+  resetDefaultTaskQueue({ vodConcurrency: 0, liveConcurrency: 0 });
+  mockQueueOffscreen();
+  const starts = [
+    { type: "START_HLS_DOWNLOAD", url: `${BASE}/frozen-vod.m3u8`, filenameStem: "点播/标题", command: "OFFSCREEN_START_TASK", expected: "点播_标题" },
+    { type: "START_DASH_DOWNLOAD", url: `${BASE}/frozen.mpd`, filenameStem: "DASH 标题", command: "OFFSCREEN_START_DASH_TASK", expected: "DASH 标题" },
+    { type: "START_LIVE_RECORDING", url: `${BASE}/frozen-live.m3u8`, filenameStem: "直播标题", command: "OFFSCREEN_START_LIVE", expected: "直播标题" },
+  ];
+  try {
+    for (const { type, url, filenameStem } of starts) {
+      expect(await send({ type, url, filenameStem, tabId: 31 })).toMatchObject({ ok: true });
+    }
+    expect(getDefaultTaskQueue().waiting().map((item) => item.filenameStem)).toEqual(expect.arrayContaining(starts.map(({ expected }) => expected)));
+
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue();
+    env.sendMessage.mockClear();
+    await getAllUnifiedTasks();
+
+    for (const { command, url, expected } of starts) {
+      expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: command, sourceUrl: url, filenameStem: expected }));
+    }
+  } finally {
+    resetDefaultTaskQueue();
   }
 });
 

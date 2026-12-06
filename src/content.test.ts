@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { VideoQueryResponse } from "./types/video";
+import { cleanFilenameStem, fileNameFromUrl, suggestedFilenameStem, type VideoQueryResponse } from "./types/video";
 
 const PAGE_URL = "https://page.example/player";
 const mediaUrl = (name: string) => `https://media.example/${name}`;
 
 class Scope extends EventTarget {
   elements: ElementStub[] = [];
+  structuredData: { textContent: string }[] = [];
 
-  querySelectorAll() {
-    return this.elements;
+  querySelectorAll(selector: string) {
+    return selector === "*" ? this.elements : this.structuredData;
   }
 }
 
@@ -23,6 +24,9 @@ class VideoStub extends ElementStub {
   videoHeight = 0;
   duration = NaN;
   sources: { src: string }[] = [];
+  title = "";
+
+  getAttribute(name: string) { return name === "title" ? this.title : null; }
 
   constructor(public src: string) {
     super();
@@ -91,6 +95,7 @@ beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
   documentScope.elements = [];
+  documentScope.structuredData = [];
   ObserverStub.active.clear();
   sendMessage.mockClear();
   addMessageListener.mockClear();
@@ -141,6 +146,42 @@ describe("content media detection", () => {
       expect.objectContaining({ url: sourceUrl, sources: ["video-element"] }),
     ]));
     expect([...ObserverStub.active.keys()]).toEqual([documentScope, outer, inner]);
+  });
+
+  it("只关联当前媒体 URL 的标题，并报告标题单独变化与冲突", async () => {
+    const video = new VideoStub(mediaUrl("selected.mp4"));
+    video.title = "视频标题";
+    const other = mediaUrl("other.m3u8?key=1");
+    video.sources = [{ src: other }];
+    documentScope.elements = [video];
+    documentScope.structuredData = [{ textContent: JSON.stringify({ "@graph": [
+      { "@type": "VideoObject", name: "结构化标题", contentUrl: other },
+      { "@type": "VideoObject", name: "另一条地址", contentUrl: mediaUrl("other.m3u8?key=2") },
+      { "@type": "VideoObject", name: "优先级较低", contentUrl: video.src },
+    ] }) }];
+    await startContent();
+    const findTitle = (url: string) => reports().at(-1)?.videos.find((item) => item.url === url)?.videoTitle;
+    expect(findTitle(video.src)).toBe("视频标题");
+    expect(findTitle(other)).toBe("结构化标题");
+    video.title = "更新后的标题";
+    ObserverStub.active.get(documentScope)!.notify();
+    vi.advanceTimersByTime(300);
+    expect(findTitle(video.src)).toBe("更新后的标题");
+    documentScope.elements.push(Object.assign(new VideoStub(video.src), { title: "冲突标题" }));
+    ObserverStub.active.get(documentScope)!.notify();
+    vi.advanceTimersByTime(300);
+    expect(findTitle(video.src)).toBeNull();
+  });
+
+  it("按标题、可归属页面标题、解码后的 URL 基名回退，保留中文和实际扩展名", () => {
+    const url = mediaUrl("%E4%B8%AD%E6%96%87.webm?token=123");
+    expect(suggestedFilenameStem({ url, videoTitle: "视频标题", filenamePageTitle: "页面" })).toBe("视频标题");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "页面" })).toBe("页面");
+    expect(suggestedFilenameStem({ url })).toBe("中文");
+    expect(cleanFilenameStem(" ..中文/\\标题\u0000?.mp4 ")).toBe("中文__标题__");
+    expect(cleanFilenameStem("NUL.tar")).toBe("_NUL.tar");
+    expect(cleanFilenameStem("汉".repeat(100))).toBe("汉".repeat(60));
+    expect(fileNameFromUrl(url, "file", undefined, "手改")).toBe("手改.webm");
   });
 
   it("DOM 与 Performance 不上报 FLV，连查询参数伪装成受支持后缀也不接受", async () => {

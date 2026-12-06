@@ -37,6 +37,9 @@ export interface LiveRecordingTask {
   /** 卡片上展示的原始播放列表地址 */
   sourceUrl: string;
 
+  /** 启动时确定的下载文件基名 */
+  filenameStem?: string;
+
   /** 实际用于刷新的媒体播放列表地址 */
   url: string;
 

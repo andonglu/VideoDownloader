@@ -170,19 +170,38 @@ export async function launchExtension({
       // 导出验收会把文件真的写出来；指定目录避免落到用户真实的下载目录
       ...(downloadsPath ? { downloadsPath } : {}),
       ...(channel ? { channel } : {}),
-      args: [
-        `--disable-extensions-except=${dist}`,
-        `--load-extension=${dist}`,
-        "--disable-features=DisableLoadExtensionCommandLineSwitch",
-      ],
+      ...(channel === "chrome" ? {
+        ignoreDefaultArgs: ["--disable-extensions"],
+        args: ["--enable-unsafe-extension-debugging"],
+      } : {
+        args: [
+          `--disable-extensions-except=${dist}`,
+          `--load-extension=${dist}`,
+          "--disable-features=DisableLoadExtensionCommandLineSwitch",
+        ],
+      }),
     }
   );
 
-  let serviceWorker = context.serviceWorkers()[0];
+  let loadedId;
+  if (channel === "chrome") {
+    const cdp = await context.browser().newBrowserCDPSession();
+    try {
+      ({ id: loadedId } = await cdp.send("Extensions.loadUnpacked", { path: dist }));
+    } catch (error) {
+      await context.close().catch(() => {});
+      throw error;
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  }
+  const matches = (worker) => !loadedId || worker.url().startsWith(`chrome-extension://${loadedId}/`);
+  let serviceWorker = context.serviceWorkers().find(matches);
 
   if (!serviceWorker) {
     try {
       serviceWorker = await context.waitForEvent("serviceworker", {
+        predicate: matches,
         timeout: 20000,
       });
     } catch (error) {

@@ -1,9 +1,11 @@
 /**
  * V0.3.3-Direct 真实浏览器验收：普通文件进入统一任务列表、
- * 完成后保留、弹窗重开仍在、按任务 ID 删除后刷新不再出现。
+ * 完成后保留、弹窗重开仍在、按任务 ID 删除后刷新不再出现；
+ * 同时验证标题命名、手改名、元数据更新及重名落盘。
  *
- * 运行：先 npm run build，再 npm run e2e:v033:direct
+ * 运行：用已构建的 dist 执行 npm run e2e:v033:direct
  */
+import assert from "node:assert/strict";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
@@ -20,40 +22,59 @@ import {
 
 const ROOT = path.resolve(".");
 const DIST = path.join(ROOT, "dist");
-const ARTIFACTS = fs.mkdtempSync(
-  path.join(os.tmpdir(), "vd-e2e-direct-artifacts-")
-);
-const PORT = 8099;
-const BASE = `http://localhost:${PORT}`;
+const TEMP = fs.mkdtempSync(path.join(os.tmpdir(), "vd-e2e-direct-"));
 const PAGE = "/e2e/v033-direct-test.html";
-const SAMPLE = path.join(ROOT, "e2e", "fixtures", "direct-tiny.mp4");
-
-if (!fs.existsSync(SAMPLE)) {
-  fs.mkdirSync(path.dirname(SAMPLE), { recursive: true });
-  const bytes = Buffer.alloc(64 * 1024, 0x61);
-  fs.writeFileSync(SAMPLE, bytes);
-}
-
-const userDataDir = fs.mkdtempSync(
-  path.join(os.tmpdir(), "vd-e2e-direct-profile-")
-);
-const downloadsPath = fs.mkdtempSync(
-  path.join(os.tmpdir(), "vd-e2e-direct-downloads-")
-);
+const SAMPLE = "/e2e/fixtures/direct-tiny.mp4";
+const SECOND = "/e2e/fixtures/direct-second.mp4";
+const sampleBytes = fs.readFileSync(path.join(ROOT, SAMPLE));
+// 两次同名下载使用不同内容，能检测首次下载是否被覆盖。
+const secondBytes = Buffer.from(sampleBytes);
+secondBytes[secondBytes.length - 1] ^= 0xff;
+const downloadsPath = path.join(TEMP, "downloads");
+const userDataDir = path.join(TEMP, "profile");
+fs.mkdirSync(downloadsPath);
+fs.mkdirSync(path.join(userDataDir, "Default"), { recursive: true });
+fs.writeFileSync(path.join(userDataDir, "Default", "Preferences"), JSON.stringify({
+  download: { default_directory: downloadsPath, prompt_for_download: false },
+}));
+console.log(`E2E 临时目录：${TEMP}`);
 
 const { check, finish } = createChecker();
 
-function clickDownloadFn() {
-  const card = [...document.querySelectorAll(".video-card")].find((c) =>
-    (c.querySelector(".video-url")?.textContent ?? "").includes(
-      "direct-tiny.mp4"
-    )
-  );
-  const btn = card?.querySelector(".download-btn");
-  if (!(btn instanceof HTMLButtonElement)) return "missing";
-  if (btn.disabled) return "disabled";
-  btn.click();
-  return "clicked";
+const directRow = '.download-task[data-task-kind="direct"]';
+const filenameLabel = "文件名（不含扩展名）";
+
+function cardFor(popup, url) {
+  return popup.locator(".video-card").filter({
+    has: popup.locator(`.video-url[title=${JSON.stringify(url)}]`),
+  });
+}
+
+async function readSavedFile(popup, status, url) {
+  const id = Number(await status.getAttribute("data-chrome-download-id"));
+  assert.ok(Number.isInteger(id) && id > 0, "完成任务未绑定原生下载 ID");
+  const [item] = await popup.evaluate((downloadId) => chrome.downloads.search({ id: downloadId }), id);
+  assert.equal(item?.state, "complete", `原生下载 ${id} 尚未完成`);
+  assert.equal(item.url, url, `原生下载 ${id} 绑定了错误的资源`);
+  assert.ok(item.exists, `浏览器报告文件不存在：${item.filename}`);
+  const relative = path.relative(downloadsPath, item.filename);
+  assert.ok(relative && !relative.startsWith("..") && !path.isAbsolute(relative),
+    `下载未写入隔离目录：${item.filename}`);
+  const filename = path.basename(item.filename);
+  assert.equal(await status.getAttribute("data-task-filename"), filename, "任务未展示实际落盘名");
+  assert.equal(await status.locator("[data-save-actual-filename]").textContent(), filename,
+    "保存状态未展示实际落盘名");
+  return { id, path: item.filename, filename };
+}
+
+async function downloadNext(popup, card, url) {
+  const rows = popup.locator(directRow);
+  const existing = await rows.evaluateAll((items) => items.map((item) => item.getAttribute("data-task-id")));
+  const unseen = existing.map((id) => `:not([data-task-id=${JSON.stringify(id)}])`).join("");
+  await card.getByRole("button", { name: "下载", exact: true }).click();
+  const status = popup.locator(`${directRow}${unseen} [data-task-status="completed"]`);
+  await status.waitFor({ timeout: 60000 });
+  return readSavedFile(popup, status, url);
 }
 
 function readDirectRowFn() {
@@ -73,13 +94,22 @@ function readDirectRowFn() {
   };
 }
 
-const staticServer = await startStaticServer({ root: ROOT, port: PORT });
+const staticServer = await startStaticServer({
+  root: ROOT,
+  port: 0,
+  routes: {
+    [SECOND]: { headers: { "Content-Type": "video/mp4" }, body: secondBytes },
+  },
+});
+const BASE = `http://localhost:${staticServer.address().port}`;
 let session;
+let stage = "启动 Chromium";
 
 try {
   session = await launchExtension({
     dist: DIST,
     browsersPath: path.join(ROOT, ".pw-browsers"),
+    channel: process.env.E2E_CHANNEL || undefined,
     userDataDir,
     downloadsPath,
   });
@@ -88,61 +118,52 @@ try {
   await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
 
   let popup = await openPopup(session.context, session.extensionId);
+  popup.setDefaultTimeout(15000);
+  const cdp = await session.context.newCDPSession(popup);
+  try {
+    // 使用 Chrome 下载管理器及隔离配置；CDP 的 allow 会用网络响应名。
+    await cdp.send("Browser.setDownloadBehavior", { behavior: "default" });
+  } finally {
+    await cdp.detach();
+  }
   await refreshFrom(popup, testPage);
 
-  const detected = await popup
-    .waitForFunction(
-      () =>
-        [...document.querySelectorAll(".video-url")].some((el) =>
-          (el.textContent ?? "").includes("direct-tiny.mp4")
-        ),
-      { timeout: 20000 }
-    )
-    .then(() => true)
-    .catch(() => false);
+  stage = "检测标题并用默认名下载";
+  const sampleUrl = `${BASE}${SAMPLE}`;
+  const secondUrl = `${BASE}${SECOND}`;
+  const firstCard = cardFor(popup, sampleUrl);
+  const firstInput = firstCard.getByRole("textbox", { name: filenameLabel, exact: true });
+  await firstInput.waitFor({ timeout: 20000 });
+  assert.equal(await firstInput.inputValue(), "默认视频标题");
+  check("N1", "默认基名来自资源标题而非页面标题或 URL", true);
+  check("D0", "检测到普通 MP4 样本", true);
 
-  check("D0", "检测到普通 MP4 样本", detected, "卡片未出现");
-  if (!detected) throw new Error("sample not detected");
-
-  const started = await popup.evaluate(clickDownloadFn);
-  const appeared = await popup
-    .waitForFunction(
-      () =>
-        !!document.querySelector('.download-task[data-task-kind="direct"]'),
-      { timeout: 20000 }
-    )
-    .then(() => true)
-    .catch(() => false);
-
+  await firstCard.getByRole("button", { name: "下载", exact: true }).click();
+  const appeared = await popup.locator(directRow).waitFor({ timeout: 20000 })
+    .then(() => true).catch(() => false);
   const mid = await popup.evaluate(readDirectRowFn);
   check(
     "D1",
     "开始下载后统一列表出现 Direct 任务",
-    started === "clicked" && appeared && Boolean(mid?.taskId),
-    JSON.stringify({ started, appeared, mid })
+    appeared && Boolean(mid?.taskId),
+    JSON.stringify({ appeared, mid })
   );
 
-  const completed = await popup
-    .waitForFunction(
-      () =>
-        document
-          .querySelector(
-            '.download-task[data-task-kind="direct"] [data-task-status="completed"]'
-          ) != null,
-      { timeout: 60000 }
-    )
-    .then(() => true)
-    .catch(() => false);
+  const firstStatus = popup.locator(`${directRow} [data-task-status="completed"]`);
+  await firstStatus.waitFor({ timeout: 60000 });
+  const first = await readSavedFile(popup, firstStatus, sampleUrl);
+  assert.equal(first.filename, "默认视频标题.mp4");
+  assert.deepEqual(fs.readFileSync(first.path), sampleBytes);
+  check("N2", "不编辑直接下载，中文标题与实际 MP4 扩展名落盘", true, first.filename);
 
   const done = await popup.evaluate(readDirectRowFn);
   check(
     "D2",
     "Direct 下载完成后仍留在统一列表，且无重新导出",
-    completed &&
-      done?.status === "completed" &&
+    done?.status === "completed" &&
       done.hasDelete === true &&
       done.hasReexport === false,
-    JSON.stringify({ completed, done })
+    JSON.stringify({ done })
   );
 
   const taskId = done?.taskId;
@@ -162,9 +183,11 @@ try {
     JSON.stringify({ taskId, surfaces })
   );
 
-  await popup.close().catch(() => {});
+  stage = "任务重开、定位与删除回归";
+  await popup.close();
   popup = await openPopup(session.context, session.extensionId);
-  await popup.waitForTimeout(1000);
+  popup.setDefaultTimeout(15000);
+  await popup.locator(`${directRow} [data-task-status="completed"]`).waitFor();
   const afterReload = await popup.evaluate(readDirectRowFn);
   check(
     "D3",
@@ -205,14 +228,9 @@ try {
     btn.click();
     return "clicked";
   });
-  const disappeared = await popup
-    .waitForFunction(
-      () =>
-        !document.querySelector('.download-task[data-task-kind="direct"]'),
-      { timeout: 15000 }
-    )
-    .then(() => true)
-    .catch(() => false);
+  const disappeared = await popup.locator(directRow)
+    .waitFor({ state: "detached", timeout: 15000 })
+    .then(() => true).catch(() => false);
 
   await refreshFrom(popup, testPage);
   const afterRefresh = await popup.evaluate(readDirectRowFn);
@@ -223,9 +241,38 @@ try {
     JSON.stringify({ deleted, disappeared, afterRefresh })
   );
 
-  await shoot(popup, path.join(ARTIFACTS, "v033-direct.png"));
+  stage = "手改名与媒体元数据刷新";
+  const currentCard = cardFor(popup, sampleUrl);
+  const currentInput = currentCard.getByRole("textbox", { name: filenameLabel, exact: true });
+  const customStem = "手动命名测试";
+  await currentInput.fill(customStem);
+  await testPage.getByRole("button", { name: "更新视频标题", exact: true }).click();
+  // 等推荐名真实变化，再检查输入，避免只读到刷新前的草稿。
+  await currentCard.getByPlaceholder("更新后的视频标题", { exact: true }).waitFor();
+  assert.equal(await currentInput.inputValue(), customStem);
+  check("N3", "标题更新已反映到推荐名，不覆盖同卡片的手改名", true);
+
+  stage = "下载手改名与第二资源同名下载";
+  const manual = await downloadNext(popup, currentCard, sampleUrl);
+  assert.equal(manual.filename, `${customStem}.mp4`);
+  assert.deepEqual(fs.readFileSync(manual.path), sampleBytes);
+  check("N4", "下载采用手改名而非更新后的推荐名", true, manual.filename);
+
+  const secondCard = cardFor(popup, secondUrl);
+  const secondInput = secondCard.getByRole("textbox", { name: filenameLabel, exact: true });
+  assert.equal(await secondInput.inputValue(), "第二段视频标题");
+  await secondInput.fill(customStem);
+  const duplicate = await downloadNext(popup, secondCard, secondUrl);
+  assert.notEqual(duplicate.id, manual.id);
+  assert.match(duplicate.filename, /^手动命名测试\s*\([1-9]\d*\)\.mp4$/u);
+  assert.deepEqual(fs.readFileSync(duplicate.path), secondBytes);
+  assert.deepEqual(fs.readFileSync(manual.path), sampleBytes);
+  check("N5", "同名下载由 Chromium 编号，两个文件均在且原内容未覆盖", true,
+    `${manual.filename}, ${duplicate.filename}`);
+
+  await shoot(popup, path.join(TEMP, "v033-direct.png"));
 } catch (error) {
-  check("DX", "脚本执行", false, String(error));
+  check("DX", stage, false, error.stack ?? String(error));
 } finally {
   await session?.context.close().catch(() => {});
   await closeServer(staticServer);

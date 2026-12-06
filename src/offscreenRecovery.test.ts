@@ -602,6 +602,39 @@ describe("V0.3.4 导出恢复对账（Offscreen）", () => {
     });
   });
 
+  it("丢失回执时发出持久化 Blob URL，采用原生 ID 和实际去重名称但不再派发", async () => {
+    const taskId = "reconcile-attempt-url";
+    const attemptUrl = "blob:chrome-extension://test-extension/current";
+    const filename = "VideoDownloader/视频标题.ts";
+    await seedPendingExport(taskId, {
+      filenameStem: "视频标题",
+      export: { status: "saving", filename, attemptUrl, startedAt: 3_000, updatedAt: 3_000 },
+      audioExport: undefined,
+    });
+    await withReconcile({ status: "saved", chromeDownloadId: 43, actualFilename: "视频标题 (2).ts" }, restoreHls);
+
+    expect(reconcileMessages()).toMatchObject([{ filename, attemptUrl, startedAt: 3_000 }]);
+    const expected = { status: "saved", filename, attemptUrl, actualFilename: "视频标题 (2).ts", chromeDownloadId: 43 };
+    expect(await getTask(taskId)).toMatchObject({ filenameStem: "视频标题", export: expected });
+    const last = broadcasts(taskId).at(-1);
+    expect(last).toMatchObject({ filenameStem: "视频标题", export: expected });
+    expectFreshBroadcastWithoutExport(last);
+  });
+
+  it("新尝试不能使用未附原生 ID 的按名结果", async () => {
+    const taskId = "reconcile-attempt-legacy-response";
+    const attemptUrl = "blob:chrome-extension://test-extension/current";
+    await seedPendingExport(taskId, {
+      export: { status: "saving", filename: "VideoDownloader/同名.ts", attemptUrl, updatedAt: 3_000 },
+      audioExport: undefined,
+    });
+    await withReconcile({ status: "saved" }, restoreHls);
+
+    const last = broadcasts(taskId).at(-1);
+    expect(last?.export).toMatchObject({ status: "unknown", attemptUrl });
+    expectFreshBroadcastWithoutExport(last);
+  });
+
   it("保存中的独立音轨用自己的下载 ID 恢复，不改已保存的视频回执", async () => {
     const taskId = "v034-reconcile-audio-receipt";
     const video = { status: "saved" as const, filename: "VideoDownloader/a.mp4", actualFilename: "a (1).mp4", chromeDownloadId: 41, updatedAt: 3_000 };

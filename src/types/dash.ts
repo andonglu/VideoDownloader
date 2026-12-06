@@ -201,6 +201,9 @@ export interface DashDownloadTask {
   /** 卡片上展示的 MPD 地址 */
   sourceUrl: string;
 
+  /** 启动时确定的下载文件基名 */
+  filenameStem?: string;
+
   status: DashDownloadStatus;
 
   /** 当前下载的视频 Representation */
@@ -270,6 +273,9 @@ export interface DashExportState {
 
   /** 此次保存的可信原生下载 ID */
   chromeDownloadId?: number;
+
+  /** 派发前记录的唯一 Blob URL，用于丢失原生回执时对账 */
+  attemptUrl?: string;
 
   /** 落盘字节数 */
   bytes?: number;

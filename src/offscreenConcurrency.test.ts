@@ -399,7 +399,7 @@ function installDashFetch(): void {
   );
 }
 
-async function seedDash(taskId: string): Promise<void> {
+async function seedDash(taskId: string, filenameStem?: string): Promise<void> {
   installDashFetch();
   // 启动会自动保存；先让它明确失败，测试再控制下一次派发。
   env.gates.exportResult = { ok: false, error: "fixture initial save failure" };
@@ -409,6 +409,7 @@ async function seedDash(taskId: string): Promise<void> {
     taskId,
     tabId: 5,
     sourceUrl: `${BASE}/dash/manifest.mpd`,
+    filenameStem,
   });
   await waitUntil(() => lastDash(taskId)?.status === "completed");
   await waitUntil(
@@ -1539,7 +1540,9 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
 
   it("DASH 保存意图未落库时不派发，恢复写入后可重试", async () => {
     const taskId = "dash-save-intent-write-failure";
-    await seedDash(taskId);
+    await seedDash(taskId, "手改标题");
+    const initialExport = (await hlsStorage.getDashTask(taskId))?.export;
+    expect(initialExport).toMatchObject({ status: "failed", filename: "VideoDownloader/手改标题.mp4" });
     const put = hlsStorage.putDashTask;
     const writer = vi.spyOn(hlsStorage, "putDashTask").mockImplementation(async (record) => {
       if (record.taskId === taskId && record.export?.status === "saving") throw new Error("save intent write failed");
@@ -1555,7 +1558,12 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
       writer.mockRestore();
     }
     expect(await send({ type: "OFFSCREEN_EXPORT_DASH_TASK", taskId })).toEqual({ ok: true });
-    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(1);
+    const saved = await hlsStorage.getDashTask(taskId);
+    expect(saved).toMatchObject({ filenameStem: "手改标题", export: { status: "saved", filename: initialExport?.filename } });
+    expect(saved?.export?.attemptUrl).not.toBe(initialExport?.attemptUrl);
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toEqual([
+      expect.objectContaining({ filename: initialExport?.filename, url: saved?.export?.attemptUrl }),
+    ]);
   });
 
   it.each(["hls", "live", "dash"] as const)("%s 保存完成后写回可信回执，不覆盖请求名", async (kind) => {
@@ -1590,7 +1598,7 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     env.gates.exportResult = undefined;
     expect(await send({ type: merge, taskId })).toMatchObject({ ok: false });
     expect((await read(taskId))?.export?.status).toBe("unknown");
-    env.gates.reconcileResult = { status: "failed", error: "原生下载已中断" };
+    env.gates.reconcileResult = { status: "failed", chromeDownloadId: 81, error: "原生下载已中断" };
     const count = (type: string) => env.sent.filter((message) => message.type === type).length;
     expect(await send({ type: retry, taskId })).toEqual({ ok: false, error: "请先确认保存结果" });
     expect(count("RECONCILE_MERGED_EXPORT")).toBe(0);

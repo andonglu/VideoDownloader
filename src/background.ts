@@ -1,6 +1,8 @@
 import {
+  cleanFilenameStem,
   fileNameFromUrl,
   stableId,
+  suggestedFilenameStem,
   type DetectedVideo,
   type VideoQueryResponse,
   type VideoSizeResponse,
@@ -66,6 +68,7 @@ import {
   downloadBasename,
   exportFilenamePattern,
   isChromeDownloadId,
+  reconcileExportAttempt,
   type ExportSaveResponse,
   type ReconcileMergedExportResponse,
 } from "./services/exportReconcile";
@@ -275,6 +278,18 @@ function mediaUrl(url: string): string | null {
   }
 }
 
+function resolveFilenameStem(tabId: number, url: string, requested: unknown): string {
+  const cleaned = cleanFilenameStem(requested);
+  if (cleaned) return cleaned;
+
+  const state = tabMedia.get(tabId);
+  const normalized = mediaUrl(url);
+  const video = state && normalized
+    ? aggregateTabMedia(state).videos.find((candidate) => mediaUrl(candidate.url) === normalized)
+    : undefined;
+  return suggestedFilenameStem(video ?? { url });
+}
+
 function validHttpUrl(url: string): boolean {
   return mediaUrl(url) !== null;
 }
@@ -406,6 +421,7 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
   const top = state.reports.get(0);
   const pageTitle = top?.pageTitle ?? fallbackTitle;
   const videos = new Map<string, DetectedVideo>();
+  const filenamePageTitles = new Set<string>();
   let updatedAt = 0;
   const sizeRank = { unknown: 0, estimated: 1, known: 2 };
 
@@ -413,6 +429,11 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
     const url = mediaUrl(video?.url);
     if (!url || !Array.isArray(video.sources)) return;
     const previous = videos.get(url);
+    const title = video.videoTitle === null ? null :
+      typeof video.videoTitle === "string" ? video.videoTitle.trim().slice(0, 512) || undefined : undefined;
+    const previousTitle = previous?.videoTitle;
+    const videoTitle = title === undefined ? previousTitle :
+      previousTitle === undefined || previousTitle === title ? title : null;
     const betterSize = !previous || (video.sizeBytes !== undefined &&
       (previous.sizeBytes === undefined || sizeRank[video.sizeStatus] > sizeRank[previous.sizeStatus]));
     videos.set(url, {
@@ -428,6 +449,8 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
       sizeBytes: betterSize ? video.sizeBytes : previous?.sizeBytes,
       sizeStatus: betterSize ? video.sizeStatus : previous!.sizeStatus,
       pageTitle,
+      videoTitle,
+      filenamePageTitle: undefined,
       detectedAt: Math.min(previous?.detectedAt ?? Infinity, video.detectedAt),
       updatedAt: Math.max(previous?.updatedAt ?? 0, video.updatedAt),
     });
@@ -440,12 +463,21 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
     if (!report) continue;
     updatedAt = Math.max(updatedAt, report.updatedAt);
     report.videos.forEach(add);
+    if (report.videos.some((video) => mediaUrl(video?.url) && Array.isArray(video.sources)) &&
+        typeof report.pageTitle === "string" && report.pageTitle.trim()) {
+      filenamePageTitles.add(report.pageTitle.trim());
+    }
   }
   for (const frameId of frameIds) state.network.get(frameId)?.forEach(add);
+  const list = [...videos.values()];
+  if (list.length === 1 && list[0].videoTitle !== null && filenamePageTitles.size === 1) {
+    list[0].filenamePageTitle = filenamePageTitles.values().next().value;
+  }
   return {
     type: "VIDEOS_FOUND",
-    videos: [...videos.values()],
+    videos: list,
     pageUrl: state.frames.get(0)?.url ?? "",
+    documentId: state.frames.get(0)?.documentId,
     pageTitle,
     updatedAt: updatedAt || Date.now(),
   };
@@ -535,7 +567,7 @@ function onMediaNavigation(
   invalidateMediaReads(tabId, state);
   if (frameId === 0 && !sameDocument) {
     clearTabMedia(tabId);
-    broadcastTabVideos(tabId, { type: "VIDEOS_FOUND", videos: [], pageUrl: url, pageTitle: "", updatedAt: Date.now() });
+    broadcastTabVideos(tabId, { type: "VIDEOS_FOUND", videos: [], pageUrl: url, documentId, pageTitle: "", updatedAt: Date.now() });
     return;
   }
   if (sameDocument) {
@@ -1525,6 +1557,7 @@ async function hydrateDashTasks(epoch: number): Promise<void> {
       mode: "start",
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
+      filenameStem: task.filenameStem,
       videoRepresentationId: task.videoRepresentationId ?? null,
       audioRepresentationId: task.audioRepresentationId ?? null,
       priority: 0,
@@ -1577,6 +1610,7 @@ async function hydrateDashTasks(epoch: number): Promise<void> {
         mode: "start",
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
+        filenameStem: task.filenameStem,
         videoRepresentationId: task.videoRepresentationId ?? null,
         audioRepresentationId: task.audioRepresentationId ?? null,
         priority: 0,
@@ -1611,6 +1645,7 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
       mode: "start",
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
+      filenameStem: task.filenameStem,
       variantUri: record.variantUri,
       priority: 0,
       enqueuedAt: task.startedAt,
@@ -1671,6 +1706,7 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
       mode: recoveringLive ? "resume" : "start",
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
+      filenameStem: task.filenameStem,
       variantUri: record.variantUri,
       priority: 0,
       enqueuedAt: task.startedAt,
@@ -1734,6 +1770,7 @@ async function hydrateDownloadGeneration(epoch: number): Promise<void> {
         mode: "start",
         tabId: snapshot.tabId,
         sourceUrl: snapshot.sourceUrl,
+        filenameStem: snapshot.filenameStem,
         variantUri: record.variantUri ?? null,
         priority: 0,
         enqueuedAt: snapshot.startedAt,
@@ -1777,6 +1814,7 @@ async function hydrateDownloadGeneration(epoch: number): Promise<void> {
           mode: "start",
           tabId: snapshot.tabId,
           sourceUrl: snapshot.sourceUrl,
+          filenameStem: snapshot.filenameStem,
           variantUri: record.variantUri ?? null,
           priority: 0,
           enqueuedAt: snapshot.startedAt,
@@ -1993,6 +2031,7 @@ async function persistNeverStartedHls(
         taskId: task.id,
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
+        filenameStem: task.filenameStem ?? saved?.filenameStem ?? previous?.filenameStem,
         variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
@@ -2064,6 +2103,7 @@ async function persistNeverStartedLive(
         taskId: task.id,
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
+        filenameStem: task.filenameStem ?? saved?.filenameStem ?? previous?.filenameStem,
         variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
@@ -2420,6 +2460,7 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         taskId: item.id,
         tabId: item.tabId,
         sourceUrl: item.sourceUrl,
+        filenameStem: item.filenameStem,
         variantUri: item.variantUri ?? null,
       });
     }
@@ -2435,6 +2476,7 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         taskId: item.id,
         tabId: item.tabId,
         sourceUrl: item.sourceUrl,
+        filenameStem: item.filenameStem,
         videoRepresentationId: item.videoRepresentationId ?? null,
         audioRepresentationId: item.audioRepresentationId ?? null,
       });
@@ -2478,6 +2520,7 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
       taskId: item.id,
       tabId: item.tabId,
       sourceUrl: item.sourceUrl,
+      filenameStem: item.filenameStem,
       variantUri: item.variantUri ?? null,
     });
   }
@@ -2724,10 +2767,11 @@ async function startDirectChromeDownload(
 
   directStartsInFlight.add(task.id);
   try {
-    const leaf =
+    const leaf = task.requestedFilename ?? (
       task.filename && task.filename.includes(".")
         ? task.filename
-        : fileNameFromUrl(task.sourceUrl, "file");
+        : fileNameFromUrl(task.sourceUrl, "file")
+    );
     const attempt: DirectDownloadTask = {
       ...task,
       startAttemptId: crypto.randomUUID(),
@@ -2942,18 +2986,20 @@ async function startDirectDownload(
   tabId: number,
   sourceUrl: string,
   kind: "file" | "unknown" | "hls" | "dash" = "file",
-  extension?: "flv"
+  extension?: "flv",
+  requestedStem?: unknown
 ): Promise<DirectDownloadTask> {
+  const filename = fileNameFromUrl(sourceUrl, kind, extension, resolveFilenameStem(tabId, sourceUrl, requestedStem));
   await hydrateDownloadTasks();
 
   const now = Date.now();
-  const filename = fileNameFromUrl(sourceUrl, kind, extension);
   const task: DirectDownloadTask = {
     id: createDirectTaskId(now),
     tabId,
     sourceUrl,
     status: "queued",
     bytes: 0,
+    requestedFilename: filename,
     filename,
     startAttemptId: null,
     startedAt: now,
@@ -3166,7 +3212,8 @@ async function startHlsDownload(
   tabId: number,
   sourceUrl: string,
   variantUri: string | null,
-  priority = 0
+  priority: number,
+  filenameStem: string
 ): Promise<HlsDownloadTask> {
   await hydrateDownloadTasks();
   // 同一卡片重新下载时先清理旧任务，避免任务表累积
@@ -3180,6 +3227,7 @@ async function startHlsDownload(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
+    filenameStem,
     url: sourceUrl,
     status: "queued",
     total: 0,
@@ -3198,6 +3246,7 @@ async function startHlsDownload(
         taskId: task.id,
         tabId,
         sourceUrl,
+        filenameStem,
         variantUri,
         startedAt: now,
       })
@@ -3214,6 +3263,7 @@ async function startHlsDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
+    filenameStem,
     variantUri,
     priority,
   };
@@ -3240,7 +3290,8 @@ async function startLiveRecording(
   tabId: number,
   sourceUrl: string,
   variantUri: string | null,
-  priority = 0
+  priority: number,
+  filenameStem: string
 ): Promise<LiveRecordingTask> {
   await hydrateDownloadTasks();
   clearLiveForSource(tabId, sourceUrl);
@@ -3253,6 +3304,7 @@ async function startLiveRecording(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
+    filenameStem,
     url: sourceUrl,
     status: "queued",
     kind: "undetermined",
@@ -3274,6 +3326,7 @@ async function startLiveRecording(
         taskId: task.id,
         tabId,
         sourceUrl,
+        filenameStem,
         variantUri,
         startedAt: now,
       })
@@ -3290,6 +3343,7 @@ async function startLiveRecording(
     mode: "start" as const,
     tabId,
     sourceUrl,
+    filenameStem,
     variantUri,
     priority,
   };
@@ -3410,6 +3464,7 @@ async function controlLiveRecording(
         mode: startOrResumeMode(taskId),
         tabId: local.tabId,
         sourceUrl: local.sourceUrl,
+        filenameStem: local.filenameStem ?? saved?.filenameStem,
         variantUri:
           saved?.variantUri ??
           (await getLiveTask(taskId).catch(() => undefined))?.variantUri ??
@@ -3578,13 +3633,14 @@ async function waitForDownload(
 /**
  * 对账一次「已发起但结果未确认」的保存。
  *
- * 已知 ID 时不按名字回退。无 ID 时沿用请求名与时间窗推断状态，
- * 但不从同名记录补发可定位回执。
+ * 优先按原生 ID 对账；新记录无 ID 时只查该次保存的唯一 Blob URL。
+ * 只有没有尝试标识的旧记录才沿用文件名和时间窗推断，且不补发回执。
  */
 async function reconcileMergedExport(
   filename: string,
   startedAt: number,
-  chromeDownloadId?: number
+  chromeDownloadId?: number,
+  attemptUrl?: unknown
 ): Promise<ReconcileMergedExportResponse> {
   if (isChromeDownloadId(chromeDownloadId)) {
     const item = await findDownload(chromeDownloadId);
@@ -3593,6 +3649,21 @@ async function reconcileMergedExport(
     const status = classifyReconcileDownloads([item]);
     const actualFilename = item.state === "complete" ? downloadBasename(item.filename) : undefined;
     return { ...status, chromeDownloadId, ...(actualFilename ? { actualFilename } : {}) };
+  }
+
+  if (attemptUrl !== undefined) {
+    const extensionId = chrome.runtime.id;
+    const prefix = `blob:chrome-extension://${extensionId}/`;
+    if (!extensionId || typeof attemptUrl !== "string" || !attemptUrl.startsWith(prefix) ||
+        !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(attemptUrl.slice(prefix.length))) {
+      return { status: "pending", error: "无效的保存尝试地址" };
+    }
+    try {
+      const records = await chrome.downloads.search({ url: attemptUrl });
+      return reconcileExportAttempt(records, attemptUrl, extensionId);
+    } catch (error) {
+      return { status: "pending", error: String(error) };
+    }
   }
 
   if (!filename || !Number.isFinite(startedAt)) {
@@ -3682,6 +3753,7 @@ async function controlHlsDownload(
       mode: startOrResumeMode(taskId),
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
+      filenameStem: task.filenameStem ?? saved?.filenameStem,
       variantUri:
         saved?.variantUri ??
         (await getTask(taskId).catch(() => undefined))?.variantUri ??
@@ -3736,7 +3808,8 @@ async function startDashDownload(
   sourceUrl: string,
   videoRepresentationId: string | null,
   audioRepresentationId: string | null,
-  priority = 0
+  priority: number,
+  filenameStem: string
 ): Promise<{ taskId: string }> {
   await hydrateDownloadTasks();
   clearDashForSource(tabId, sourceUrl);
@@ -3748,6 +3821,7 @@ async function startDashDownload(
     id: taskId,
     tabId,
     sourceUrl,
+    filenameStem,
     status: "queued",
     videoRepresentationId: videoRepresentationId ?? undefined,
     audioRepresentationId: audioRepresentationId ?? undefined,
@@ -3772,6 +3846,7 @@ async function startDashDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
+    filenameStem,
     videoRepresentationId,
     audioRepresentationId,
     priority,
@@ -3846,6 +3921,7 @@ async function controlDashDownload(
       mode: local.status === "paused" ? "resume" : startOrResumeMode(taskId),
       tabId: local.tabId,
       sourceUrl: local.sourceUrl,
+      filenameStem: local.filenameStem ?? saved?.filenameStem,
       videoRepresentationId:
         saved?.videoRepresentationId ??
         local.videoRepresentationId ??
@@ -4365,7 +4441,8 @@ chrome.runtime.onMessage.addListener(
         tabId,
         sourceUrl,
         variantUri,
-        readPriority(message.priority)
+        readPriority(message.priority),
+        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
       )
         .then((task) => sendResponse({ ok: true, task }))
         .catch((error) =>
@@ -4495,7 +4572,8 @@ chrome.runtime.onMessage.addListener(
         tabId,
         sourceUrl,
         variantUri,
-        readPriority(message.priority)
+        readPriority(message.priority),
+        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
       )
         .then((task) => {
           sendResponse({
@@ -4563,7 +4641,8 @@ chrome.runtime.onMessage.addListener(
         sourceUrl,
         videoRepresentationId,
         audioRepresentationId,
-        readPriority(message.priority)
+        readPriority(message.priority),
+        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
       )
         .then((result) => {
           sendResponse({ ok: true, ...result });
@@ -4613,7 +4692,7 @@ chrome.runtime.onMessage.addListener(
       const url = String(message.url ?? "");
       const filename = String(message.filename ?? "");
 
-      if (!url.startsWith("blob:") || !filename) {
+      if (!url.startsWith(`blob:${chrome.runtime.getURL("")}`) || !filename) {
         sendResponse({ ok: false, error: "无效的导出参数" });
 
         return false;
@@ -4646,7 +4725,8 @@ chrome.runtime.onMessage.addListener(
       reconcileMergedExport(
         String(message.filename ?? ""),
         Number(message.startedAt),
-        message.chromeDownloadId
+        message.chromeDownloadId,
+        Object.prototype.hasOwnProperty.call(message, "attemptUrl") ? message.attemptUrl ?? null : undefined
       )
         .then(sendResponse)
         .catch((error: unknown) => {
@@ -4818,7 +4898,7 @@ chrome.runtime.onMessage.addListener(
               mediaUrl(video.url) === mediaUrl(url) && video.format === "flv"))) {
           throw new Error("未确认是有限 FLV 文件，请开启当前标签页网络识别后重新播放。");
         }
-        return startDirectDownload(tabId, url, kind, flv ? "flv" : undefined);
+        return startDirectDownload(tabId, url, kind, flv ? "flv" : undefined, message.filenameStem);
       })()
         .then((task) => {
           if (hasUnboundDirectAttempt(task)) {

@@ -15,6 +15,7 @@ export interface StoredDirectTask {
   totalBytes?: number;
   chromeDownloadId?: number;
   startAttemptId?: DirectDownloadTask["startAttemptId"];
+  requestedFilename?: string;
   filename?: string;
   error?: string;
   startedAt: number;
@@ -33,6 +34,7 @@ export function directTaskFromRecord(
     totalBytes: record.totalBytes,
     chromeDownloadId: record.chromeDownloadId,
     startAttemptId: record.startAttemptId,
+    requestedFilename: record.requestedFilename,
     filename: record.filename,
     error: record.error,
     startedAt: record.startedAt,
@@ -52,6 +54,7 @@ export function recordFromDirectTask(
     totalBytes: task.totalBytes,
     chromeDownloadId: task.chromeDownloadId,
     startAttemptId: task.startAttemptId,
+    requestedFilename: task.requestedFilename,
     filename: task.filename,
     error: task.error,
     startedAt: task.startedAt,

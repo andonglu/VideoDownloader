@@ -9,8 +9,23 @@
     <video
       id="direct-sample"
       src="/e2e/fixtures/direct-tiny.mp4"
+      title="默认视频标题"
+      preload="none"
       controls
       width="320"
     ></video>
+    <video
+      src="/e2e/fixtures/direct-second.mp4"
+      title="第二段视频标题"
+      preload="none"
+      controls
+      width="320"
+    ></video>
+    <button type="button" id="refresh-title">更新视频标题</button>
+    <script>
+      document.querySelector("#refresh-title").addEventListener("click", () => {
+        document.querySelector("#direct-sample").title = "更新后的视频标题";
+      });
+    </script>
   </body>
 </html>

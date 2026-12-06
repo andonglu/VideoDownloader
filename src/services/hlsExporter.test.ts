@@ -22,6 +22,15 @@ const FTYP_HEADER = [
 ];
 
 describe("导出文件名", () => {
+  it.each([
+    ["ts", "video", "视频标题.ts"],
+    ["fmp4", "video", "视频标题.mp4"],
+    ["ts", "audio", "视频标题.audio.ts"],
+    ["fmp4", "audio", "视频标题.audio.m4a"],
+  ] as const)("保留中文基名并按实际 %s %s 产物命名", (format, kind, expected) => {
+    expect(buildExportFilename("https://host/manifest.m3u8", format, "download", kind, "视频标题"))
+      .toBe(`VideoDownloader/${expected}`);
+  });
   it("TS 容器使用 .ts 扩展名", () => {
     expect(
       buildExportFilename(

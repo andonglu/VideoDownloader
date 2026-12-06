@@ -53,6 +53,9 @@ export interface DirectDownloadTask {
   /** null：明确尚未调用 Chrome；缺省：旧记录；字符串：已提交的派发尝试 ID。 */
   startAttemptId?: string | null;
 
+  /** 首次派发所请求的名称，不随浏览器重名编号变化。 */
+  requestedFilename?: string;
+
   filename?: string;
 
   error?: string;

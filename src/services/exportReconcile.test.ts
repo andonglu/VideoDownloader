@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyReconcileDownloads,
   exportFilenamePattern,
+  reconcileExportAttempt,
   resolveSaveOutcome,
   toPendingExportState,
 } from "./exportReconcile";
@@ -143,6 +144,37 @@ describe("exportFilenamePattern", () => {
 
     expect(pattern.test("VideoDownloader/a+b (2024).mp4")).toBe(true);
     expect(pattern.test("VideoDownloader/aab (2024).mp4")).toBe(false);
+  });
+});
+
+describe("reconcileExportAttempt", () => {
+  const extensionId = "test-extension";
+  const attemptUrl = `blob:chrome-extension://${extensionId}/this-attempt`;
+  const item = { id: 41, state: "complete" as const, url: attemptUrl, byExtensionId: extensionId,
+    filename: "C:\\Downloads\\同名 (2).mp4" };
+
+  it("只采用原始 URL 完全匹配且由本扩展发起的唯一记录", () => {
+    expect(reconcileExportAttempt([
+      { ...item, id: 40, url: `${attemptUrl}-previous` },
+      { ...item, id: 42, byExtensionId: "other-extension" },
+      item,
+    ], attemptUrl, extensionId)).toEqual({
+      status: "saved", chromeDownloadId: 41, actualFilename: "同名 (2).mp4",
+    });
+  });
+
+  it("没有记录、多条匹配或来源不可信时都保持待确认", () => {
+    for (const records of [[], [{ ...item, url: `${attemptUrl}/` }], [{ ...item, byExtensionId: undefined }],
+      [item, { ...item, id: 42 }], [{ ...item, id: undefined }]]) {
+      expect(reconcileExportAttempt(records, attemptUrl, extensionId).status).toBe("pending");
+    }
+  });
+
+  it("匹配到进行中或中断的尝试时仍返回其可信下载 ID", () => {
+    expect(reconcileExportAttempt([{ ...item, state: "in_progress" }], attemptUrl, extensionId))
+      .toEqual({ status: "pending", chromeDownloadId: 41 });
+    expect(reconcileExportAttempt([{ ...item, state: "interrupted" }], attemptUrl, extensionId))
+      .toMatchObject({ status: "failed", chromeDownloadId: 41 });
   });
 });
 

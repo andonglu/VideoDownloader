@@ -68,8 +68,8 @@ function reportHlsCandidates(
 function sendReport(force = false): VideoQueryResponse {
   const response = createReport();
 
-  // 只在资源实际发生变化时推送
-  const signature = JSON.stringify(
+  // 只在资源或命名信息发生变化时推送
+  const signature = JSON.stringify([response.pageTitle,
     response.videos.map((v) => [
       v.url,
       v.width,
@@ -78,8 +78,9 @@ function sendReport(force = false): VideoQueryResponse {
       v.sizeBytes,
       v.sizeStatus,
       v.sources,
+      v.videoTitle === null ? [null] : v.videoTitle,
     ])
-  );
+  ]);
 
   if (!force && signature === lastSignature) {
     return response;
@@ -150,7 +151,7 @@ function observeMediaScope(scope: Document | ShadowRoot) {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["src"],
+    attributeFilter: ["src", "title", "aria-label"],
   });
 
   for (const eventName of mediaEvents) {

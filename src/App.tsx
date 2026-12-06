@@ -94,6 +94,8 @@ const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
 export default function App() {
   const [videos, setVideos] = useState<DetectedVideo[]>([]);
   const [pageUrl, setPageUrl] = useState("");
+  const editPage = useRef<{ tabId: number; pageUrl: string; documentId?: string } | null>(null);
+  const [filenameDrafts, setFilenameDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [status, setStatus] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] =
     useState<string | null>(null);
@@ -203,17 +205,39 @@ export default function App() {
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
 
+  const updateEditPage = useCallback((tabId: number, pageUrl: string, documentId?: string) => {
+    const previous = editPage.current;
+    if (previous?.tabId === tabId && previous.pageUrl === pageUrl &&
+        (documentId === undefined || previous.documentId === documentId)) {
+      return;
+    }
+    editPage.current = { tabId, pageUrl, documentId };
+    setFilenameDrafts(new Map());
+  }, []);
+
+  const changeFilenameDraft = useCallback((url: string, draft: string | null) => {
+    setFilenameDrafts((old) => {
+      const next = new Map(old);
+      if (draft === null) next.delete(url);
+      else next.set(url, draft);
+      return next;
+    });
+  }, []);
+
   const applyResponse = useCallback(
-    (response: VideoQueryResponse) => {
+    (tabId: number, response: VideoQueryResponse) => {
       const list = [...response.videos].sort(
         (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]
       );
 
+      const previous = editPage.current;
+      const url = response.pageUrl || (previous?.tabId === tabId ? previous.pageUrl : "");
+      updateEditPage(tabId, url, response.documentId);
       setVideos(list);
       setPageUrl(response.pageUrl);
       setStatus(null);
     },
-    []
+    [updateEditPage]
   );
 
   // 合并后台返回的 HLS 缓存
@@ -456,6 +480,8 @@ export default function App() {
         setCurrentTabId(tab.id);
       }
 
+      const previousEditPage = editPage.current;
+      updateEditPage(tab.id, tab.url || (previousEditPage?.tabId === tab.id ? previousEditPage.pageUrl : ""));
       setPageUrl(tab.url ?? "");
 
       const { response } = await chrome.runtime.sendMessage({
@@ -464,7 +490,7 @@ export default function App() {
       }) as { response: VideoQueryResponse | null };
 
       if (response?.type === "VIDEOS_FOUND") {
-        applyResponse(response);
+        applyResponse(tab.id, response);
 
         // 获取当前 Tab 已缓存的 HLS 解析结果
         const hlsResponse = await chrome.runtime.sendMessage({
@@ -534,6 +560,7 @@ export default function App() {
     }
   }, [
     applyResponse,
+    updateEditPage,
     applyHlsResults,
     applyDashResults,
     applyDashTasks,
@@ -561,7 +588,7 @@ export default function App() {
         return;
       }
 
-      applyResponse(message.response);
+      applyResponse(message.tabId, message.response);
     };
 
     chrome.runtime.onMessage.addListener(listener);
@@ -797,7 +824,7 @@ export default function App() {
 
   // 下载
   const handleDownload = useCallback(
-    async (video: DetectedVideo) => {
+    async (video: DetectedVideo, filenameStem: string) => {
       setDownloadingId(video.id);
       setStatus(null);
 
@@ -813,6 +840,7 @@ export default function App() {
             type: "START_DASH_DOWNLOAD",
             tabId: currentTabId,
             url: video.url,
+            filenameStem,
             videoRepresentationId:
               selectedRepresentations.get(`${video.url}|video`) ??
               null,
@@ -841,6 +869,7 @@ export default function App() {
             type: "START_HLS_DOWNLOAD",
             tabId: currentTabId,
             url: video.url,
+            filenameStem,
             variantUri: selectedVariants.get(video.url) ?? null,
           })) as { ok?: boolean; error?: string };
 
@@ -856,6 +885,7 @@ export default function App() {
         const result = (await chrome.runtime.sendMessage({
           type: "DOWNLOAD_VIDEO",
           url: video.url,
+          filenameStem,
           kind: video.kind,
           format: video.format,
           tabId: currentTabId,
@@ -885,7 +915,8 @@ export default function App() {
   const handleLiveRecord = useCallback(
     async (
       video: DetectedVideo,
-      variantUri: string | null
+      variantUri: string | null,
+      filenameStem: string
     ) => {
       if (currentTabId === null) {
         setStatus("找不到当前标签页");
@@ -900,6 +931,7 @@ export default function App() {
           tabId: currentTabId,
           url: video.url,
           variantUri,
+          filenameStem,
         })) as { ok?: boolean; error?: string };
 
         if (!result?.ok) {
@@ -1164,6 +1196,8 @@ export default function App() {
 
       <VideoList
         videos={videos}
+        filenameDrafts={filenameDrafts}
+        onFilenameDraftChange={changeFilenameDraft}
         currentTabId={currentTabId}
         unifiedTasks={globalTasks}
         onDirectTaskAction={controlDirectTask}

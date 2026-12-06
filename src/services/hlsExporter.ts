@@ -32,7 +32,8 @@ export function buildExportFilename(
   sourceUrl: string,
   format: "ts" | "fmp4",
   fallbackId: string,
-  kind: HlsExportKind = "video"
+  kind: HlsExportKind = "video",
+  filenameStem?: string
 ): string {
   let base = "";
 
@@ -70,7 +71,8 @@ export function buildExportFilename(
 
   const suffix = kind === "audio" ? ".audio" : "";
 
-  return `${DOWNLOAD_DIR}/${base}${suffix}.${ext}`;
+  // 任务基名已由后台清洗；不按 URL 规则重写用户输入或丢掉中文。
+  return `${DOWNLOAD_DIR}/${filenameStem || base}${suffix}.${ext}`;
 }
 
 /**

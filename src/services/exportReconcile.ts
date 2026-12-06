@@ -19,6 +19,9 @@ export interface NativeDownloadRecord {
   id?: number;
   state: "in_progress" | "interrupted" | "complete";
   error?: string;
+  url?: string;
+  byExtensionId?: string;
+  filename?: string;
 }
 
 /** 只在可信的原生下载回执上携带定位信息。 */
@@ -47,6 +50,8 @@ export interface ReconcileMergedExportMessage {
   /** 发起保存的时间（毫秒），用于限定查询时间窗 */
   startedAt: number;
   chromeDownloadId?: number;
+  /** 派发前持久化的本次唯一 Blob URL；缺少此字段时才按旧规则查询。 */
+  attemptUrl?: string;
 }
 
 export interface ReconcileMergedExportResponse extends ExportReceipt {
@@ -158,4 +163,22 @@ export function classifyReconcileDownloads(
   }
 
   return { status: "failed", error: "未找到保存记录，可重试保存" };
+}
+
+/** 无原生 ID 的新记录只能通过本扩展唯一的精确 URL 匹配确认。 */
+export function reconcileExportAttempt(
+  records: NativeDownloadRecord[],
+  attemptUrl: string,
+  extensionId: string
+): ReconcileMergedExportResponse {
+  const matches = records.filter((item) => item.url === attemptUrl && item.byExtensionId === extensionId);
+  const [item] = matches;
+  if (!extensionId || !attemptUrl.startsWith(`blob:chrome-extension://${extensionId}/`) ||
+      matches.length !== 1 || !isChromeDownloadId(item?.id)) {
+    return { status: "pending", error: "无法核实原生保存记录" };
+  }
+
+  const result = classifyReconcileDownloads([item]);
+  const actualFilename = result.status === "saved" ? downloadBasename(item.filename) : undefined;
+  return { ...result, chromeDownloadId: item.id, ...(actualFilename ? { actualFilename } : {}) };
 }

@@ -36,6 +36,12 @@ export interface DetectedVideo {
   /** 大小可信度 */
   sizeStatus: SizeStatus;
 
+  /** 媒体对应的标题；null 表示同一资源出现互相冲突的标题。 */
+  videoTitle?: string | null;
+
+  /** 仅在页面标题可归属到这条资源时提供。 */
+  filenamePageTitle?: string;
+
   /** 页面标题 */
   pageTitle: string;
 
@@ -50,6 +56,7 @@ export interface VideoQueryResponse {
   type: "VIDEOS_FOUND";
   videos: DetectedVideo[];
   pageUrl: string;
+  documentId?: string;
   pageTitle: string;
   updatedAt: number;
 }
@@ -119,38 +126,50 @@ export function stableId(url: string): string {
   return `v-${(hash >>> 0).toString(36)}-${url.length}`;
 }
 
-/** 根据 URL 生成文件名 */
+const MEDIA_SUFFIX = /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|flv|ts|m4a|mp3|aac|bin)$/i;
+
+export function cleanFilenameStem(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const safe = value.trim().replace(/[. ]+$/, "").replace(MEDIA_SUFFIX, "")
+    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "_")
+    .replace(/^[. ]+|[. ]+$/g, "");
+  let stem = "";
+  let bytes = 0;
+  const encoder = new TextEncoder();
+  for (const char of safe) {
+    bytes += encoder.encode(char).length;
+    if (bytes > 180) break;
+    stem += char;
+  }
+  stem = stem.replace(/[. ]+$/, "");
+  return /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/i.test(stem) ? `_${stem}` : stem;
+}
+
+function urlFilenamePart(url: string): string {
+  try {
+    const part = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
+    try { return decodeURIComponent(part); } catch { return part; }
+  } catch {
+    return "";
+  }
+}
+
+export function suggestedFilenameStem(video: Pick<DetectedVideo, "url" | "videoTitle" | "filenamePageTitle">): string {
+  return cleanFilenameStem(video.videoTitle) || cleanFilenameStem(video.filenamePageTitle) ||
+    cleanFilenameStem(urlFilenamePart(video.url)) || "video";
+}
+
+/** 直链不转码：扩展名来自已确认格式或资源 URL，而不是用户输入。 */
 export function fileNameFromUrl(
   url: string,
   kind: VideoKind,
-  extension?: "flv"
+  extension?: "flv",
+  filenameStem = suggestedFilenameStem({ url })
 ): string {
-  try {
-    const parsed = new URL(url);
-    const last = parsed.pathname.split("/").pop() || "";
-
-    const safe = last
-      .replace(/[^\w.\-\u4e00-\u9fa5]/g, "_")
-      .slice(0, 100);
-
-    if (safe && extension) {
-      return safe.toLowerCase().endsWith(`.${extension}`)
-        ? safe : `${safe}.${extension}`;
-    }
-
-    if (safe && safe.includes(".")) {
-      return safe;
-    }
-  } catch {
-    // 使用默认文件名
-  }
-
-  const ext =
-    extension ?? (kind === "hls" ? "m3u8" :
-    kind === "dash" ? "mpd" :
-    kind === "file" ? "mp4" : "bin");
-
-  return `video-${Date.now()}.${ext}`;
+  const suffix = urlFilenamePart(url).match(MEDIA_SUFFIX)?.[1].toLowerCase();
+  const ext = extension ?? suffix ?? (kind === "hls" ? "m3u8" :
+    kind === "dash" ? "mpd" : kind === "file" ? "mp4" : "bin");
+  return `${filenameStem}.${ext}`;
 }
 
 /** 格式化文件大小 */

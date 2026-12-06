@@ -144,17 +144,33 @@ describe("纯音频 DASH", () => {
   };
   const renderDash = (task: DashDownloadTask) =>
     renderToStaticMarkup(createElement(DashDownloadStatus, { task, onAction: noop }));
-  const renderCard = (dashResult?: DashFetchResult, dashTask?: DashDownloadTask) =>
+  const renderCard = (dashResult?: DashFetchResult, dashTask?: DashDownloadTask, filenameDraft?: string) =>
     renderToStaticMarkup(createElement(VideoCard, {
       video: {
         id: url, url, kind: "dash", sizeStatus: "unknown", sources: ["performance"],
-        pageTitle: "DASH", detectedAt: 1, updatedAt: 2,
+        pageTitle: "DASH", videoTitle: "推荐标题", detectedAt: 1, updatedAt: 2,
       },
+      filenameDraft, onFilenameDraftChange: noop,
       downloading: false, onDownload: noop, hlsResults: new Map(), selectedVariantUri: null,
       onSelectVariant: noop, onRequestPlaylist: noop, dashResult, dashTask, onDashTaskAction: noop,
       selectedRepresentations: new Map([[`${url}|audio`, audioRep.id]]), onSelectRepresentation: noop,
       onTaskAction: noop, onLiveRecord: noop, onLiveAction: noop,
     }));
+
+  it("显示推荐基名或手改名，清空时仍显示推荐提示", () => {
+    const defaultMarkup = renderCard();
+    expect(defaultMarkup).toContain("文件名（不含扩展名）");
+    expect(defaultMarkup).toContain('value="推荐标题"');
+    expect(defaultMarkup).not.toContain("恢复推荐名");
+
+    const editedMarkup = renderCard(undefined, undefined, "手动命名");
+    expect(editedMarkup).toContain('value="手动命名"');
+    expect(editedMarkup).toContain("恢复推荐名");
+
+    const clearedMarkup = renderCard(undefined, undefined, "");
+    expect(clearedMarkup).toContain('value=""');
+    expect(clearedMarkup).toContain('placeholder="推荐标题"');
+  });
 
   it("纯音频卡片保留 DASH、音轨选择和分片预览，不显示视频轨或分辨率", () => {
     const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest });

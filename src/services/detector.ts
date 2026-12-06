@@ -127,9 +127,46 @@ function addVideo(
   );
 }
 
+function addTitle(titles: Map<string, string | null>, url: string, value: unknown) {
+  const normalized = normalizeUrl(url);
+  const title = typeof value === "string" ? value.trim().slice(0, 512) : "";
+  if (!normalized || !title) return;
+  const previous = titles.get(normalized);
+  titles.set(normalized, previous === undefined || previous === title ? title : null);
+}
+
+function structuredVideoTitles(): Map<string, string | null> {
+  const titles = new Map<string, string | null>();
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    const text = script.textContent;
+    if (!text || text.length > 256_000) continue;
+    try {
+      const pending: unknown[] = [JSON.parse(text)];
+      while (pending.length) {
+        const node = pending.pop();
+        if (!node || typeof node !== "object") continue;
+        const entry = node as Record<string, unknown>;
+        const types = Array.isArray(entry["@type"]) ? entry["@type"] : [entry["@type"]];
+        if (types.some((type) => typeof type === "string" && /^(?:https?:\/\/schema\.org\/)?VideoObject$/.test(type))) {
+          for (const url of Array.isArray(entry.contentUrl) ? entry.contentUrl : [entry.contentUrl]) {
+            if (typeof url === "string") addTitle(titles, url, entry.name);
+          }
+        }
+        for (const child of Object.values(entry)) {
+          if (child && typeof child === "object") pending.push(child);
+        }
+      }
+    } catch {
+      // 忽略无效的页面元数据。
+    }
+  }
+  return titles;
+}
+
 /** 第一层：扫描当前文档与可访问的开放 Shadow DOM，不跨 iframe。 */
 export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
   const scopes: (Document | ShadowRoot)[] = [document];
+  const titles = new Map<string, string | null>();
 
   for (let index = 0; index < scopes.length; index++) {
     for (const element of scopes[index].querySelectorAll("*")) {
@@ -142,8 +179,10 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
       if (!(element instanceof HTMLVideoElement)) continue;
 
       const url = element.currentSrc || element.src;
+      const title = element.getAttribute("title")?.trim() || element.getAttribute("aria-label");
 
       if (url && !url.startsWith("blob:")) {
+        addTitle(titles, url, title);
         addVideo(url, "video-element", {
           width: element.videoWidth,
           height: element.videoHeight,
@@ -158,6 +197,7 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
       });
     }
   }
+  return titles;
 }
 
 /** 第二层：扫描 Performance 资源 */
@@ -190,10 +230,13 @@ export function collectVideos(
   onShadowRoot?: (root: ShadowRoot) => void
 ): DetectedVideo[] {
   scanPerformanceResources(minStartTime);
-  scanVideoElements(onShadowRoot);
+  const elementTitles = scanVideoElements(onShadowRoot);
+  const structuredTitles = structuredVideoTitles();
 
-  return Array.from(resourceCache.values())
-    .sort((a, b) => b.detectedAt - a.detectedAt);
+  return Array.from(resourceCache.values(), (video) => ({
+    ...video,
+    videoTitle: elementTitles.has(video.url) ? elementTitles.get(video.url) : structuredTitles.get(video.url),
+  })).sort((a, b) => b.detectedAt - a.detectedAt);
 }
 
 /** SPA 路由切换时清理旧页面 */

@@ -450,6 +450,7 @@ export function rebuildTaskSnapshot(
     id: record.taskId,
     tabId: record.tabId ?? -1,
     sourceUrl: record.sourceUrl ?? record.playlistUrl ?? "",
+    filenameStem: record.filenameStem,
     url: record.playlistUrl ?? record.sourceUrl ?? "",
     status,
     total,

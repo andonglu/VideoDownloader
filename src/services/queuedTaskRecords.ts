@@ -21,6 +21,7 @@ export function queuedHlsStorageTask(input: {
   taskId: string;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   variantUri?: string | null;
   startedAt: number;
   updatedAt?: number;
@@ -32,6 +33,7 @@ export function queuedHlsStorageTask(input: {
     taskId: input.taskId,
     tabId: input.tabId,
     sourceUrl: input.sourceUrl,
+    filenameStem: input.filenameStem,
     variantUri: input.variantUri ?? null,
     playlistUrl: input.sourceUrl,
     status: input.status ?? "queued",
@@ -49,6 +51,7 @@ export function queuedLiveStorageTask(input: {
   taskId: string;
   tabId: number;
   sourceUrl: string;
+  filenameStem?: string;
   variantUri?: string | null;
   startedAt: number;
   updatedAt?: number;
@@ -64,6 +67,7 @@ export function queuedLiveStorageTask(input: {
     taskId: input.taskId,
     tabId: input.tabId,
     sourceUrl: input.sourceUrl,
+    filenameStem: input.filenameStem,
     playlistUrl: input.sourceUrl,
     variantUri: input.variantUri ?? null,
     status: input.status ?? "queued",

@@ -39,6 +39,7 @@ export interface StoredLiveTask {
   taskId: string;
   tabId?: number;
   sourceUrl: string;
+  filenameStem?: string;
   playlistUrl: string;
   variantUri: string | null;
   status: LiveRecordingStatus;
@@ -90,6 +91,7 @@ export function liveTaskFromRecord(
     id: record.taskId,
     tabId: record.tabId ?? 0,
     sourceUrl: record.sourceUrl,
+    filenameStem: record.filenameStem,
     url: record.playlistUrl,
     status: record.status,
     kind: record.kind,

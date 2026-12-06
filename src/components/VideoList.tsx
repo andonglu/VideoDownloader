@@ -18,6 +18,8 @@ import { latestDirectTasksForTab } from "../services/taskListView";
 
 interface Props {
   videos: DetectedVideo[];
+  filenameDrafts: ReadonlyMap<string, string>;
+  onFilenameDraftChange: (url: string, draft: string | null) => void;
   currentTabId: number | null;
   unifiedTasks: readonly UnifiedDownloadTask[];
   onDirectTaskAction: DirectTaskActionHandler;
@@ -39,18 +41,21 @@ interface Props {
   ) => void;
   downloadTasks: Map<string, HlsDownloadTask>;
   downloadingId: string | null;
-  onDownload: (video: DetectedVideo) => void;
+  onDownload: (video: DetectedVideo, filenameStem: string) => void;
   onTaskAction: HlsTaskActionHandler;
   liveTasks: Map<string, LiveRecordingTask>;
   onLiveRecord: (
     video: DetectedVideo,
-    variantUri: string | null
+    variantUri: string | null,
+    filenameStem: string
   ) => void;
   onLiveAction: LiveTaskActionHandler;
 }
 
 export function VideoList({
   videos,
+  filenameDrafts,
+  onFilenameDraftChange,
   currentTabId,
   unifiedTasks,
   onDirectTaskAction,
@@ -88,6 +93,8 @@ export function VideoList({
         <VideoCard
           key={video.id}
           video={video}
+          filenameDraft={filenameDrafts.get(video.url)}
+          onFilenameDraftChange={(draft) => onFilenameDraftChange(video.url, draft)}
           directTask={directTasks.get(video.url)}
           onDirectTaskAction={onDirectTaskAction}
           hlsResults={hlsResults}
