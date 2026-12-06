@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { childBoxes, parseBoxes, readU32 } from "./mp4Box";
-import { transmuxTsToMp4 } from "./tsTransmux";
+import { DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, DEFAULT_MAX_TOTAL_BYTES, transmuxTsToMp4 } from "./tsTransmux";
 
 const root = "e2e/media/samples";
 function fixture(subdir: string): Buffer<ArrayBuffer>[] {
@@ -109,6 +109,54 @@ describe("transmuxTsToMp4", () => {
     const packet = audio - audio % 188;
     badCounter[packet + 3] ^= 1;
     await expect(transmuxTsToMp4(blobs([badCounter]))).rejects.toThrow("连续计数异常");
+  });
+
+  it("exposes raised default size caps without large fixtures", () => {
+    const MiB = 1024 * 1024;
+    expect(DEFAULT_MAX_SEGMENT_BYTES).toBe(128 * MiB);
+    expect(DEFAULT_MAX_TOTAL_BYTES).toBe(8 * 1024 * MiB);
+    expect(DEFAULT_MAX_SEGMENTS).toBe(10_000);
+    expect(DEFAULT_MAX_TOTAL_BYTES).toBeGreaterThan(256 * MiB);
+  });
+
+  it.skipIf(!hasSamples)("accepts discontinuity_indicator with a continuity-counter jump", async () => {
+    const [source] = fixture("s1-ts");
+    const videoPid = 256;
+    // First media packet already carries an adaptation field (PCR); mark discontinuity there.
+    const withDisc = Buffer.from(source);
+    const firstVideo = (() => {
+      for (let at = 0; at < withDisc.length; at += 188) {
+        if (pid(withDisc, at) === videoPid && (withDisc[at + 3] & 0x20) && withDisc[at + 4] > 0) return at;
+      }
+      throw new Error("video packet with adaptation field not found");
+    })();
+    withDisc[firstVideo + 5] |= 0x80;
+    await expect(transmuxTsToMp4(blobs([withDisc]))).resolves.toBeInstanceOf(Blob);
+
+    // Mid-stream PES start with AF: set discontinuity and jump CC, then renumber following video CCs.
+    const jumped = Buffer.from(source);
+    let target = -1;
+    let seen = 0;
+    for (let at = 0; at < jumped.length; at += 188) {
+      if (pid(jumped, at) !== videoPid) continue;
+      if (!(jumped[at + 1] & 0x40) || !(jumped[at + 3] & 0x20) || jumped[at + 4] === 0) continue;
+      seen++;
+      if (seen === 2) { target = at; break; }
+    }
+    expect(target).toBeGreaterThan(0);
+    jumped[target + 5] |= 0x80;
+    let cc = (jumped[target + 3] + 5) & 15;
+    for (let at = target; at < jumped.length; at += 188) {
+      if (pid(jumped, at) !== videoPid || !(jumped[at + 3] & 0x10)) continue;
+      jumped[at + 3] = (jumped[at + 3] & 0xf0) | cc;
+      cc = (cc + 1) & 15;
+    }
+    await expect(transmuxTsToMp4(blobs([jumped]))).resolves.toBeInstanceOf(Blob);
+
+    // Same CC jump without discontinuity_indicator must still fail continuity checks.
+    const noDisc = Buffer.from(jumped);
+    noDisc[target + 5] &= ~0x80;
+    await expect(transmuxTsToMp4(blobs([noDisc]))).rejects.toThrow("连续计数异常");
   });
 
   it.skipIf(!hasCompatibilitySamples)("rejects a decodable H.264 TS with no AUD", async () => {

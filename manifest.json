@@ -9,7 +9,8 @@
     "tabs",
     "offscreen",
     "storage",
-    "webNavigation"
+    "webNavigation",
+    "declarativeNetRequest"
   ],
   "optional_permissions": ["webRequest"],
   "host_permissions": [

@@ -10,6 +10,18 @@ import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
 import { registerNetworkMediaDetection } from "./services/networkMediaDetection";
 import {
+  ensureMediaRefererRule,
+  ensureMediaRefererRules,
+} from "./services/mediaReferer";
+import {
+  isHotlinkDenied,
+  MEDIA_FETCH_PORT,
+  PAGE_BINARY_FALLBACK_MAX_BYTES,
+  sizeFromHeaders,
+  type PageBytesResult,
+  type PageSizeResult,
+} from "./services/mediaRequest";
+import {
   deleteDashTask,
   deleteDirectTask,
   deleteLiveTask,
@@ -561,7 +573,8 @@ function broadcastTabVideos(
 }
 
 async function lookupFileSize(
-  url: string
+  url: string,
+  tabId?: number
 ): Promise<VideoSizeResponse> {
   const normalized = mediaUrl(url);
 
@@ -578,16 +591,10 @@ async function lookupFileSize(
 
   if (cached) return cached;
 
-  const headersToSize = (headers: Headers) => {
-    const value = headers.get("content-length");
-    if (!value) return undefined;
-
-    const size = Number(value);
-
-    return Number.isSafeInteger(size) && size > 0
-      ? size
+  const pageUrl =
+    typeof tabId === "number" && validTabId(tabId)
+      ? await prepareMediaRequest(tabId, normalized)
       : undefined;
-  };
 
   try {
     // 第一次：HEAD 请求
@@ -600,7 +607,7 @@ async function lookupFileSize(
       });
 
       if (head.ok) {
-        const size = headersToSize(head.headers);
+        const size = sizeFromHeaders(head.headers);
 
         if (size !== undefined) {
           const result: VideoSizeResponse = {
@@ -610,6 +617,22 @@ async function lookupFileSize(
             sizeStatus: "known",
           };
 
+          sizeCache.set(normalized, result);
+          return result;
+        }
+      } else if (
+        pageUrl &&
+        typeof tabId === "number" &&
+        isHotlinkDenied(head.status)
+      ) {
+        const viaPage = await fetchSizeViaTab(tabId, normalized);
+        if (viaPage?.ok && viaPage.sizeBytes) {
+          const result: VideoSizeResponse = {
+            ok: true,
+            url: normalized,
+            sizeBytes: viaPage.sizeBytes,
+            sizeStatus: "known",
+          };
           sizeCache.set(normalized, result);
           return result;
         }
@@ -629,31 +652,29 @@ async function lookupFileSize(
       cache: "no-store",
     });
 
-    const contentRange =
-      response.headers.get("content-range");
-
-    let size: number | undefined;
-
-    if (contentRange) {
-      const match = contentRange.match(/\/(\d+)$/);
-
-      if (match) {
-        const parsed = Number(match[1]);
-
-        if (Number.isSafeInteger(parsed) && parsed > 0) {
-          size = parsed;
-        }
-      }
-    }
-
-    if (size === undefined && response.status === 200) {
-      size = headersToSize(response.headers);
-    }
-
-    // 不读取视频正文
     if (response.body) {
       void response.body.cancel().catch(() => {});
     }
+
+    if (
+      pageUrl &&
+      typeof tabId === "number" &&
+      isHotlinkDenied(response.status)
+    ) {
+      const viaPage = await fetchSizeViaTab(tabId, normalized);
+      if (viaPage?.ok && viaPage.sizeBytes) {
+        const result: VideoSizeResponse = {
+          ok: true,
+          url: normalized,
+          sizeBytes: viaPage.sizeBytes,
+          sizeStatus: "known",
+        };
+        sizeCache.set(normalized, result);
+        return result;
+      }
+    }
+
+    let size = sizeFromHeaders(response.headers);
 
     if (size !== undefined) {
       const result: VideoSizeResponse = {
@@ -747,6 +768,190 @@ async function readLimitedText(
   }
 }
 
+
+type PageTextFetchResult = {
+  ok: boolean;
+  httpStatus?: number;
+  text?: string;
+  finalUrl?: string;
+  error?: string;
+};
+
+async function pageUrlForTab(tabId: number): Promise<string | undefined> {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return typeof tab?.url === "string" && /^https?:/i.test(tab.url)
+      ? tab.url
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchTextViaTab(
+  tabId: number,
+  url: string
+): Promise<PageTextFetchResult | null> {
+  try {
+    const result = await chrome.tabs.sendMessage(tabId, {
+      type: "FETCH_TEXT",
+      url,
+    }) as PageTextFetchResult | undefined;
+
+    return result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSizeViaTab(
+  tabId: number,
+  url: string
+): Promise<PageSizeResult | null> {
+  try {
+    const result = (await chrome.tabs.sendMessage(tabId, {
+      type: "FETCH_SIZE",
+      url,
+    })) as PageSizeResult | undefined;
+
+    return result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBinaryViaTab(
+  tabId: number,
+  url: string,
+  headers?: Record<string, string>
+): Promise<PageBytesResult> {
+  return new Promise((resolve) => {
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.tabs.connect(tabId, { name: MEDIA_FETCH_PORT });
+    } catch (error) {
+      resolve({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+
+    const chunks = new Map<number, ArrayBuffer>();
+    let settled = false;
+
+    const finish = (result: PageBytesResult) => {
+      if (settled) return;
+      settled = true;
+      try {
+        port.disconnect();
+      } catch {
+        // ignore
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: "页面代拉超时" });
+    }, 60000);
+
+    port.onDisconnect.addListener(() => {
+      clearTimeout(timer);
+      if (!settled) {
+        finish({ ok: false, error: "页面代拉连接已断开" });
+      }
+    });
+
+    port.onMessage.addListener((message) => {
+      if (!message || typeof message !== "object") return;
+      const msg = message as {
+        type?: string;
+        index?: number;
+        data?: ArrayBuffer;
+        httpStatus?: number;
+        finalUrl?: string;
+        error?: string;
+        tooLarge?: boolean;
+        bytes?: number;
+      };
+
+      if (msg.type === "CHUNK" && typeof msg.index === "number" && msg.data) {
+        chunks.set(msg.index, msg.data);
+        return;
+      }
+
+      if (msg.type === "ERROR") {
+        clearTimeout(timer);
+        finish({
+          ok: false,
+          httpStatus: msg.httpStatus,
+          finalUrl: msg.finalUrl,
+          error: msg.error ?? "页面代拉失败",
+          tooLarge: msg.tooLarge,
+        });
+        return;
+      }
+
+      if (msg.type === "DONE") {
+        clearTimeout(timer);
+        const ordered = [...chunks.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, data]) => new Uint8Array(data));
+        let total = 0;
+        for (const part of ordered) total += part.byteLength;
+        if (total > PAGE_BINARY_FALLBACK_MAX_BYTES) {
+          finish({
+            ok: false,
+            error: "页面代拉正文过大",
+            tooLarge: true,
+            finalUrl: msg.finalUrl,
+            httpStatus: msg.httpStatus,
+          });
+          return;
+        }
+        const combined = new Uint8Array(total);
+        let offset = 0;
+        for (const part of ordered) {
+          combined.set(part, offset);
+          offset += part.byteLength;
+        }
+        finish({
+          ok: true,
+          httpStatus: msg.httpStatus ?? 200,
+          finalUrl: msg.finalUrl,
+          buffer: combined.buffer,
+        });
+      }
+    });
+
+    try {
+      port.postMessage({
+        type: "FETCH_BINARY",
+        url,
+        headers,
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      finish({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+}
+
+async function prepareMediaRequest(tabId: number, mediaUrl: string) {
+  const pageUrl = await pageUrlForTab(tabId);
+  await ensureMediaRefererRule(mediaUrl, pageUrl);
+  return pageUrl;
+}
+
+async function prepareMediaRequests(tabId: number, mediaUrls: string[]) {
+  const pageUrl = await pageUrlForTab(tabId);
+  await ensureMediaRefererRules(mediaUrls, pageUrl);
+  return pageUrl;
+}
+
 /**
  * 获取 M3U8 正文并调用 A 阶段解析器。
  *
@@ -799,6 +1004,8 @@ async function getHlsPlaylist(
     }, HLS_TIMEOUT_MS);
 
     try {
+      const pageUrl = await prepareMediaRequest(tabId, normalized);
+
       const response = await fetch(normalized, {
         method: "GET",
         credentials: "include",
@@ -814,7 +1021,30 @@ async function getHlsPlaylist(
       });
 
       if (!response.ok) {
-        const result: HlsFetchResult = {
+        if (response.body) {
+          void response.body.cancel().catch(() => {});
+        }
+
+        if (
+          pageUrl &&
+          isHotlinkDenied(response.status)
+        ) {
+          const viaPage = await fetchTextViaTab(tabId, normalized);
+          if (viaPage?.ok && viaPage.text) {
+            const finalUrl = viaPage.finalUrl || normalized;
+            const playlist = parseHlsPlaylist(viaPage.text, finalUrl);
+            return {
+              ok: true,
+              url: normalized,
+              finalUrl,
+              httpStatus: viaPage.httpStatus ?? 200,
+              playlist,
+              fetchedAt: Date.now(),
+            };
+          }
+        }
+
+        return {
           ok: false,
           url: normalized,
           finalUrl: response.url || normalized,
@@ -822,12 +1052,6 @@ async function getHlsPlaylist(
           error: `HTTP 请求失败：${response.status}`,
           fetchedAt,
         };
-
-        if (response.body) {
-          void response.body.cancel().catch(() => {});
-        }
-
-        return result;
       }
 
       const text = await readLimitedText(response);
@@ -930,6 +1154,8 @@ async function getDashManifest(
     }, DASH_TIMEOUT_MS);
 
     try {
+      const pageUrl = await prepareMediaRequest(tabId, normalized);
+
       const response = await fetch(normalized, {
         method: "GET",
         credentials: "include",
@@ -946,6 +1172,25 @@ async function getDashManifest(
       if (!response.ok) {
         if (response.body) {
           void response.body.cancel().catch(() => {});
+        }
+
+        if (
+          pageUrl &&
+          isHotlinkDenied(response.status)
+        ) {
+          const viaPage = await fetchTextViaTab(tabId, normalized);
+          if (viaPage?.ok && viaPage.text) {
+            const finalUrl = viaPage.finalUrl || normalized;
+            const manifest = parseDashManifest(viaPage.text, finalUrl);
+            return {
+              ok: true,
+              url: normalized,
+              finalUrl,
+              httpStatus: viaPage.httpStatus ?? 200,
+              manifest,
+              fetchedAt: Date.now(),
+            };
+          }
         }
 
         return {
@@ -4023,7 +4268,11 @@ chrome.runtime.onMessage.addListener(
 
     // 查询文件大小
     if (message?.type === "GET_VIDEO_SIZE") {
-      lookupFileSize(String(message.url ?? ""))
+      const sizeTabId = Number(message.tabId);
+      lookupFileSize(
+        String(message.url ?? ""),
+        Number.isInteger(sizeTabId) ? sizeTabId : undefined
+      )
         .then(sendResponse)
         .catch((err) => {
           sendResponse({
@@ -4033,6 +4282,65 @@ chrome.runtime.onMessage.addListener(
           });
         });
 
+      return true;
+    }
+
+    // Offscreen：为媒体 URL 安装/更新 Referer 会话规则
+    if (message?.type === "ENSURE_MEDIA_REFERER") {
+      const tabId = Number(message.tabId);
+      const urls = Array.isArray(message.urls)
+        ? message.urls.map((item: unknown) => String(item))
+        : [];
+      if (!validTabId(tabId) || urls.length === 0) {
+        sendResponse({ ok: false, error: "无效的 Referer 参数" });
+        return false;
+      }
+      void prepareMediaRequests(tabId, urls)
+        .then((pageUrl) => sendResponse({ ok: true, pageUrl: pageUrl ?? null }))
+        .catch((error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          })
+        );
+      return true;
+    }
+
+    // Offscreen：401/403 后由页面上下文代拉文本或二进制
+    if (message?.type === "FETCH_MEDIA_VIA_PAGE") {
+      const tabId = Number(message.tabId);
+      const url = String(message.url ?? "");
+      const kind = String(message.kind ?? "bytes");
+      const headers =
+        message.headers && typeof message.headers === "object"
+          ? (message.headers as Record<string, string>)
+          : undefined;
+
+      if (!validTabId(tabId) || !validHttpUrl(url)) {
+        sendResponse({ ok: false, error: "无效的页面代拉参数" });
+        return false;
+      }
+
+      void (async () => {
+        await prepareMediaRequest(tabId, url);
+        if (kind === "text") {
+          const via = await fetchTextViaTab(tabId, url);
+          sendResponse(via ?? { ok: false, error: "页面代拉无响应" });
+          return;
+        }
+        if (kind === "size") {
+          const via = await fetchSizeViaTab(tabId, url);
+          sendResponse(via ?? { ok: false, error: "页面代拉无响应" });
+          return;
+        }
+        const via = await fetchBinaryViaTab(tabId, url, headers);
+        sendResponse(via);
+      })().catch((error: unknown) => {
+        sendResponse({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       return true;
     }
 

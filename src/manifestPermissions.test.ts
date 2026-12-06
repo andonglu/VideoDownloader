@@ -9,6 +9,8 @@ const REQUIRED_PERMISSIONS = [
   "tabs",
   "offscreen",
   "storage",
+  "webNavigation",
+  "declarativeNetRequest",
 ] as const;
 
 function permissionsOf(file: string): string[] {

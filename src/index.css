@@ -40,6 +40,13 @@ body {
   margin: 0 0 4px;
 }
 
+.app-version {
+  margin: 0 0 2px;
+  color: #57606a;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
 .page-url {
   margin: 0;
   color: #57606a;

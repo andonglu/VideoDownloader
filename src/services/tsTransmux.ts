@@ -25,10 +25,17 @@ type Muxer = {
   on(event: "data", listener: (segment: SegmentEvent) => void): void;
 };
 
+/** 单个 TS 分片默认上限：128 MiB。 */
+export const DEFAULT_MAX_SEGMENT_BYTES = 128 * MiB;
+/** 累计 TS 输入与累计 MP4 输出各自的默认上限：8 GiB。 */
+export const DEFAULT_MAX_TOTAL_BYTES = 8 * 1024 * MiB;
+/** 默认最多接受的分片数。 */
+export const DEFAULT_MAX_SEGMENTS = 10_000;
+
 export interface TsTransmuxOptions {
-  /** 单个 TS 分片的最大字节数，默认 16 MiB。 */
+  /** 单个 TS 分片的最大字节数，默认 128 MiB。 */
   maxSegmentBytes?: number;
-  /** 累计 TS 输入与累计 MP4 输出分别受此上限约束，默认 256 MiB。不是堆内存上限。 */
+  /** 累计 TS 输入与累计 MP4 输出分别受此上限约束，默认 8 GiB。不是堆内存上限。 */
   maxTotalBytes?: number;
   /** 最多接受的分片数，默认 10,000。 */
   maxSegments?: number;
@@ -65,11 +72,18 @@ function inspectTs(bytes: Bytes): Track[] {
     const start = !!(bytes[i + 1] & 0x40);
     requireMedia(!(header & 0xc0) && (header & 0x30), "TS 加密或包头无效");
     let pos = i + 4;
+    let discontinuity = false;
     if (header & 0x20) {
-      requireMedia(!bytes[pos] || !(bytes[pos + 1] & 0x80), "不支持 TS 不连续标记");
-      pos += 1 + bytes[pos];
+      const adaptationLength = bytes[pos];
+      // discontinuity_indicator：合法的 MPEG-TS 不连续，允许 continuity_counter 跳变。
+      if (adaptationLength > 0) discontinuity = !!(bytes[pos + 1] & 0x80);
+      pos += 1 + adaptationLength;
     }
     requireMedia(pos <= end && (!(header & 0x10) || pos < end), "TS 适配字段不完整");
+    if (discontinuity) {
+      counters.delete(pid);
+      pes.delete(pid);
+    }
     if (!(header & 0x10) || pid === 0x1fff) continue;
     const counter = header & 15;
     const last = counters.get(pid);
@@ -205,9 +219,9 @@ function validateFragment(
  * 中止在 I/O 前后检查，不能打断正在同步执行的 mux.js；输出 Blob 的数据仍需占用存储/内存。
  */
 export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: TsTransmuxOptions = {}): Promise<Blob> {
-  const maxSegment = limit(options.maxSegmentBytes, 16 * MiB, "maxSegmentBytes");
-  const maxTotal = limit(options.maxTotalBytes, 256 * MiB, "maxTotalBytes");
-  const maxSegments = limit(options.maxSegments, 10_000, "maxSegments");
+  const maxSegment = limit(options.maxSegmentBytes, DEFAULT_MAX_SEGMENT_BYTES, "maxSegmentBytes");
+  const maxTotal = limit(options.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES, "maxTotalBytes");
+  const maxSegments = limit(options.maxSegments, DEFAULT_MAX_SEGMENTS, "maxSegments");
   const { signal } = options;
   signal?.throwIfAborted();
   // 6.3.0: original timestamps disable trimming against video DTS. Leaving

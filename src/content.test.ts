@@ -66,6 +66,12 @@ const addMessageListener = vi.fn<(listener: (
   sender: unknown,
   respond: (response: VideoQueryResponse) => void,
 ) => boolean) => void>();
+const addConnectListener = vi.fn<(listener: (port: {
+  name: string;
+  onMessage: { addListener: (cb: (message: unknown) => void) => void };
+  postMessage: (message: unknown) => void;
+  disconnect: () => void;
+}) => void) => void>();
 const getEntriesByType = vi.fn<() => Partial<PerformanceResourceTiming>[]>();
 
 function reports() {
@@ -88,6 +94,7 @@ beforeEach(() => {
   ObserverStub.active.clear();
   sendMessage.mockClear();
   addMessageListener.mockClear();
+  addConnectListener.mockClear();
   getEntriesByType.mockReset().mockReturnValue([]);
   vi.stubGlobal("document", documentScope);
   vi.stubGlobal("location", { href: PAGE_URL });
@@ -95,7 +102,11 @@ beforeEach(() => {
   vi.stubGlobal("MutationObserver", ObserverStub);
   vi.stubGlobal("performance", { getEntriesByType, now: () => 42 });
   vi.stubGlobal("chrome", {
-    runtime: { sendMessage, onMessage: { addListener: addMessageListener } },
+    runtime: {
+      sendMessage,
+      onMessage: { addListener: addMessageListener },
+      onConnect: { addListener: addConnectListener },
+    },
   });
 });
 
@@ -208,5 +219,152 @@ describe("content media detection", () => {
     const respond = vi.fn();
     addMessageListener.mock.calls[0][0]({ type: "QUERY_VIDEOS" }, {}, respond);
     expect(respond).toHaveBeenCalledWith(reports().at(-1));
+  });
+
+  it("顶层可按页面上下文代拉清单，子帧不应答", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: "https://cdn.example/video.m3u8",
+      body: null,
+      text: async () => "#EXTM3U\n",
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await startContent();
+    const respond = vi.fn();
+    const listener = addMessageListener.mock.calls[0][0];
+    const asyncHint = listener(
+      { type: "FETCH_TEXT", url: "https://cdn.example/video.m3u8" } as { type: string },
+      {},
+      respond,
+    );
+    expect(asyncHint).toBe(true);
+    await vi.waitFor(() => {
+      expect(respond).toHaveBeenCalledWith({
+        ok: true,
+        httpStatus: 200,
+        text: "#EXTM3U\n",
+        finalUrl: "https://cdn.example/video.m3u8",
+      });
+    });
+
+    vi.resetModules();
+    addMessageListener.mockClear();
+  addConnectListener.mockClear();
+    await startContent(false);
+    const frameRespond = vi.fn();
+    const frameHint = addMessageListener.mock.calls[0][0](
+      { type: "FETCH_TEXT", url: "https://cdn.example/video.m3u8" } as { type: string },
+      {},
+      frameRespond,
+    );
+    expect(frameHint).toBe(false);
+    expect(frameRespond).not.toHaveBeenCalled();
+  });
+
+  it("顶层可按页面上下文探测文件大小，子帧不应答", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: "https://cdn.example/video.mp4",
+      headers: new Headers({ "content-length": "4096" }),
+      body: null,
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await startContent();
+    const respond = vi.fn();
+    const listener = addMessageListener.mock.calls[0][0];
+    const asyncHint = listener(
+      { type: "FETCH_SIZE", url: "https://cdn.example/video.mp4" } as { type: string },
+      {},
+      respond,
+    );
+    expect(asyncHint).toBe(true);
+    await vi.waitFor(() => {
+      expect(respond).toHaveBeenCalledWith({
+        ok: true,
+        httpStatus: 200,
+        sizeBytes: 4096,
+        finalUrl: "https://cdn.example/video.mp4",
+      });
+    });
+
+    vi.resetModules();
+    addMessageListener.mockClear();
+    await startContent(false);
+    const frameRespond = vi.fn();
+    const frameHint = addMessageListener.mock.calls[0][0](
+      { type: "FETCH_SIZE", url: "https://cdn.example/video.mp4" } as { type: string },
+      {},
+      frameRespond,
+    );
+    expect(frameHint).toBe(false);
+    expect(frameRespond).not.toHaveBeenCalled();
+  });
+
+  it("顶层通过 Port 分片回传二进制，子帧直接拒绝", async () => {
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      url: "https://cdn.example/key.bin",
+      body: {
+        getReader: () => {
+          let done = false;
+          return {
+            read: async () => {
+              if (done) return { done: true, value: undefined };
+              done = true;
+              return { done: false, value: payload };
+            },
+            cancel: async () => {},
+          };
+        },
+      },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await startContent();
+    const connect = addConnectListener.mock.calls[0][0];
+    const posted: unknown[] = [];
+    const port = {
+      name: "MEDIA_FETCH",
+      onMessage: {
+        addListener: (cb: (message: unknown) => void) => {
+          // immediately request
+          cb({ type: "FETCH_BINARY", url: "https://cdn.example/key.bin" });
+        },
+      },
+      postMessage: (message: unknown) => {
+        posted.push(message);
+      },
+      disconnect: () => {},
+    };
+    connect(port);
+    await vi.waitFor(() => {
+      expect(posted.some((item) => (item as { type?: string }).type === "DONE")).toBe(true);
+    });
+    expect(posted[0]).toMatchObject({ type: "CHUNK", index: 0 });
+    expect(posted.at(-1)).toMatchObject({
+      type: "DONE",
+      httpStatus: 200,
+      bytes: 4,
+      finalUrl: "https://cdn.example/key.bin",
+    });
+
+    vi.resetModules();
+    addConnectListener.mockClear();
+    await startContent(false);
+    const frameConnect = addConnectListener.mock.calls[0][0];
+    const framePosted: unknown[] = [];
+    frameConnect({
+      name: "MEDIA_FETCH",
+      onMessage: { addListener: () => {} },
+      postMessage: (message: unknown) => framePosted.push(message),
+      disconnect: () => {},
+    });
+    expect(framePosted[0]).toMatchObject({ type: "ERROR" });
   });
 });

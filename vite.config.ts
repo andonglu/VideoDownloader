@@ -1,8 +1,24 @@
+import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { crx } from "@crxjs/vite-plugin";
 import manifest from "./manifest.json";
+
+function gitSha() {
+  try {
+    return execSync("git rev-parse --short HEAD", { encoding: "utf8" }).trim();
+  } catch {
+    return "unknown";
+  }
+}
+
+const appVersion = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version as string;
+const appGitSha = gitSha();
+const stampedManifest = {
+  ...manifest,
+  version_name: `${appVersion} (${appGitSha})`,
+};
 
 // @crxjs/vite-plugin 把 manifest、content script、background service worker
 // 和 popup(React 页面) 打成可直接「加载已解压扩展」的 dist 目录。
@@ -12,7 +28,7 @@ import manifest from "./manifest.json";
 export default defineConfig({
   plugins: [
     react(),
-    crx({ manifest }),
+    crx({ manifest: stampedManifest }),
     {
       name: "mux-js-license",
       apply: "build",
@@ -36,6 +52,10 @@ export default defineConfig({
       },
     },
   ],
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __APP_GIT_SHA__: JSON.stringify(appGitSha),
+  },
   build: {
     outDir: "dist",
     sourcemap: true,

@@ -67,6 +67,10 @@ import {
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
 
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.3.0";
+const APP_GIT_SHA = typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "";
+const APP_BUILD_LABEL = APP_GIT_SHA ? `${APP_VERSION} · ${APP_GIT_SHA}` : APP_VERSION;
+
 const TASK_FILTER_LABELS: Record<TaskManagementFilter, string> = {
   all: "全部",
   "in-progress": "进行中",
@@ -769,6 +773,7 @@ export default function App() {
       void chrome.runtime.sendMessage({
         type: "GET_VIDEO_SIZE",
         url: video.url,
+        tabId: currentTabId,
       }).then((result: VideoSizeResponse) => {
         if (!result?.ok || !result.sizeBytes) return;
 
@@ -788,7 +793,7 @@ export default function App() {
         // 大小查询失败不影响检测和下载
       });
     }
-  }, [videos]);
+  }, [videos, currentTabId]);
 
   // 下载
   const handleDownload = useCallback(
@@ -1115,6 +1120,9 @@ export default function App() {
       <header className="app-header">
         <div>
           <h1>Video Downloader</h1>
+          <p className="app-version" title={`当前构建 ${APP_BUILD_LABEL}`}>
+            {APP_BUILD_LABEL}
+          </p>
           <p className="page-url" title={pageUrl}>
             {hostname}
           </p>
@@ -1281,7 +1289,7 @@ export default function App() {
       </section>
 
       <footer className="app-footer">
-        V0.3.0 · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测
+        {APP_BUILD_LABEL} · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测
       </footer>
     </div>
   );

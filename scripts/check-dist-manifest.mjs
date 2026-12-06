@@ -53,7 +53,7 @@ if (mismatched.length) {
 }
 
 const permissions = Array.isArray(json.permissions) ? json.permissions : [];
-const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
+const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
 const missing = required.filter((item) => !permissions.includes(item));
 if (missing.length) {
   console.error(

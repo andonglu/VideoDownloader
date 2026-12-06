@@ -41,6 +41,11 @@ import {
   type HlsDownloadProgress,
   type SegmentDownloadResult,
 } from "./services/hlsDownloader";
+import {
+  headersToRecord,
+  isHotlinkDenied,
+  mediaRequestUrl,
+} from "./services/mediaRequest";
 import { parseDashManifest } from "./services/dashParser";
 import {
   buildDashPlan,
@@ -394,7 +399,117 @@ function update(
   broadcast(next);
 }
 
-async function fetchPlaylistText(url: string, signal?: AbortSignal): Promise<string> {
+
+async function ensureMediaReferer(tabId: number, urls: string[]): Promise<void> {
+  try {
+    await chrome.runtime.sendMessage({
+      type: "ENSURE_MEDIA_REFERER",
+      tabId,
+      urls,
+    });
+  } catch {
+    // Background 暂时不可用时继续直连，由后续 401/403 再尝试页面代拉
+  }
+}
+
+async function fetchMediaViaPage(
+  tabId: number,
+  url: string,
+  kind: "text" | "bytes",
+  headers?: Record<string, string>
+): Promise<
+  | { ok: boolean; text?: string; buffer?: ArrayBuffer; httpStatus?: number; finalUrl?: string; error?: string; tooLarge?: boolean }
+> {
+  try {
+    const result = (await chrome.runtime.sendMessage({
+      type: "FETCH_MEDIA_VIA_PAGE",
+      tabId,
+      url,
+      kind,
+      headers,
+    })) as
+      | {
+          ok: boolean;
+          text?: string;
+          buffer?: ArrayBuffer;
+          httpStatus?: number;
+          finalUrl?: string;
+          error?: string;
+          tooLarge?: boolean;
+        }
+      | undefined;
+    return result ?? { ok: false, error: "页面代拉无响应" };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/** 为指定标签页安装 DNR，失败 401/403 时改由页面代拉二进制 */
+function createMediaFetch(tabId: number): typeof fetch {
+  const impl = (async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const url = mediaRequestUrl(input);
+    await ensureMediaReferer(tabId, [url]);
+
+    const response = await fetch(input, init);
+    if (!isHotlinkDenied(response.status)) {
+      return response;
+    }
+
+    if (response.body) {
+      void response.body.cancel().catch(() => {});
+    }
+
+    const via = await fetchMediaViaPage(
+      tabId,
+      url,
+      "bytes",
+      headersToRecord(init?.headers)
+    );
+
+    if (!via.ok || !via.buffer) {
+      return new Response(null, {
+        status: response.status,
+        statusText: via.error ?? `HTTP ${response.status}`,
+      });
+    }
+
+    return new Response(via.buffer, {
+      status: via.httpStatus ?? 200,
+    });
+  }) as typeof fetch;
+
+  return impl;
+}
+
+function tabIdForHlsTask(taskId: string): number {
+  const tabId = tasks.get(taskId)?.tabId;
+  if (typeof tabId !== "number") {
+    throw new Error("任务缺少标签页信息");
+  }
+  return tabId;
+}
+
+function collectSegmentUrls(specs: DownloadSegmentSpec[]): string[] {
+  const urls: string[] = [];
+  for (const spec of specs) {
+    urls.push(spec.uri);
+    if (spec.key?.uri) urls.push(spec.key.uri);
+  }
+  return urls;
+}
+
+
+async function fetchPlaylistText(
+  url: string,
+  tabId: number,
+  signal?: AbortSignal
+): Promise<string> {
   signal?.throwIfAborted();
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -405,6 +520,7 @@ async function fetchPlaylistText(url: string, signal?: AbortSignal): Promise<str
   );
 
   try {
+    await ensureMediaReferer(tabId, [url]);
     const response = await fetch(url, {
       method: "GET",
       credentials: "include",
@@ -422,6 +538,13 @@ async function fetchPlaylistText(url: string, signal?: AbortSignal): Promise<str
     if (!response.ok) {
       if (response.body) {
         void response.body.cancel().catch(() => {});
+      }
+
+      if (isHotlinkDenied(response.status)) {
+        const via = await fetchMediaViaPage(tabId, url, "text");
+        if (via.ok && via.text) {
+          return via.text;
+        }
       }
 
       throw new Error(
@@ -446,6 +569,7 @@ async function fetchPlaylistText(url: string, signal?: AbortSignal): Promise<str
 async function resolveMediaPlaylist(
   sourceUrl: string,
   variantUri: string | null,
+  tabId: number,
   signal?: AbortSignal
 ): Promise<{
   playlistUrl: string;
@@ -459,7 +583,7 @@ async function resolveMediaPlaylist(
   let playlistUrl = sourceUrl;
 
   let playlist = parseHlsPlaylist(
-    await fetchPlaylistText(playlistUrl, signal),
+    await fetchPlaylistText(playlistUrl, tabId, signal),
     playlistUrl
   );
 
@@ -494,7 +618,7 @@ async function resolveMediaPlaylist(
       const audioUrl = rendition.uri;
 
       const audioPlaylist = parseHlsPlaylist(
-        await fetchPlaylistText(audioUrl, signal),
+        await fetchPlaylistText(audioUrl, tabId, signal),
         audioUrl
       );
 
@@ -509,7 +633,7 @@ async function resolveMediaPlaylist(
 
     playlistUrl = targetUri;
     playlist = parseHlsPlaylist(
-      await fetchPlaylistText(playlistUrl, signal),
+      await fetchPlaylistText(playlistUrl, tabId, signal),
       playlistUrl
     );
   }
@@ -930,6 +1054,14 @@ async function downloadTrack(
 ): Promise<TrackOutcome | null> {
   let init = spec.existingInit;
 
+  const tabId = tabIdForHlsTask(runtime.taskId);
+  const fetchImpl = createMediaFetch(tabId);
+  const planned: DownloadSegmentSpec[] = [
+    ...(spec.plan.init ? [spec.plan.init] : []),
+    ...spec.plan.segments,
+  ];
+  await ensureMediaReferer(tabId, collectSegmentUrls(planned));
+
   if (spec.plan.init && !init?.ok) {
     const [initResult] = await downloadSegments(
       [spec.plan.init],
@@ -937,6 +1069,7 @@ async function downloadTrack(
         concurrency: 1,
         maxRetries: MAX_RETRIES,
         signal,
+        fetchImpl,
       }
     );
 
@@ -973,6 +1106,7 @@ async function downloadTrack(
     maxRetries: MAX_RETRIES,
     previous: spec.previous,
     signal,
+    fetchImpl,
     cenc,
     onSegment: (result, index) => {
       if (!result.ok) return;
@@ -1263,7 +1397,8 @@ async function startTask(message: StartTaskMessage) {
     const { playlistUrl, plan, audio } =
       await resolveMediaPlaylist(
         message.sourceUrl,
-        message.variantUri
+        message.variantUri,
+        message.tabId
       );
 
     if (tasks.get(message.taskId) !== base) return;
@@ -2243,6 +2378,7 @@ function launchDashExecute(runtime: DashRuntime, recover: boolean): void {
 
 async function fetchManifestText(
   url: string,
+  tabId: number,
   signal?: AbortSignal
 ): Promise<{ text: string; finalUrl: string }> {
   const controller = new AbortController();
@@ -2255,6 +2391,7 @@ async function fetchManifestText(
   );
 
   try {
+    await ensureMediaReferer(tabId, [url]);
     const response = await fetch(url, {
       method: "GET",
       credentials: "include",
@@ -2271,6 +2408,16 @@ async function fetchManifestText(
     if (!response.ok) {
       if (response.body) {
         void response.body.cancel().catch(() => {});
+      }
+
+      if (isHotlinkDenied(response.status)) {
+        const via = await fetchMediaViaPage(tabId, url, "text");
+        if (via.ok && via.text) {
+          return {
+            text: via.text,
+            finalUrl: via.finalUrl || url,
+          };
+        }
       }
 
       throw new Error(`MPD 请求失败：HTTP ${response.status}`);
@@ -2388,10 +2535,14 @@ async function runDashTrack(
     }
   }
 
+  const fetchImpl = createMediaFetch(runtime.task.tabId);
+  await ensureMediaReferer(runtime.task.tabId, collectSegmentUrls(specs));
+
   const results = await downloadSegments(specs, {
     concurrency: CONCURRENCY,
     maxRetries: MAX_RETRIES,
     signal: runtime.controller.signal,
+    fetchImpl,
     previous: track.results,
     onProgress: (progress: HlsDownloadProgress) => {
       track.retries = progress.retries;
@@ -2833,6 +2984,15 @@ interface LiveRuntime {
 
 type LiveStopResult = { ok: boolean; error?: string };
 const liveTasks = new Map<string, LiveRecordingTask>();
+
+function tabIdForLiveTask(taskId: string): number {
+  const tabId = liveTasks.get(taskId)?.tabId;
+  if (typeof tabId !== "number") {
+    throw new Error("录制任务缺少标签页信息");
+  }
+  return tabId;
+}
+
 const liveRuntimes = new Map<string, LiveRuntime>();
 const liveStarting = new Map<string, { controller: AbortController; variantUri: string | null }>();
 // 失败后保留停止意图，阻止重新开始录制，允许重试提交终态。
@@ -3024,12 +3184,17 @@ async function downloadLiveInit(
     return;
   }
 
+  const tabId = tabIdForLiveTask(runtime.taskId);
+  const fetchImpl = createMediaFetch(tabId);
+  await ensureMediaReferer(tabId, collectSegmentUrls([initFragment]));
+
   const [result] = await downloadSegments(
     [initFragment],
     {
       concurrency: 1,
       maxRetries: MAX_RETRIES,
       signal,
+      fetchImpl,
     }
   );
 
@@ -3105,12 +3270,18 @@ async function runLiveTrack(
 
   if (!alive()) return { failed: 0 };
 
+  const tabId = tabIdForLiveTask(runtime.taskId);
+  const fetchImpl = createMediaFetch(tabId);
+  const specs = added.map((record) => record.fragment);
+  await ensureMediaReferer(tabId, collectSegmentUrls(specs));
+
   const results = await downloadSegments(
-    added.map((record) => record.fragment),
+    specs,
     {
       concurrency: CONCURRENCY,
       maxRetries: MAX_RETRIES,
       signal,
+      fetchImpl,
       cenc,
     }
   );
@@ -3149,12 +3320,13 @@ async function fetchLivePlaylist(
   alive: () => boolean
 ): Promise<HlsMediaPlaylist> {
   let lastError: unknown;
+  const tabId = tabIdForLiveTask(runtime.taskId);
 
   for (let attempt = 0; attempt <= LIVE_STREAM_MAX_RETRIES; attempt += 1) {
     if (!alive()) throw new Error("录制已停止");
 
     try {
-      const text = await fetchPlaylistText(url, runtime.controller.signal);
+      const text = await fetchPlaylistText(url, tabId, runtime.controller.signal);
       if (!alive()) throw new Error("录制已停止");
       const playlist = parseHlsPlaylist(text, url);
 
@@ -3351,11 +3523,12 @@ async function startLiveTask(
       await resolveMediaPlaylist(
         message.sourceUrl,
         message.variantUri,
+        message.tabId,
         controller.signal
       );
 
     const playlist = parseHlsPlaylist(
-      await fetchPlaylistText(playlistUrl, controller.signal),
+      await fetchPlaylistText(playlistUrl, message.tabId, controller.signal),
       playlistUrl
     );
 
@@ -4180,7 +4353,7 @@ async function rebuildDashTracks(
 ): Promise<void> {
   const task = runtime.task;
   const signal = runtime.controller.signal;
-  const { text, finalUrl } = await fetchManifestText(task.sourceUrl, signal);
+  const { text, finalUrl } = await fetchManifestText(task.sourceUrl, task.tabId, signal);
   if (runtime.state !== "running" || runtime.gen !== gen) return;
 
   const manifest = parseDashManifest(text, finalUrl);
@@ -4195,8 +4368,9 @@ async function rebuildDashTracks(
   }
 
   // 顺序展开：失败/中断后不会再请求下一轨的索引。
-  const videoPlan = plan.video && await expandDashTrack(plan.video, signal);
-  const audioPlan = plan.audio && await expandDashTrack(plan.audio, signal);
+  const mediaFetch = createMediaFetch(task.tabId);
+  const videoPlan = plan.video && await expandDashTrack(plan.video, signal, mediaFetch);
+  const audioPlan = plan.audio && await expandDashTrack(plan.audio, signal, mediaFetch);
   if (runtime.state !== "running" || runtime.gen !== gen) return;
   const video = videoPlan && createDashTrack("video", videoPlan, "init", "media");
   const audio = audioPlan && createDashTrack("audio", audioPlan, "audio-init", "audio");

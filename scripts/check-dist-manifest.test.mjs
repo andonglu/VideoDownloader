@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const script = fileURLToPath(new URL("./check-dist-manifest.mjs", import.meta.url));
 const version = "0.3.0";
-const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
+const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
 
 function fixture() {
   return {
