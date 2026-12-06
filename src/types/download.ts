@@ -271,6 +271,14 @@ export interface StoredHlsSegment {
   /** 分片地址 */
   uri: string;
 
+  /** DASH SegmentBase 校验通过时记录的范围身份；旧分片没有此字段。 */
+  dashRange?: {
+    representationId: string;
+    range: StoredFragmentRange;
+    totalLength: number;
+    strongETag?: string;
+  };
+
   /** 分片内容 */
   blob: Blob;
 

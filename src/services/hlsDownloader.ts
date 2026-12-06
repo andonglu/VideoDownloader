@@ -38,6 +38,11 @@ export interface DownloadSegmentKey {
   iv?: string;
 }
 
+export interface StrictRangeIdentity {
+  totalLength: number;
+  strongETag?: string;
+}
+
 /** 单个待下载片段 */
 export interface DownloadSegmentSpec {
   /** 片段地址 */
@@ -45,6 +50,9 @@ export interface DownloadSegmentSpec {
 
   /** 字节范围；不提供时下载整个资源 */
   range?: DownloadByteRange;
+
+  /** 仅 DASH SegmentBase：禁止降级为整文件，并核对索引阶段的资源身份。 */
+  strictRange?: StrictRangeIdentity;
 
   /** 加密信息；未加密时省略 */
   key?: DownloadSegmentKey;
@@ -185,6 +193,78 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export async function fetchStrictByteRange(
+  uri: string,
+  range: DownloadByteRange,
+  options: {
+    identity?: StrictRangeIdentity;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {}
+): Promise<{ blob: Blob; identity: StrictRangeIdentity }> {
+  const { start, end } = range;
+  const expected = end - start + 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      !Number.isSafeInteger(expected) || start < 0 || start > end) {
+    throw new Error("DASH 字节范围无效");
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(options.signal?.reason);
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const headers: Record<string, string> = { Range: `bytes=${start}-${end}` };
+  if (options.identity?.strongETag) headers["If-Match"] = options.identity.strongETag;
+
+  try {
+    const response = await (options.fetchImpl ?? fetch)(uri, {
+      method: "GET", credentials: "include", redirect: "follow", cache: "no-store",
+      headers, signal: controller.signal,
+    });
+    const fail = (reason: string): never => {
+      void response.body?.cancel().catch(() => {});
+      throw new Error(`DASH 字节范围 ${start}-${end}：HTTP ${response.status}，${reason}`);
+    };
+    if (response.status !== 206) fail("必须返回 206");
+    const contentRange = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("Content-Range") ?? "");
+    const totalLength = Number(contentRange?.[3]);
+    if (!contentRange || Number(contentRange[1]) !== start || Number(contentRange[2]) !== end ||
+        !Number.isSafeInteger(totalLength) || totalLength <= end) fail("Content-Range 不符");
+    if (options.identity && totalLength !== options.identity.totalLength) fail("资源总长度已变化");
+    const etag = response.headers.get("ETag") ?? "";
+    const strongETag = /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag) ? etag : undefined;
+    if (options.identity?.strongETag && strongETag !== options.identity.strongETag) fail("强 ETag 不符");
+
+    const reader = response.body?.getReader();
+    const parts: BlobPart[] = [];
+    let received = 0;
+    if (reader) {
+      try {
+        while (true) {
+          controller.signal.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          if (received > expected) {
+            void reader.cancel().catch(() => {});
+            throw new Error(`DASH 字节范围 ${start}-${end}：HTTP 206，正文长度超出 ${expected}`);
+          }
+          parts.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    controller.signal.throwIfAborted();
+    if (received !== expected) fail(`正文长度不符：期望 ${expected}，实际 ${received}`);
+    return { blob: new Blob(parts), identity: { totalLength, strongETag } };
+  } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * 下载单个片段，超时或非 2xx 时抛出异常。
  *
@@ -197,6 +277,12 @@ async function fetchSegmentBlob(
   timeoutMs: number,
   signal?: AbortSignal
 ): Promise<Blob> {
+  if (spec.strictRange) {
+    if (!spec.range) throw new Error("DASH SegmentBase 分片缺少字节范围");
+    return (await fetchStrictByteRange(spec.uri, spec.range, {
+      identity: spec.strictRange, fetchImpl, timeoutMs, signal,
+    })).blob;
+  }
   const controller = new AbortController();
 
   const onAbort = () => controller.abort();

@@ -1,9 +1,7 @@
 /**
  * DASH 分片合并：把 C 阶段落进 IndexedDB 的分片按播放顺序合成一个文件。
  *
- * 与 HLS 的差异只有「从哪知道分片总数」：HLS 读任务记录里的 `totalSegments`，
- * DASH 的分片数由 MPD 模板推导（`dashPlan`），因此总数由调用方传入——
- * 不写任务记录，也就不会让 Offscreen 启动时的 HLS 恢复流程误把 MPD 当 M3U8。
+ * 分片总数由调用方传入：DASH 从 MPD 推导，恢复时从独立的 DASH 任务快照读取。
  *
  * 只做「读分片 → 排序 → 校验 → 拼接」，容器层面的音视频复用交给
  * `mp4Remux.remuxFmp4`（纯 ISO BMFF 结构操作，与来源无关）。
@@ -110,10 +108,11 @@ export async function mergeDashTrack(
   const types = TRACK_TYPES[kind];
   const segments = await getSegments(taskId);
 
-  const init = segments.find(
-    (segment) => segment.type === types.init
+  const init = segments.find((segment) => segment.type === types.init && segment.index === 0)
+    ?? segments.find((segment) => segment.type === types.init && !segment.dashRange);
+  const media = mediaSegments(segments, types.media).filter(
+    ({ index }) => typeof index === "number" && Number.isInteger(index) && index >= 0 && index < total
   );
-  const media = mediaSegments(segments, types.media);
 
   if (media.length === 0) {
     throw new Error(`没有可合并的${kindName(kind)}分片`);
@@ -158,7 +157,7 @@ export async function mergeDashTrack(
 }
 
 /**
- * 合并任务产物：有音轨时复用为单个 MP4，否则只合并视频轨。
+ * 合并任务产物：纯音频和纯视频直接合并单轨，双轨复用为单个 MP4。
  *
  * 复用失败不降级为「只导出视频」——那会静默丢掉音轨，用户拿到的是
  * 一个没有声音的文件，比报错更糟。
@@ -168,6 +167,13 @@ export async function mergeDashProduct(
   videoTotal: number,
   audioTotal?: number
 ): Promise<DashMergeResult> {
+  if (videoTotal === 0) {
+    if (!audioTotal) {
+      throw new Error("任务缺少可合并的音视频轨信息");
+    }
+    return mergeDashTrack(taskId, "audio", audioTotal);
+  }
+
   const video = await mergeDashTrack(taskId, "video", videoTotal);
 
   if (audioTotal === undefined) return video;

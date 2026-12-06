@@ -188,6 +188,25 @@ describe("DASH 分片合并", () => {
     expect(bytes).toEqual(expected);
   });
 
+  it("纯音频：仅拼接音频初始化段和媒体分片，保持原轨道字节", async () => {
+    const taskId = nextTaskId("audio-only");
+    const init = initSegment("audio");
+    const first = mediaSegment("a0");
+    const last = mediaSegment("a1");
+    await saveSegments([
+      segment(taskId, "audio", 1, last),
+      segment(taskId, "audio-init", 0, init),
+      segment(taskId, "audio", 0, first),
+    ]);
+    const result = await mergeDashProduct(taskId, 0, 2);
+    expect(result).toMatchObject({ kind: "audio", mimeType: "audio/mp4", segmentCount: 2 });
+    expect(result.remuxed).toBeUndefined();
+    expect(result.blob.type).toBe("audio/mp4");
+    expect(new Uint8Array(await result.blob.arrayBuffer())).toEqual(concat([init, first, last]));
+    await expect(mergeDashProduct(taskId, 0, 3)).rejects.toThrow(/音频轨分片不完整/);
+    await expect(mergeDashProduct(taskId, 0)).rejects.toThrow(/缺少可合并的音视频轨信息/);
+  });
+
   it("双轨：复用为单个 MP4，分片数为两轨之和", async () => {
     const taskId = await seed(nextTaskId("dual"), {
       video: 2,

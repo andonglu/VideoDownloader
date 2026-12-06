@@ -30,6 +30,7 @@ import {
   snapshotOf,
 } from "../services/hlsLive";
 import {
+  isAudioOnlyDashTask,
   wrapDashTask,
   wrapDirectTask,
   wrapHlsTask,
@@ -240,14 +241,13 @@ function DashTrack({
   const auto = pickAutoRepresentation(adaptation);
 
   const describe = (representation: DashRepresentation): string => {
-    const resolution =
-      representation.width && representation.height
+    const label = kind === "audio"
+      ? "音轨"
+      : representation.width && representation.height
         ? `${representation.width}×${representation.height}`
-        : kind === "audio"
-          ? "音轨"
-          : "分辨率未知";
+        : "分辨率未知";
 
-    return `${resolution} · ${formatBandwidth(representation.bandwidth)}`;
+    return `${label} · ${formatBandwidth(representation.bandwidth)}`;
   };
 
   return (
@@ -306,7 +306,11 @@ function DashTrack({
               <div className="dash-track-body">
                 <div className="dash-track-top">
                   <strong>{describe(representation)}</strong>
-                  <span>{summary.segments} 个分片</span>
+                  <span>
+                    {representation.segmentBase && summary.segments === 0
+                      ? "待解析索引"
+                      : `${summary.segments} 个分片`}
+                  </span>
                 </div>
 
                 {representation.codecs && (
@@ -316,7 +320,7 @@ function DashTrack({
                 )}
 
                 <div className="dash-track-meta">
-                  {representation.frameRate !== undefined && (
+                  {kind === "video" && representation.frameRate !== undefined && (
                     <span>{representation.frameRate} FPS</span>
                   )}
                   {adaptation.language && (
@@ -351,6 +355,10 @@ function DashSegments({
   );
 
   if (!representation) return null;
+
+  if (representation.segmentBase && representation.segments.length === 0) {
+    return <div className="dash-section-label">分片（待解析索引）</div>;
+  }
 
   const summary = summarizeRepresentation(representation);
   const shown = representation.segments.slice(
@@ -433,6 +441,7 @@ function DashDetails({
   const manifest = result.manifest;
   const videoTrack = findTrack(manifest, "video");
   const audioTrack = findTrack(manifest, "audio");
+  const audioOnly = !videoTrack && !!audioTrack;
   const encrypted = isEncryptedManifest(manifest);
 
   // 分片列表跟主轨道走：优先视频，纯音频流则用音轨
@@ -458,9 +467,9 @@ function DashDetails({
             ? "未知"
             : formatPlaylistDuration(duration)}
         </span>
-        <span>
-          视频 {videoTrack?.representations.length ?? 0}
-        </span>
+        {!audioOnly && (
+          <span>视频 {videoTrack?.representations.length ?? 0}</span>
+        )}
         <span>
           音轨 {audioTrack?.representations.length ?? 0}
         </span>
@@ -476,7 +485,7 @@ function DashDetails({
           selectedId={selectedVideoId}
           onSelect={(id) => onSelectRepresentation("video", id)}
         />
-      ) : (
+      ) : !audioOnly && (
         <div className="dash-empty">清单中没有视频轨道</div>
       )}
 
@@ -1081,11 +1090,13 @@ function SaveProductRow({
   product,
   summary,
   fallbackBytes,
+  fileLabel,
 }: {
   track: "video" | "audio" | "direct";
   product: SaveProduct;
   summary: string;
   fallbackBytes?: number;
+  fileLabel?: string;
 }) {
   let result: string;
   switch (product.status) {
@@ -1112,7 +1123,7 @@ function SaveProductRow({
     <div className="save-product" data-save-product={track} data-save-status={product.status}>
       <div>{summary} · {result}</div>
       <div>
-        {track === "video" ? "视频文件" : track === "audio" ? "独立音轨文件" : "文件"}
+        {fileLabel ?? (track === "video" ? "视频文件" : track === "audio" ? "独立音轨文件" : "文件")}
         {actualFilename
           ? <>：<span data-save-actual-filename>{actualFilename}</span></>
           : product.filename
@@ -1578,13 +1589,14 @@ export function DashDownloadStatus({
 }) {
   const video = task.video;
   const audio = task.audio;
+  const audioOnly = isAudioOnlyDashTask(task);
 
   const total = video.total + (audio?.total ?? 0);
   const completed =
     video.completed + (audio?.completed ?? 0);
   const bytes = video.bytes + (audio?.bytes ?? 0);
 
-  const tracks = [`视频 ${video.completed}/${video.total}`];
+  const tracks = audioOnly ? [] : [`视频 ${video.completed}/${video.total}`];
 
   if (audio) {
     tracks.push(`音频 ${audio.completed}/${audio.total}`);
@@ -1623,14 +1635,13 @@ export function DashDownloadStatus({
       } else if (merge?.status !== "merged") {
         text = base;
       } else {
-        // DASH 首期只有 fMP4 一种产物，格式不必再判断
-        const merged = merge.remuxed
+        const merged = !audioOnly && merge.remuxed
           ? `已复用（视频 + 音轨，${
               merge.segmentCount ?? completed
             } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`
           : `已合并（${
               merge.segmentCount ?? completed
-            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`;
+            } 个分片，${formatBytes(merge.bytes ?? 0)}）· ${audioOnly ? "M4A" : "MP4"}`;
 
         text = merged;
       }
@@ -1686,14 +1697,14 @@ export function DashDownloadStatus({
       data-dash-remuxed={task.merge?.remuxed ? "true" : ""}
       data-dash-export={task.export?.status ?? ""}
       data-dash-export-filename={task.export?.filename ?? ""}
-      {...taskProgressDataAttrs(wrapDashTask(task))}
+      {...taskProgressDataAttrs(dashItem)}
     >
       <div className="hls-download-text">
         {task.export
-          ? <SaveProductRow track="video" product={task.export} summary={text} fallbackBytes={task.merge?.bytes} />
+          ? <SaveProductRow track={audioOnly ? "audio" : "video"} fileLabel={audioOnly ? "音频文件" : undefined} product={task.export} summary={text} fallbackBytes={task.merge?.bytes} />
           : text}
       </div>
-      <TaskProgressMeta item={wrapDashTask(task)} />
+      <TaskProgressMeta item={dashItem} />
 
       {task.retries > 0 && (
         <div className="hls-download-retry">
@@ -1774,10 +1785,11 @@ export function VideoCard({
   }, [effectiveVariantUri, hlsResults, onRequestPlaylist]);
 
   // DASH：卡片头部信息来自清单（页面侧拿不到 MPD 的媒体参数）
-  const dashVideoTrack =
-    dashResult?.manifest
-      ? findTrack(dashResult.manifest, "video")
-      : undefined;
+  const dashManifest = dashResult?.ok ? dashResult.manifest : undefined;
+  const dashVideoTrack = dashManifest ? findTrack(dashManifest, "video") : undefined;
+  const dashAudioOnly = video.kind === "dash" && (dashManifest
+    ? !dashVideoTrack && !!findTrack(dashManifest, "audio")
+    : !!dashTask && isAudioOnlyDashTask(dashTask));
 
   const dashAutoRepresentation = dashVideoTrack
     ? pickAutoRepresentation(dashVideoTrack)
@@ -1874,7 +1886,7 @@ export function VideoCard({
           {KIND_LABEL[video.kind]}
         </span>
 
-        <span className="video-meta">{res}</span>
+        <span className="video-meta">{dashAudioOnly ? "纯音频" : res}</span>
 
         {duration && (
           <span className="video-meta">{duration}</span>

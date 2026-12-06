@@ -2,7 +2,7 @@
 export type VideoKind = "file" | "hls" | "dash" | "unknown";
 
 /** 资源发现来源 */
-export type VideoSource = "video-element" | "performance";
+export type VideoSource = "video-element" | "performance" | "network";
 
 /** 文件大小可信度 */
 export type SizeStatus = "known" | "estimated" | "unknown";
@@ -16,6 +16,9 @@ export interface DetectedVideo {
 
   /** 资源类型 */
   kind: VideoKind;
+
+  /** 已确认有有限长度的 FLV 文件。 */
+  format?: "flv";
 
   /** 发现来源，可以有多个 */
   sources: VideoSource[];
@@ -119,7 +122,8 @@ export function stableId(url: string): string {
 /** 根据 URL 生成文件名 */
 export function fileNameFromUrl(
   url: string,
-  kind: VideoKind
+  kind: VideoKind,
+  extension?: "flv"
 ): string {
   try {
     const parsed = new URL(url);
@@ -129,6 +133,11 @@ export function fileNameFromUrl(
       .replace(/[^\w.\-\u4e00-\u9fa5]/g, "_")
       .slice(0, 100);
 
+    if (safe && extension) {
+      return safe.toLowerCase().endsWith(`.${extension}`)
+        ? safe : `${safe}.${extension}`;
+    }
+
     if (safe && safe.includes(".")) {
       return safe;
     }
@@ -137,9 +146,9 @@ export function fileNameFromUrl(
   }
 
   const ext =
-    kind === "hls" ? "m3u8" :
+    extension ?? (kind === "hls" ? "m3u8" :
     kind === "dash" ? "mpd" :
-    kind === "file" ? "mp4" : "bin";
+    kind === "file" ? "mp4" : "bin");
 
   return `video-${Date.now()}.${ext}`;
 }

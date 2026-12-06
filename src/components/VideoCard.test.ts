@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { DashDownloadTask } from "../types/dash";
+import type { DashDownloadTask, DashFetchResult } from "../types/dash";
 import type { HlsDownloadTask, HlsExportState } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
 import type { DirectDownloadTask } from "../types/task";
@@ -11,6 +11,7 @@ import {
   DirectDownloadStatus,
   HlsDownloadStatus,
   LiveRecordingStatus,
+  VideoCard,
   hlsOutputAction,
   showSavedDownload,
 } from "./VideoCard";
@@ -122,6 +123,116 @@ describe("HLS Popup 输出格式", () => {
     expect(markup).toContain("hls-download-confirm-save");
     expect(markup).not.toContain("hls-download-export");
     expect(markup).not.toContain("hls-download-merge");
+  });
+});
+
+describe("纯音频 DASH", () => {
+  const url = "https://example.test/stream.mpd";
+  const audioRep = {
+    id: "audio-1", bandwidth: 128_000, baseUrl: url, mimeType: "audio/mp4",
+    segments: [{ number: 1, time: 0, duration: 4, uri: "https://example.test/audio-1.m4s" }],
+    contentProtection: [],
+  };
+  const manifest = {
+    url, type: "static" as const, mediaPresentationDuration: 4,
+    periods: [{ adaptations: [{ contentType: "audio", representations: [audioRep] }] }],
+  };
+  const audioTask: DashDownloadTask = {
+    ...common, id: "dash-audio-1", sourceUrl: url, status: "downloading",
+    video: { total: 0, completed: 0, failed: 0, bytes: 0 },
+    audio: { total: 4, completed: 1, failed: 0, bytes: 188 },
+  };
+  const renderDash = (task: DashDownloadTask) =>
+    renderToStaticMarkup(createElement(DashDownloadStatus, { task, onAction: noop }));
+  const renderCard = (dashResult?: DashFetchResult, dashTask?: DashDownloadTask) =>
+    renderToStaticMarkup(createElement(VideoCard, {
+      video: {
+        id: url, url, kind: "dash", sizeStatus: "unknown", sources: ["performance"],
+        pageTitle: "DASH", detectedAt: 1, updatedAt: 2,
+      },
+      downloading: false, onDownload: noop, hlsResults: new Map(), selectedVariantUri: null,
+      onSelectVariant: noop, onRequestPlaylist: noop, dashResult, dashTask, onDashTaskAction: noop,
+      selectedRepresentations: new Map([[`${url}|audio`, audioRep.id]]), onSelectRepresentation: noop,
+      onTaskAction: noop, onLiveRecord: noop, onLiveAction: noop,
+    }));
+
+  it("纯音频卡片保留 DASH、音轨选择和分片预览，不显示视频轨或分辨率", () => {
+    const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest });
+    expect(markup).toContain('class="video-kind">DASH');
+    expect(markup).toContain('class="video-meta">纯音频');
+    expect(markup).toContain('data-dash-track="audio" data-representation-id="__auto__"');
+    expect(markup).toContain('class="dash-track is-selected" data-dash-track="audio" data-representation-id="audio-1"');
+    expect(markup).toContain('title="https://example.test/audio-1.m4s"');
+    expect(markup).not.toMatch(/分辨率未知|视频 0|没有视频轨道|data-dash-track="video"/);
+  });
+
+  it.each(["audio", "video"])("%s SegmentBase 轨道与预览显示待解析索引而不是零分片", (kind) => {
+    const uri = "https://example.test/track.mp4";
+    const initializationRange = { start: 0, end: 99 };
+    const pendingManifest = {
+      ...manifest,
+      periods: [{ adaptations: [{
+        contentType: kind,
+        representations: [{
+          ...audioRep, mimeType: `${kind}/mp4`, segments: [],
+          init: { uri, byteRange: initializationRange },
+          segmentBase: { uri, indexRange: { start: 100, end: 199 }, initializationRange },
+        }],
+      }] }],
+    };
+    const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest: pendingManifest });
+    expect(markup).toContain(`data-dash-track="${kind}"`);
+    expect(markup).toContain("<span>待解析索引</span>");
+    expect(markup).toContain("分片（待解析索引）");
+    expect(markup).not.toMatch(/0 个分片|分片（0/);
+  });
+
+  it("没有清单时仍可从持久化任务显示纯音频和音轨进度", () => {
+    const markup = renderCard(undefined, audioTask);
+    expect(markup).toContain('class="video-meta">纯音频');
+    expect(markup).toContain("音频 1/4");
+    expect(markup).not.toMatch(/分辨率未知|视频 0\/0/);
+  });
+
+  it("共用状态按音轨计算进度，并保留 M4A 保存反馈和定位入口", () => {
+    const progress = renderDash(audioTask);
+    expect(progress).toContain("音频 1/4");
+    expect(progress).toContain('style="width:25%"');
+    expect(progress).not.toContain("视频 0/0");
+
+    const completed: DashDownloadTask = {
+      ...audioTask, status: "completed", audio: { ...audioTask.audio!, completed: 4 },
+      merge: { status: "merged", updatedAt: 3, segmentCount: 4 },
+    };
+    const saved = renderDash({
+      ...completed, export: { status: "saved", actualFilename: "stream (1).m4a", chromeDownloadId: 21, updatedAt: 4 },
+    });
+    expect(saved).toContain("· M4A · 已保存");
+    expect(saved).toContain('data-save-product="audio" data-save-status="saved"');
+    expect(saved).toContain('音频文件：<span data-save-actual-filename="true">stream (1).m4a');
+    expect(saved).toContain("在文件夹中显示");
+    expect(saved).not.toMatch(/视频文件|· MP4/);
+    expect(renderDash({ ...completed, export: { status: "unknown", updatedAt: 4 } }))
+      .toContain("保存结果待确认");
+  });
+
+  it("正常视频卡片仍显示清晰度，双轨和纯视频任务保留各自进度", () => {
+    const withVideo = {
+      ...manifest,
+      periods: [{ adaptations: [...manifest.periods[0].adaptations, {
+        contentType: "video", representations: [{ ...audioRep, id: "video-1", mimeType: "video/mp4", width: 1920, height: 1080 }],
+      }] }],
+    };
+    const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest: withVideo });
+    expect(markup).toContain('class="video-meta">1920×1080');
+    expect(markup).toContain('data-dash-track="video"');
+    expect(markup).not.toContain("纯音频");
+
+    const dual = { ...audioTask, video: { total: 4, completed: 2, failed: 0, bytes: 256 } };
+    expect(renderDash(dual)).toContain("视频 2/4 · 音频 1/4");
+    const videoOnly = renderDash({ ...dual, audio: undefined });
+    expect(videoOnly).toContain("视频 2/4");
+    expect(videoOnly).not.toContain("音频");
   });
 });
 

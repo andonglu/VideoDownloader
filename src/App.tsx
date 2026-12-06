@@ -15,10 +15,10 @@ import {
 } from "./components/VideoCard";
 import {
   acceptUnifiedTasks,
-  engineKindLabel,
   filterTaskManagementTasks,
   type TaskManagementFilter,
   unifiedTaskBindingKey,
+  unifiedTaskKindLabel,
   unifiedTaskListKey,
   upsertUnifiedTask,
   wrapDashTask,
@@ -96,6 +96,51 @@ export default function App() {
 
   const [currentTabId, setCurrentTabId] =
     useState<number | null>(null);
+
+  const [networkTabId, setNetworkTabId] = useState<number | null>(null);
+  const [networkBusy, setNetworkBusy] = useState(false);
+  const [networkError, setNetworkError] = useState<string | null>(null);
+
+  const toggleNetwork = async () => {
+    if (currentTabId === null || networkBusy) return;
+    const tabId = currentTabId;
+    const enabled = networkTabId !== tabId;
+    setNetworkBusy(true);
+    setNetworkError(null);
+    try {
+      // 必须在点击回调里直接发起请求，不能先 await 其它 API。
+      if (enabled && !await chrome.permissions.request({ permissions: ["webRequest"] })) {
+        setNetworkError("未授予网络识别权限，常规检测不受影响。");
+        return;
+      }
+      const result = await chrome.runtime.sendMessage({
+        type: "SET_TAB_NETWORK_MEDIA", tabId, enabled,
+      }) as { ok: boolean; error?: string };
+      if (!result?.ok) setNetworkError(result?.error ?? "无法切换网络识别。");
+    } catch {
+      setNetworkError("无法切换网络识别，请重试。");
+    } finally {
+      setNetworkBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    let changed = false;
+    const listener = (message: { type?: string; tabId?: number | null }) => {
+      if (message?.type !== "NETWORK_MEDIA_TARGET_CHANGED") return;
+      changed = true;
+      setNetworkTabId(message.tabId ?? null);
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    void chrome.runtime.sendMessage({ type: "GET_NETWORK_MEDIA_TARGET" })
+      .then((result: { tabId: number | null } | undefined) => {
+        if (!changed) setNetworkTabId(result?.tabId ?? null);
+      }).catch(() => {});
+    return () => {
+      changed = true;
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, []);
 
   // 按 M3U8 URL 保存解析结果
   const [hlsResults, setHlsResults] = useState<
@@ -409,10 +454,10 @@ export default function App() {
 
       setPageUrl(tab.url ?? "");
 
-      const response = await chrome.tabs.sendMessage(
-        tab.id,
-        { type: "QUERY_VIDEOS" }
-      ) as VideoQueryResponse;
+      const { response } = await chrome.runtime.sendMessage({
+        type: "GET_TAB_MEDIA",
+        tabId: tab.id,
+      }) as { response: VideoQueryResponse | null };
 
       if (response?.type === "VIDEOS_FOUND") {
         applyResponse(response);
@@ -476,7 +521,8 @@ export default function App() {
           applyLiveTasks(liveResponse.tasks);
         }
       } else {
-        setStatus("当前页面暂未返回检测结果");
+        setVideos([]);
+        setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
       }
     } catch {
       setVideos([]);
@@ -806,6 +852,7 @@ export default function App() {
           type: "DOWNLOAD_VIDEO",
           url: video.url,
           kind: video.kind,
+          format: video.format,
           tabId: currentTabId,
         })) as {
           ok?: boolean;
@@ -1090,6 +1137,19 @@ export default function App() {
         </span>
       </div>
 
+      <div className="summary">
+        <span title="仅识别授权标签页后续发起且可归属的请求；启用后可重新播放。">当前标签页网络识别</span>
+        <button
+          type="button"
+          aria-pressed={currentTabId !== null && networkTabId === currentTabId}
+          disabled={networkBusy || !/^https?:\/\//i.test(pageUrl)}
+          onClick={() => void toggleNetwork()}
+        >
+          {currentTabId !== null && networkTabId === currentTabId ? "关闭网络识别" : "开启网络识别"}
+        </button>
+      </div>
+      {networkError && <p className="status" role="status">{networkError}</p>}
+
       {status && (
         <p className="status">{status}</p>
       )}
@@ -1178,7 +1238,7 @@ export default function App() {
                   <span
                     className={`download-task-kind download-task-kind-${item.kind}`}
                   >
-                    {engineKindLabel(item.kind)}
+                    {unifiedTaskKindLabel(item)}
                   </span>
                   <div
                     className="download-task-url"
@@ -1221,7 +1281,7 @@ export default function App() {
       </section>
 
       <footer className="app-footer">
-        V0.3.0 · MP4 / WebM / HLS / DASH（预览）· 实时检测
+        V0.3.0 · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测
       </footer>
     </div>
   );

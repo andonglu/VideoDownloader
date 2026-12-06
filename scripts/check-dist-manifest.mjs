@@ -53,7 +53,7 @@ if (mismatched.length) {
 }
 
 const permissions = Array.isArray(json.permissions) ? json.permissions : [];
-const required = ["activeTab", "downloads", "tabs", "offscreen", "storage"];
+const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
 const missing = required.filter((item) => !permissions.includes(item));
 if (missing.length) {
   console.error(
@@ -62,6 +62,15 @@ if (missing.length) {
     "；当前权限：",
     JSON.stringify(permissions)
   );
+  process.exit(1);
+}
+
+if (permissions.includes("webRequest") || permissions.includes("webRequestBlocking") ||
+    !json.optional_permissions?.includes("webRequest") ||
+    json.optional_permissions?.includes("webRequestBlocking") ||
+    !json.content_scripts?.some((script) => script.all_frames &&
+      script.matches?.includes("http://*/*") && script.matches?.includes("https://*/*"))) {
+  console.error("dist/manifest.json 必须启用 HTTP(S) 全帧扫描，并且仅按需授权 webRequest");
   process.exit(1);
 }
 

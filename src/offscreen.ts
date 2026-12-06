@@ -44,8 +44,10 @@ import {
 import { parseDashManifest } from "./services/dashParser";
 import {
   buildDashPlan,
+  type DashPlannedSegment,
   type DashTrackPlan,
 } from "./services/dashPlan";
+import { expandDashTrack } from "./services/dashSidx";
 import {
   deleteDashSegments,
   deleteDashTask,
@@ -2105,7 +2107,7 @@ async function reconcileExportState<T extends ReconcilableExportState>(
 }
 
 // ---------------------------------------------------------------------------
-// V0.3.1-C：DASH 分片下载（视频轨 + 可选音频轨）
+// V0.3.1-C：DASH 分片下载（视频单轨、音频单轨或双轨）
 //
 // 与 HLS 的差异：分片列表由 MPD 模板展开（dashPlan），两条轨道各自独立下载，
 // 因此用两个进度对象而不是一个 total。下载器本身复用 downloadSegments。
@@ -2192,29 +2194,40 @@ function trackProgress(
 /** 重算快照并广播；patch 用于状态与错误信息 */
 function publishDash(
   runtime: DashRuntime,
-  patch: Partial<DashDownloadTask> = {}
+  patch: Partial<DashDownloadTask> = {},
+  forcePersist = false
 ) {
   runtime.task = {
     ...runtime.task,
     ...patch,
-    video: trackProgress(runtime.video),
-    audio: runtime.audio
-      ? trackProgress(runtime.audio)
-      : undefined,
-    retries:
-      (runtime.video?.retries ?? 0) +
-      (runtime.audio?.retries ?? 0),
+    // 冷恢复/重合并尚无运行时分片计划，不能用空进度覆盖已持久化的轨道信息。
+    ...(runtime.video || runtime.audio ? {
+      video: trackProgress(runtime.video),
+      audio: runtime.audio ? trackProgress(runtime.audio) : undefined,
+      retries: (runtime.video?.retries ?? 0) + (runtime.audio?.retries ?? 0),
+    } : {}),
     updatedAt: Date.now(),
   };
 
   dashTasks.set(runtime.taskId, runtime.task);
   broadcastDash(runtime.task);
-  persistDashSnapshot(runtime.task, false, runtime);
+  persistDashSnapshot(runtime.task, forcePersist, runtime);
 }
 
 /** 启动一轮 DASH 执行，并登记为退出屏障要等待的在途流程 */
-function launchDashExecute(runtime: DashRuntime): void {
-  const run = executeDash(runtime);
+function launchDashExecute(runtime: DashRuntime, recover: boolean): void {
+  const gen = ++runtime.gen;
+  const run = (async () => {
+    try {
+      if (!runtime.video && !runtime.audio) await rebuildDashTracks(runtime, gen, recover);
+      if (runtime.state !== "running" || runtime.gen !== gen) return;
+      await executeDash(runtime, gen);
+    } catch (error) {
+      if (runtime.state !== "running" || runtime.gen !== gen) return;
+      runtime.state = "failed";
+      publishDash(runtime, { status: "failed", error: errorText(error) });
+    }
+  })();
 
   runtime.active = run;
 
@@ -2229,9 +2242,13 @@ function launchDashExecute(runtime: DashRuntime): void {
 }
 
 async function fetchManifestText(
-  url: string
+  url: string,
+  signal?: AbortSignal
 ): Promise<{ text: string; finalUrl: string }> {
   const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", abort, { once: true });
   const timeout = setTimeout(
     () => controller.abort(),
     PLAYLIST_TIMEOUT_MS
@@ -2265,6 +2282,7 @@ async function fetchManifestText(
     };
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -2298,7 +2316,7 @@ function persistDashSegment(
   runtime: DashRuntime,
   type: StoredHlsSegmentType,
   index: number,
-  uri: string,
+  plan: DashTrackPlan,
   result: SegmentDownloadResult
 ): void {
   const blob = result.blob;
@@ -2313,7 +2331,14 @@ function persistDashSegment(
           taskId: runtime.taskId,
           type,
           index,
-          uri,
+          uri: result.uri,
+          ...(plan.rangeIdentity && result.range ? {
+            dashRange: {
+              ...plan.rangeIdentity,
+              representationId: plan.representationId,
+              range: result.range,
+            },
+          } : {}),
           blob,
           size: result.bytes,
           downloadedAt: Date.now(),
@@ -2337,18 +2362,11 @@ async function runDashTrack(
 ): Promise<boolean> {
   const hasInit = track.plan.init !== undefined;
 
-  const specs: DownloadSegmentSpec[] = [];
-
-  if (track.plan.init) {
-    specs.push({
-      uri: track.plan.init.uri,
-      range: track.plan.init.range,
-    });
-  }
-
-  for (const segment of track.plan.segments) {
-    specs.push({ uri: segment.uri, range: segment.range });
-  }
+  const specs: DownloadSegmentSpec[] = [
+    ...(track.plan.init ? [track.plan.init] : []), ...track.plan.segments,
+  ].map((fragment) => track.plan.rangeIdentity
+    ? { ...fragment, strictRange: track.plan.rangeIdentity }
+    : fragment);
 
   // 续传：把已有结果作为基线，重算计数（onSegment 只会对未完成分片触发）
   track.completed = 0;
@@ -2400,15 +2418,11 @@ async function runDashTrack(
 
       if (result.ok) {
         const mediaIndex = hasInit ? index - 1 : index;
-        const uri = isInit
-          ? track.plan.init?.uri ?? ""
-          : track.plan.segments[mediaIndex]?.uri ?? "";
-
         persistDashSegment(
           runtime,
           isInit ? track.initType : track.mediaType,
           isInit ? 0 : mediaIndex,
-          uri,
+          track.plan,
           result
         );
       }
@@ -2424,9 +2438,7 @@ async function runDashTrack(
   return results.every((result) => result.ok);
 }
 
-async function executeDash(runtime: DashRuntime): Promise<void> {
-  const gen = ++runtime.gen;
-
+async function executeDash(runtime: DashRuntime, gen: number): Promise<void> {
   const tracks = [runtime.video, runtime.audio].filter(
     (track): track is DashTrackRuntime => track !== undefined
   );
@@ -2465,10 +2477,14 @@ async function executeDash(runtime: DashRuntime): Promise<void> {
       0
     );
 
+    const details = failedTracks
+      .filter((track) => track.plan.rangeIdentity)
+      .map((track) => track.results.find((result) => result.outcome === "failed")?.error)
+      .filter(Boolean).join("；");
     runtime.state = "failed";
     publishDash(runtime, {
       status: "failed",
-      error: `${names}下载失败（${failedCount} 个分片）`,
+      error: `${names}下载失败（${failedCount} 个分片）${details ? `：${details}` : ""}`,
     });
     return;
   }
@@ -2508,53 +2524,7 @@ async function startDashTask(
   dashRuntimes.set(message.taskId, runtime);
   dashTasks.set(message.taskId, runtime.task);
   broadcastDash(runtime.task);
-  const controller = runtime.controller;
-
-  try {
-    const { text, finalUrl } = await fetchManifestText(
-      message.sourceUrl
-    );
-
-    if (controller.signal.aborted || runtime.state !== "running") return;
-    const manifest = parseDashManifest(text, finalUrl);
-
-    const plan = buildDashPlan(
-      manifest,
-      message.videoRepresentationId ?? null,
-      message.audioRepresentationId ?? null
-    );
-
-    runtime.video = createDashTrack(
-      "video",
-      plan.video,
-      "init",
-      "media"
-    );
-
-    if (plan.audio) {
-      runtime.audio = createDashTrack(
-        "audio",
-        plan.audio,
-        "audio-init",
-        "audio"
-      );
-    }
-
-    publishDash(runtime, {
-      status: "downloading",
-      videoRepresentationId: plan.video.representationId,
-      audioRepresentationId: plan.audio?.representationId,
-    });
-
-    launchDashExecute(runtime);
-  } catch (error) {
-    if (controller.signal.aborted || runtime.state === "canceled") return;
-    runtime.state = "failed";
-    publishDash(runtime, {
-      status: "failed",
-      error: errorText(error),
-    });
-  }
+  launchDashExecute(runtime, false);
 }
 
 /**
@@ -2610,43 +2580,10 @@ async function resumeDashTask(
     return { ok: false, error: "当前状态无法继续" };
   }
 
-  const gen = ++runtime.gen;
-
   runtime.state = "running";
   runtime.controller = new AbortController();
   publishDash(runtime, { status: "downloading", error: undefined });
-
-  const run = (async () => {
-    try {
-      if (!runtime.video) {
-        await rebuildDashTracks(runtime);
-      }
-
-      // 初始化期间可能被暂停 / 取消：旧轮次不得启动执行
-      if (runtime.state !== "running" || runtime.gen !== gen) return;
-
-      await executeDash(runtime);
-    } catch (error) {
-      if (runtime.state !== "running" || runtime.gen !== gen) return;
-
-      runtime.state = "failed";
-      publishDash(runtime, {
-        status: "failed",
-        error: errorText(error),
-      });
-    }
-  })();
-
-  runtime.active = run;
-
-  void run.then(
-    () => {
-      if (runtime.active === run) runtime.active = null;
-    },
-    () => {
-      if (runtime.active === run) runtime.active = null;
-    }
-  );
+  launchDashExecute(runtime, true);
 
   return { ok: true };
 }
@@ -2687,8 +2624,7 @@ async function cancelDashTask(
 // ---------------------------------------------------------------------------
 // V0.3.1-D：DASH 合并与导出
 //
-// DASH 任务记录已写入 IndexedDB（dashTasks）。合并所需的「分片总数」
-// 仍优先从内存里的下载计划取，而不是 HLS 的 getTask()。
+// DASH 任务记录已写入 IndexedDB（dashTasks），包含合并所需的各轨分片总数。
 // 合并产物缓存在 dashMerged，供「重试保存」复用，避免重复读一遍分片。
 // ---------------------------------------------------------------------------
 
@@ -2741,13 +2677,8 @@ async function mergeDashTaskCore(
     return { ok: false, error: "任务尚未下载完成，无法合并" };
   }
 
-  const video = runtime.video;
-  const videoCount =
-    video?.plan.segments.length ?? runtime.task.video.total;
-
-  if (!videoCount) {
-    return { ok: false, error: "任务缺少视频轨信息，无法合并" };
-  }
+  const videoCount = runtime.task.video.total;
+  const audioCount = runtime.task.audio?.total;
 
   setDashMergeState(runtime, {
     status: "merging",
@@ -2758,11 +2689,7 @@ async function mergeDashTaskCore(
   dashMerged.delete(taskId);
 
   try {
-    const result = await mergeDashProduct(
-      taskId,
-      videoCount,
-      runtime.audio?.plan.segments.length ?? runtime.task.audio?.total
-    );
+    const result = await mergeDashProduct(taskId, videoCount, audioCount);
 
     dashMerged.set(taskId, result);
 
@@ -2841,8 +2768,9 @@ async function exportDashTaskCore(taskId: string): Promise<{
 
   const filename = buildExportFilename(
     runtime.task.sourceUrl,
-    "fmp4",
-    taskId
+    product.format,
+    taskId,
+    product.kind
   );
 
   const error = await saveMergedProduct(taskId, runtime.task.tabId, product, filename,
@@ -4173,14 +4101,24 @@ async function fillDashTrackFromStorage(
   track: DashTrackRuntime
 ): Promise<void> {
   const segments = await getSegments(taskId);
-  const hasInit = track.plan.init !== undefined;
   const results: SegmentDownloadResult[] = [];
+  const reusable = (stored: StoredHlsSegment, fragment: DashPlannedSegment, index: number) => {
+    if (stored.uri !== fragment.uri) return false;
+    const identity = track.plan.rangeIdentity;
+    if (!identity) return !stored.dashRange;
+    const evidence = stored.dashRange;
+    const range = fragment.range;
+    return !!evidence && !!range && stored.index === index &&
+      evidence.representationId === track.plan.representationId &&
+      evidence.range?.start === range.start && evidence.range?.end === range.end &&
+      evidence.totalLength === identity.totalLength && evidence.strongETag === identity.strongETag &&
+      stored.size === range.end - range.start + 1 && stored.blob.size === stored.size;
+  };
 
-  if (hasInit) {
+  if (track.plan.init) {
+    const init = track.plan.init;
     const stored = segments.find(
-      (segment) =>
-        segment.type === track.initType &&
-        segment.uri === (track.plan.init?.uri ?? "")
+      (segment) => segment.type === track.initType && reusable(segment, init, 0)
     );
     results.push(
       stored
@@ -4211,7 +4149,7 @@ async function fillDashTrackFromStorage(
 
   track.plan.segments.forEach((fragment, index) => {
     const stored = media.get(index);
-    if (stored && stored.uri === fragment.uri) {
+    if (stored && reusable(stored, fragment, index)) {
       results.push({
         uri: stored.uri,
         range: fragment.range,
@@ -4236,42 +4174,43 @@ async function fillDashTrackFromStorage(
 }
 
 async function rebuildDashTracks(
-  runtime: DashRuntime
+  runtime: DashRuntime,
+  gen: number,
+  recover: boolean
 ): Promise<void> {
-  const { text, finalUrl } = await fetchManifestText(
-    runtime.task.sourceUrl
-  );
+  const task = runtime.task;
+  const signal = runtime.controller.signal;
+  const { text, finalUrl } = await fetchManifestText(task.sourceUrl, signal);
+  if (runtime.state !== "running" || runtime.gen !== gen) return;
+
   const manifest = parseDashManifest(text, finalUrl);
-  const plan = buildDashPlan(
-    manifest,
-    runtime.task.videoRepresentationId ?? null,
-    runtime.task.audioRepresentationId ?? null
-  );
+  const plan = buildDashPlan(manifest, task.videoRepresentationId, task.audioRepresentationId);
 
-  runtime.video = createDashTrack("video", plan.video, "init", "media");
-  if (plan.audio) {
-    runtime.audio = createDashTrack(
-      "audio",
-      plan.audio,
-      "audio-init",
-      "audio"
-    );
+  // 两轨都没有进度的占位记录尚未解析清单，不约束轨道结构。
+  const hadVideo = task.video.total > 0;
+  const hadAudio = task.audio !== undefined;
+  if ((hadVideo || hadAudio) &&
+      (hadVideo !== Boolean(plan.video) || hadAudio !== Boolean(plan.audio))) {
+    throw new Error("MPD 轨道结构已变化，无法继续原任务");
   }
 
-  if (runtime.video) {
-    await fillDashTrackFromStorage(runtime.taskId, runtime.video);
-  }
-  if (runtime.audio) {
-    await fillDashTrackFromStorage(runtime.taskId, runtime.audio);
-  }
+  // 顺序展开：失败/中断后不会再请求下一轨的索引。
+  const videoPlan = plan.video && await expandDashTrack(plan.video, signal);
+  const audioPlan = plan.audio && await expandDashTrack(plan.audio, signal);
+  if (runtime.state !== "running" || runtime.gen !== gen) return;
+  const video = videoPlan && createDashTrack("video", videoPlan, "init", "media");
+  const audio = audioPlan && createDashTrack("audio", audioPlan, "audio-init", "audio");
+  if (recover && video) await fillDashTrackFromStorage(runtime.taskId, video);
+  if (runtime.state !== "running" || runtime.gen !== gen) return;
+  if (recover && audio) await fillDashTrackFromStorage(runtime.taskId, audio);
+  if (runtime.state !== "running" || runtime.gen !== gen) return;
 
-  runtime.task = {
-    ...runtime.task,
-    videoRepresentationId: plan.video.representationId,
+  runtime.video = video;
+  runtime.audio = audio;
+  publishDash(runtime, {
+    videoRepresentationId: plan.video?.representationId,
     audioRepresentationId: plan.audio?.representationId,
-    video: trackProgress(runtime.video),
-    audio: runtime.audio ? trackProgress(runtime.audio) : undefined,
-  };
+  }, true);
 }
 
 function ensureDashRuntimeForIo(

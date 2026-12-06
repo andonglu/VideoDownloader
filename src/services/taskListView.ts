@@ -58,6 +58,17 @@ export function engineKindLabel(kind: DownloadEngineKind): string {
   }
 }
 
+export function isAudioOnlyDashTask(task: DashDownloadTask): boolean {
+  return task.audio !== undefined && task.video.total === 0;
+}
+
+export function unifiedTaskKindLabel(item: UnifiedDownloadTask): string {
+  const engine = engineKindLabel(item.kind);
+  return item.kind === "dash" && isAudioOnlyDashTask(item.task)
+    ? `${engine} · 纯音频`
+    : engine;
+}
+
 /**
  * 卡片与列表用来区分「同一地址、不同引擎」的绑定键。
  */

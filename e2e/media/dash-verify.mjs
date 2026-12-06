@@ -2,7 +2,7 @@
 /**
  * V0.3.1-E 真实 DASH 产物验证（ffprobe + ffmpeg 解码）。
  *
- * 对 dash-e2e.mjs 导出的 MP4：
+ * 对 dash-e2e.mjs 导出的 MP4 / M4A：
  * - 用 ffprobe 读源 MPD 与产物，比对视频 / 音轨编码、分辨率、帧率、
  *   采样率、声道数与时长（容差 max(0.3s, 3%)）；
  * - 用 ffmpeg 对产物做完整解码，任何 stderr 错误都算失败。
@@ -14,11 +14,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(HERE, "..", "..");
 const REPORTS = path.join(HERE, "reports");
 const PLAYBACK_JSON = path.join(REPORTS, "dash-playback.json");
 const OUT_JSON = path.join(REPORTS, "dash-verify.json");
@@ -34,27 +33,27 @@ if (!fs.existsSync(PLAYBACK_JSON)) {
 const playback = JSON.parse(fs.readFileSync(PLAYBACK_JSON, "utf8"));
 const records = playback.records ?? [];
 
-if (records.length === 0) {
-  console.error("dash-playback.json 中没有产物记录。");
+const requiredSamples = [
+  "d1-template", "d2-timeline", "d3-video-only", "d4-audio-only",
+  "d5-segmentbase-av", "d6-segmentbase-audio",
+];
+if (records.length !== requiredSamples.length ||
+    !requiredSamples.every((id) => records.some((r) => r.id === id))) {
+  console.error("dash-playback.json 缺少六组 DASH 产物，请先通过 dash-e2e.mjs。");
   process.exit(2);
 }
 
 function run(cmd, args) {
-  try {
-    const stdout = execFileSync(cmd, args, {
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    return { ok: true, stdout, stderr: "" };
-  } catch (error) {
-    return {
-      ok: false,
-      stdout: String(error.stdout ?? ""),
-      stderr: String(error.stderr ?? error.message).trim(),
-    };
-  }
+  const result = spawnSync(cmd, args, {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return {
+    ok: result.status === 0 && !result.error,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr?.trim() || result.error?.message || "",
+  };
 }
 
 function probe(file) {
@@ -95,8 +94,12 @@ function compare(source, product, expected) {
   const srcAudio = stream(source, "audio");
   const outAudio = stream(product, "audio");
 
-  if (!srcVideo) failures.push("源 MPD 没有视频流");
-  if (!outVideo) failures.push("产物没有视频流");
+  if (expected.video && !srcVideo) failures.push("源 MPD 没有视频流");
+  if (!expected.video && srcVideo) failures.push("纯音频源 MPD 含视频流");
+  if (!expected.video && (srcAudio?.codec_name !== "aac" || outAudio?.codec_name !== "aac" ||
+      source.streams.length !== 1 || product.streams.length !== 1)) {
+    failures.push("纯音频源和产物都必须恰有一条 AAC 流，且无其他流");
+  }
 
   if (srcVideo && outVideo) {
     for (const key of ["codec_name", "width", "height"]) {
@@ -149,7 +152,9 @@ function compare(source, product, expected) {
     (s) => s.codec_type === "audio"
   ).length;
 
-  if (videoCount !== 1) failures.push(`产物视频流数量 ${videoCount} ≠ 1`);
+  if (videoCount !== (expected.video ? 1 : 0)) {
+    failures.push(`产物视频流数量 ${videoCount} ≠ ${expected.video ? 1 : 0}`);
+  }
   if (audioCount !== (expected.audio ? 1 : 0)) {
     failures.push(`产物音轨数量 ${audioCount} ≠ ${expected.audio ? 1 : 0}`);
   }
@@ -171,8 +176,10 @@ const results = [];
 let failed = 0;
 
 for (const record of records) {
-  const productFile = record.outputs?.video?.file;
-  const sourceFile = path.join(ROOT, "e2e", "media", record.source?.video ?? "");
+  const audioOnly = record.audioMode === "audio-only";
+  const role = audioOnly ? "audio" : "video";
+  const productFile = record.outputs?.[role]?.file;
+  const sourceFile = record.source?.[role] && path.join(HERE, record.source[role]);
 
   const issues = [];
 
@@ -180,7 +187,11 @@ for (const record of records) {
     issues.push("产物文件不存在");
   }
 
-  if (!fs.existsSync(sourceFile)) {
+  if (productFile && path.extname(productFile) !== (audioOnly ? ".m4a" : ".mp4")) {
+    issues.push("产物扩展名与轨道类型不符");
+  }
+
+  if (!sourceFile || !fs.existsSync(sourceFile)) {
     issues.push("源 MPD 不存在");
   }
 
@@ -201,6 +212,7 @@ for (const record of records) {
       issues.push(
         ...compare(source, product, {
           audio: record.audioMode !== "video-only",
+          video: !audioOnly,
         })
       );
     }
@@ -209,8 +221,9 @@ for (const record of records) {
   if (!issues.length) {
     // 完整解码：任何 error 级日志都算失败
     const decode = run("ffmpeg", [
-      "-v", "error",
+      "-v", "error", "-xerror",
       "-i", productFile,
+      "-map", "0",
       "-f", "null",
       "-",
     ]);
@@ -290,7 +303,7 @@ const md = [
   "# V0.3.1-E DASH 真实产物验证（ffprobe + 解码）",
   "",
   `- 生成时间：${generatedAt}`,
-  "- 判定：源 MPD 与导出 MP4 的编码 / 分辨率 / 帧率 / 采样率 / 声道一致，" +
+  "- 判定：源 MPD 与导出 MP4 / M4A 的编码 / 分辨率 / 帧率 / 采样率 / 声道一致，" +
     "时长差 ≤ max(0.3s, 3%)，且 ffmpeg 完整解码无错误。",
   "",
   "| 样本 | 源时长 | 产物时长 | 产物字节 | 流 | 判定 |",

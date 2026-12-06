@@ -45,6 +45,13 @@ type MessageListener = (
 const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const tabRemoved: ((tabId: number) => void)[] = [];
+  const tabReplaced: ((added: number, removed: number) => void)[] = [];
+  type NavigationListener = (details: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => void;
+  const committed: NavigationListener[] = [];
+  const historyUpdated: NavigationListener[] = [];
+  const frames = new Map<number, chrome.webNavigation.GetAllFrameResultDetails[]>();
+  const getAllFrames = vi.fn(async ({ tabId }: { tabId: number }) => frames.get(tabId) ?? null);
+  const sendToDocument = vi.fn(async (_tabId: number, _message: unknown, _options: { documentId: string }): Promise<unknown> => undefined);
 
   const sendMessage = vi.fn(
     async (message?: unknown): Promise<unknown> => {
@@ -68,7 +75,16 @@ const env = vi.hoisted(() => {
       getContexts: vi.fn(async (): Promise<Partial<chrome.runtime.ExtensionContext>[]> => []),
       ContextType: { OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT" },
     },
+    webNavigation: {
+      getAllFrames,
+      onCommitted: { addListener: (listener: NavigationListener) => committed.push(listener) },
+      onHistoryStateUpdated: { addListener: (listener: NavigationListener) => historyUpdated.push(listener) },
+      onReferenceFragmentUpdated: { addListener: () => {} },
+    },
     tabs: {
+      sendMessage: sendToDocument,
+      get: vi.fn(async (tabId: number) => ({ url: frames.get(tabId)?.[0]?.url, title: "浏览器顶层标题" })),
+      onReplaced: { addListener: (listener: (added: number, removed: number) => void) => tabReplaced.push(listener) },
       onRemoved: {
         addListener: (listener: (tabId: number) => void) => {
           tabRemoved.push(listener);
@@ -97,11 +113,18 @@ const env = vi.hoisted(() => {
   (globalThis as unknown as { chrome: unknown }).chrome =
     chromeMock;
 
-  return { listeners, tabRemoved, sendMessage, chromeMock };
+  return { listeners, tabRemoved, tabReplaced, committed, historyUpdated, frames, getAllFrames, sendToDocument, sendMessage, chromeMock };
 });
 
 // 导入 Background 以注册消息监听器并触发启动时的任务恢复
-import { resetDirectDownloadStateForTests, resetPersistedHydrateStateForTests } from "./background";
+import {
+  clearNetworkMedia,
+  getTabMedia,
+  resetDirectDownloadStateForTests,
+  resetPersistedHydrateStateForTests,
+  upsertNetworkMedia,
+} from "./background";
+import type { DetectedVideo, VideoQueryResponse } from "./types/video";
 import {
   closeHlsStorage,
   deleteDashTask,
@@ -220,6 +243,178 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.restoreAllMocks();
   await closeHlsStorage();
+});
+
+describe("后台媒体聚合", () => {
+  const tabId = 901;
+  const mainUrl = "https://main.test/watch";
+  const childUrl = "https://child.test/embed";
+  const signed = `${BASE}/video.mp4?sig=a%2Fb&exp=10`;
+  const main = frame(0, "top", mainUrl);
+  const child = frame(3, "child", childUrl, main);
+  const nested = frame(5, "nested", "https://nested.test/", child);
+
+  function frame(frameId: number, documentId: string, url: string, parent?: chrome.webNavigation.GetAllFrameResultDetails): chrome.webNavigation.GetAllFrameResultDetails {
+    return {
+      frameId, documentId, url, processId: 1, parentFrameId: parent?.frameId ?? -1,
+      parentDocumentId: parent?.documentId, documentLifecycle: "active", errorOccurred: false,
+      frameType: parent ? "sub_frame" : "outermost_frame",
+    };
+  }
+
+  function video(url: string, patch: Partial<DetectedVideo> = {}): DetectedVideo {
+    return { id: url, url, kind: "file", sources: ["performance"], sizeStatus: "unknown", detectedAt: 1, updatedAt: 2, pageTitle: "媒体标题", ...patch };
+  }
+
+  function report(f: typeof main, videos: DetectedVideo[], pageTitle = f.documentId, updatedAt = 100): VideoQueryResponse {
+    return { type: "VIDEOS_FOUND", videos, pageTitle, pageUrl: f.url, updatedAt };
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  function dispatch(message: unknown, sender: unknown = {}) {
+    return new Promise<unknown>((resolve) => {
+      if (!listener()(message, sender, resolve)) resolve(undefined);
+    });
+  }
+
+  function push(f: typeof main, response: VideoQueryResponse, senderOverride: object = {}) {
+    return dispatch({ type: "VIDEOS_UPDATED", response, tabId: 999, frameId: 0 }, {
+      tab: { id: tabId }, frameId: f.frameId, documentId: f.documentId, documentLifecycle: "active", ...senderOverride,
+    });
+  }
+
+  function nav(f: typeof main, callbacks = env.committed) {
+    callbacks[0]({ ...f, tabId, timeStamp: 100, transitionType: "link", transitionQualifiers: [] });
+  }
+
+  const query = async (type = "GET_TAB_MEDIA") => (await dispatch({ type, tabId })) as { response: VideoQueryResponse | null };
+  const identity = { tabId, frameId: child.frameId, documentId: child.documentId };
+
+  beforeEach(() => {
+    env.frames.set(tabId, [main, child, nested]);
+    env.sendMessage.mockResolvedValue(undefined);
+    env.sendToDocument.mockReset();
+    env.sendToDocument.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    env.frames.clear();
+    env.tabRemoved[0](tabId);
+    env.getAllFrames.mockClear();
+    vi.unstubAllGlobals();
+  });
+
+  it("按完整签名 URL 合并跨域及嵌套帧，用顶层元数据且不信任消息体身份", async () => {
+    await push(main, report(main, [video(signed)], "顶层标题"));
+    await push(child, report(child, [video(`${signed}#t=1`, { width: 1920, sizeBytes: 400, sizeStatus: "known", sources: ["video-element"] })]));
+    await push(nested, report(nested, [video(`${BASE}/video.mp4?sig=b&exp=10`)]));
+    await push(child, report(child, [video(`${BASE}/spoof.mp4`)]), { documentId: undefined });
+    await push(child, report(child, [video(`${BASE}/prerender.mp4`)]), { documentLifecycle: "prerender" });
+
+    const { response } = await query();
+    expect(response).toMatchObject({ type: "VIDEOS_FOUND", pageUrl: mainUrl, pageTitle: "顶层标题", updatedAt: 100 });
+    expect(response?.videos).toMatchObject([
+      { url: signed, width: 1920, sizeBytes: 400, sources: ["performance", "video-element"], pageTitle: "顶层标题" },
+      { url: `${BASE}/video.mp4?sig=b&exp=10`, pageTitle: "顶层标题" },
+    ]);
+    expect(await dispatch({ type: "GET_TAB_MEDIA", tabId: 999 })).toEqual({ response: null });
+  });
+
+  it("重查时按文档寻址，部分帧不可注入仍返回活动帧结果", async () => {
+    env.sendToDocument.mockImplementation(async (_tabId, _message, { documentId }) => {
+      if (documentId === child.documentId) return report(child, [video(signed)]);
+      throw new Error("不可注入");
+    });
+    expect((await query()).response).toMatchObject({ pageUrl: mainUrl, pageTitle: "浏览器顶层标题", videos: [{ url: signed }] });
+    expect(env.sendToDocument).toHaveBeenCalledWith(tabId, { type: "QUERY_FRAME_MEDIA" }, { documentId: "child" });
+  });
+
+  it("清理已移除 iframe、被替换的子树及同文档导航的旧报告", async () => {
+    await push(child, report(child, [video(signed)]));
+    await push(nested, report(nested, [video(`${BASE}/nested.mp4`)]));
+    env.frames.set(tabId, [main, child]);
+    expect((await query()).response?.videos.map((item) => item.url)).toEqual([signed]);
+
+    const replacement = frame(3, "replacement", childUrl, main);
+    env.frames.set(tabId, [main, replacement, nested]);
+    nav(replacement);
+    await push(child, report(child, [video(signed)]));
+    await push(nested, report(nested, [video(`${BASE}/orphan.mp4`)]));
+    expect((await query()).response?.videos).toEqual([]);
+
+    const next = { ...replacement, url: `${childUrl}?page=2` };
+    await push(replacement, report(replacement, [video(signed)]));
+    env.frames.set(tabId, [main, next]);
+    nav(next, env.historyUpdated);
+    await push(replacement, report(replacement, [video(signed)]));
+    expect((await query()).response?.videos).toEqual([]);
+    await push(next, report(next, [video(signed)]));
+    expect((await query()).response?.videos).toHaveLength(1);
+  });
+
+  it("顶层导航和标签替换清理聚合，忽略异步扫描迟到结果", async () => {
+    const scan = deferred<VideoQueryResponse>();
+    const scanStarted = deferred<void>();
+    env.sendToDocument.mockImplementation(async (_tabId, _message, options) => {
+      if (options.documentId !== child.documentId) return undefined;
+      scanStarted.resolve();
+      return scan.promise;
+    });
+    await push(child, report(child, [video(signed)]));
+    const reading = query();
+    await scanStarted.promise;
+    const replacement = frame(0, "top-new", `${mainUrl}?next`);
+    env.frames.set(tabId, [replacement]);
+    nav(replacement);
+    scan.resolve(report(child, [video(signed)]));
+    expect((await reading).response?.videos ?? []).toEqual([]);
+    expect((await query()).response).toMatchObject({ pageUrl: replacement.url, videos: [] });
+    await push(replacement, report(replacement, [video(signed)]));
+    env.tabReplaced[0](902, tabId);
+    expect((await query()).response?.videos).toEqual([]);
+  });
+
+  it("网络候选与 DOM 共用聚合，可单独清理并拒绝失效会话写回", async () => {
+    await push(main, report(main, [video(signed)]));
+    const manifest = video(`${BASE}/playlist?sig=a`, { kind: "hls" });
+    expect(await upsertNetworkMedia(identity, manifest)).toBe(true);
+    await push(child, report(child, []));
+    expect((await getTabMedia(tabId))?.videos.map(({ url }) => url)).toEqual([signed, manifest.url]);
+    const pending = upsertNetworkMedia(identity, manifest);
+    clearNetworkMedia(tabId);
+    expect(await pending).toBe(false);
+    expect(await upsertNetworkMedia(identity, manifest, () => false)).toBe(false);
+    expect((await query()).response?.videos.map(({ url }) => url)).toEqual([signed]);
+  });
+
+  it.each(["hls", "dash"] as const)("iframe 移除后不回填迟到的 %s，也不复用旧请求", async (kind) => {
+    const response = deferred<Response>();
+    const started = deferred<void>();
+    const fetcher = vi.fn(() => {
+      started.resolve();
+      return response.promise;
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const url = kind === "hls" ? `${BASE}/media.m3u8?sig=1` : `${BASE}/media.mpd?sig=1`;
+    const message = { type: kind === "hls" ? "HLS_DETECTED" : "GET_DASH_MANIFEST", tabId, url };
+    const sender = kind === "hls" ? { tab: { id: tabId }, ...identity, documentLifecycle: "active" } : {};
+    const pending = dispatch(message, sender);
+    await started.promise;
+    env.frames.set(tabId, [main]);
+    const next = kind === "hls" ? { type: "GET_HLS_PLAYLIST", tabId, url } : message;
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    expect(await dispatch(next)).toMatchObject({ result: { httpStatus: 404 } });
+    response.resolve(new Response(null, { status: 403 }));
+    expect(await pending).toMatchObject({ ok: false, error: "资源所属页面已变更" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(await dispatch({ type: kind === "hls" ? "GET_TAB_HLS_INFO" : "GET_TAB_DASH_INFO", tabId })).toMatchObject({ results: [{ httpStatus: 404 }] });
+    expect(env.sendMessage.mock.calls.some(([item]) => (item as { type?: string }).type === "TAB_HLS_UPDATED")).toBe(false);
+  });
 });
 
 describe("P2 批量清理已完成任务", () => {

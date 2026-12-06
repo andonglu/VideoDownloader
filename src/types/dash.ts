@@ -3,8 +3,8 @@
  * ISO/IEC 23009-1 基础模型：MPD → Period → AdaptationSet → Representation。
  *
  * 本文件只描述解析结果，不负责网络请求、下载、解密或合并。
- * 分片列表由解析器按 SegmentTemplate / SegmentTimeline / SegmentList
- * **展开**后给出，下游不再处理模板。
+ * SegmentTemplate / SegmentTimeline / SegmentList 的分片由解析器展开；
+ * SegmentBase 的分片需在下载阶段读取索引后展开。
  */
 
 /** 字节范围，闭区间（与 HTTP Range 语义一致） */
@@ -79,7 +79,14 @@ export interface DashRepresentation {
   /** 初始化段；`SegmentList` 未声明时为空 */
   init?: DashInitSegment;
 
-  /** 已展开的媒体分片，按时间升序 */
+  /** 单资源 SegmentBase 的待展开索引及初始化段 */
+  segmentBase?: {
+    uri: string;
+    indexRange: DashByteRange;
+    initializationRange: DashByteRange;
+  };
+
+  /** 已展开的媒体分片，按时间升序；SegmentBase 待展开时为空 */
   segments: DashSegment[];
 
   /** ContentProtection 列表，空数组表示明文 */
@@ -184,8 +191,7 @@ export interface DashTrackProgress {
 /**
  * DASH 分片下载任务。
  *
- * 与 HLS 任务分开建模：DASH 天然是「视频轨 + 可选音频轨」两条独立轨道，
- * 用两个进度对象表达比塞进一个 total 更诚实。
+ * 与 HLS 任务分开建模：视频和音频各有独立的下载进度。
  */
 export interface DashDownloadTask {
   id: string;
@@ -203,6 +209,7 @@ export interface DashDownloadTask {
   /** 当前下载的音频 Representation（纯视频清单时缺省） */
   audioRepresentationId?: string;
 
+  /** 保留必填结构；video.total === 0 且 audio 存在表示纯音频任务 */
   video: DashTrackProgress;
 
   audio?: DashTrackProgress;

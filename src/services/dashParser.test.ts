@@ -285,6 +285,79 @@ describe("SegmentList", () => {
   });
 });
 
+describe("SegmentBase", () => {
+  const init = '<Initialization range="0-99"/>';
+  const segmentBase = `<SegmentBase indexRange="100-199">${init}</SegmentBase>`;
+
+  function representations(rep: string, adaptation = "", period = "") {
+    return parse(`<MPD>
+      <BaseURL>media/</BaseURL>
+      <Period>
+        <BaseURL>p1/</BaseURL>
+        ${period}
+        <AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+          <BaseURL>audio/</BaseURL>
+          ${adaptation}
+          <Representation id="a0" bandwidth="128000">
+            <BaseURL>track.mp4?token=1</BaseURL>
+            ${rep}
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>`).periods[0].adaptations[0].representations;
+  }
+
+  it("保留同一轨道资源的索引和初始化范围，不展开分片", () => {
+    const [rep] = representations(segmentBase);
+    const uri = "https://cdn.example.com/a/b/media/p1/audio/track.mp4?token=1";
+    expect(rep).toMatchObject({
+      mimeType: "audio/mp4",
+      codecs: "mp4a.40.2",
+      baseUrl: uri,
+      segmentBase: {
+        uri,
+        indexRange: { start: 100, end: 199 },
+        initializationRange: { start: 0, end: 99 },
+      },
+      init: { uri, byteRange: { start: 0, end: 99 } },
+      segments: [],
+    });
+  });
+
+  it("按 Period、AdaptationSet、Representation 继承，并允许显式同资源 sourceURL", () => {
+    const [rep] = representations(
+      '<SegmentBase><Initialization sourceURL="./track.mp4?token=1" range="0-49"/></SegmentBase>',
+      '<SegmentBase indexRange="200-299"/>',
+      segmentBase,
+    );
+    expect(rep.segmentBase?.indexRange).toEqual({ start: 200, end: 299 });
+    expect(rep.segmentBase?.initializationRange).toEqual({ start: 0, end: 49 });
+    expect(representations("", '<SegmentBase indexRange="200-299"/>', segmentBase)[0]
+      .segmentBase?.initializationRange).toEqual({ start: 0, end: 99 });
+    expect(representations("", "", segmentBase)[0].segmentBase?.indexRange)
+      .toEqual({ start: 100, end: 199 });
+  });
+
+  it.each([
+    [`<SegmentBase>${init}</SegmentBase>`, /缺少 indexRange/],
+    ['<SegmentBase indexRange="100-199"/>', /缺少 Initialization@range/],
+    [segmentBase.replace("100-199", "199-100"), /无效的 SegmentBase@indexRange/],
+    [segmentBase.replace("100-199", "100-9007199254740992"), /无效的 SegmentBase@indexRange/],
+    [segmentBase.replace("0-99", ""), /无效的 Initialization@range/],
+    [segmentBase.replace("<Initialization", '<Initialization sourceURL="track.mp4?token=2"'), /同一资源/],
+    [segmentBase.replace(init, `${init}<RepresentationIndex sourceURL="index.mp4"/>`), /不支持 RepresentationIndex/],
+  ])("拒绝无效或不支持的寻址：%s", (xml, error) => {
+    expect(() => representations(xml)).toThrow(error);
+  });
+
+  it("拒绝同级和跨级寻址冲突", () => {
+    expect(() => representations(`${segmentBase}<SegmentTemplate/>`)).toThrow(/寻址冲突/);
+    expect(() => representations(segmentBase, "<SegmentTemplate/>")).toThrow(/寻址冲突/);
+    expect(() => representations("<SegmentList/>", "", segmentBase)).toThrow(/寻址冲突/);
+    expect(() => representations(segmentBase, "", "<SegmentList/>")).toThrow(/寻址冲突/);
+  });
+});
+
 describe("ContentProtection", () => {
   it("记录 cenc 默认 KID 并识别 DRM 体系", () => {
     const manifest = parse(`<MPD mediaPresentationDuration="PT2S">
@@ -348,20 +421,6 @@ describe("明确拒绝的场景", () => {
     expect(() =>
       parse(`<MPD mediaPresentationDuration="PT4S">${period}${period}</MPD>`)
     ).toThrow(/多 Period/);
-  });
-
-  it("SegmentBase", () => {
-    expect(() =>
-      parse(`<MPD mediaPresentationDuration="PT2S">
-  <Period>
-    <AdaptationSet mimeType="video/mp4">
-      <Representation id="v0" bandwidth="1000">
-        <SegmentBase indexRange="0-999"/>
-      </Representation>
-    </AdaptationSet>
-  </Period>
-</MPD>`)
-    ).toThrow(/SegmentBase/);
   });
 
   it("WebM 容器", () => {

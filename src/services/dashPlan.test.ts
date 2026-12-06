@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseDashManifest } from "./dashParser";
-import { buildDashPlan, DashPlanError } from "./dashPlan";
+import { buildDashPlan } from "./dashPlan";
 
 const MPD_URL = "https://cdn.example.com/dash/manifest.mpd";
 
@@ -24,18 +24,19 @@ const MPD = `<MPD mediaPresentationDuration="PT6S">
 </MPD>`;
 
 const manifest = parseDashManifest(MPD, MPD_URL);
+const AUDIO_MPD = MPD.replace(/<AdaptationSet id="0"[\s\S]*?<\/AdaptationSet>/, "");
 
 describe("buildDashPlan", () => {
   it("默认选最高码率，双轨各 3 个分片", () => {
     const plan = buildDashPlan(manifest);
 
-    expect(plan.video.representationId).toBe("v1080");
-    expect(plan.video.segments).toHaveLength(3);
-    expect(plan.video.totalDuration).toBe(6);
-    expect(plan.video.init?.uri).toBe(
+    expect(plan.video?.representationId).toBe("v1080");
+    expect(plan.video?.segments).toHaveLength(3);
+    expect(plan.video?.totalDuration).toBe(6);
+    expect(plan.video?.init?.uri).toBe(
       "https://cdn.example.com/dash/v1080/init.mp4"
     );
-    expect(plan.video.segments[2].uri).toBe(
+    expect(plan.video?.segments[2].uri).toBe(
       "https://cdn.example.com/dash/v1080/seg-00003.m4s"
     );
 
@@ -46,8 +47,8 @@ describe("buildDashPlan", () => {
   it("尊重手动选择", () => {
     const plan = buildDashPlan(manifest, "v360", null);
 
-    expect(plan.video.representationId).toBe("v360");
-    expect(plan.video.segments[0].uri).toBe(
+    expect(plan.video?.representationId).toBe("v360");
+    expect(plan.video?.segments[0].uri).toBe(
       "https://cdn.example.com/dash/v360/seg-00001.m4s"
     );
   });
@@ -67,25 +68,48 @@ describe("buildDashPlan", () => {
 
     const plan = buildDashPlan(videoOnly);
 
-    expect(plan.video.segments).toHaveLength(2);
+    expect(plan.video?.segments).toHaveLength(2);
     expect(plan.audio).toBeUndefined();
   });
 
-  it("没有视频轨时报错（暂不支持纯音频）", () => {
-    const audioOnly = parseDashManifest(
-      `<MPD mediaPresentationDuration="PT4S">
-  <Period>
-    <AdaptationSet contentType="audio" mimeType="audio/mp4">
-      <SegmentTemplate timescale="1000" duration="2000" media="a-$Number$.m4s"/>
-      <Representation id="a0" bandwidth="128000"/>
-    </AdaptationSet>
-  </Period>
-</MPD>`,
-      MPD_URL
-    );
+  it("纯音频复用自动选轨和手动选择，视频计划缺省", () => {
+    const audioOnly = parseDashManifest(AUDIO_MPD.replace(
+      '</AdaptationSet>', '<Representation id="a256" bandwidth="256000"/></AdaptationSet>'
+    ), MPD_URL);
+    expect(buildDashPlan(audioOnly).audio?.representationId).toBe("a256");
+    const plan = buildDashPlan(audioOnly, undefined, "a128");
+    expect(plan.video).toBeUndefined();
+    expect(plan.audio).toMatchObject({
+      representationId: "a128", kind: "audio", totalDuration: 6,
+      init: { uri: "https://cdn.example.com/dash/a128/init.mp4" },
+    });
+    expect(plan.audio?.segments).toHaveLength(3);
+  });
 
-    expect(() => buildDashPlan(audioOnly)).toThrow(DashPlanError);
-    expect(() => buildDashPlan(audioOnly)).toThrow(/纯音频/);
+  it.each([
+    [AUDIO_MPD.replace(/initialization="[^"]*"/, ""), /缺少初始化段/],
+    [AUDIO_MPD.replace("audio/mp4", "audio/ogg"), /仅支持 fMP4/],
+    [AUDIO_MPD.replace('<Representation id="a128" bandwidth="128000"/>',
+      '<Representation id="a128" bandwidth="128000"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/></Representation>'), /已加密/],
+  ])("拒绝无效纯音频", (mpd, error) => {
+    expect(() => buildDashPlan(parseDashManifest(mpd, MPD_URL))).toThrow(error);
+  });
+
+  it("无 MIME 声明时不因缺省而拒绝，有视频轨但不可用时不降级", () => {
+    const audioOnly = parseDashManifest(AUDIO_MPD.replace(' mimeType="audio/mp4"', ""), MPD_URL);
+    expect(buildDashPlan(audioOnly).audio?.segments).toHaveLength(3);
+    audioOnly.periods[0].adaptations[0].representations[0].segments = [];
+    expect(() => buildDashPlan(audioOnly)).toThrow(/没有可用分片/);
+
+    const dual = parseDashManifest(MPD, MPD_URL);
+    dual.periods[0].adaptations[0].representations = [];
+    expect(() => buildDashPlan(dual)).toThrow(/视频轨道没有可用/);
+  });
+
+  it("不能把仅在 Representation 声明视频类型的双轨清单误当作纯音频", () => {
+    const dual = MPD.replace(' contentType="video" mimeType="video/mp4"', "")
+      .replace('<Representation id="v360"', '<Representation mimeType="video/mp4" id="v360"');
+    expect(() => buildDashPlan(parseDashManifest(dual, MPD_URL))).toThrow(/不能降级/);
   });
 
   it("加密轨道直接拒绝，不试探性下载", () => {

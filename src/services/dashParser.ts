@@ -932,15 +932,55 @@ function assertSupportedMimeType(
   }
 }
 
-function rejectSegmentBase(
-  node: XmlNode,
-  label: string
-): void {
-  if (child(node, "SegmentBase")) {
-    throw new DashParseError(
-      `${label} 使用 SegmentBase / sidx，本版本暂不支持`
-    );
+function readSegmentBase(
+  hierarchy: XmlNode[],
+  uri: string,
+  id: string
+): DashRepresentation["segmentBase"] {
+  let indexRange: string | undefined;
+  let initialization: XmlNode | undefined;
+  let hasSegmentBase = false;
+
+  for (const level of hierarchy) {
+    const bases = children(level, "SegmentBase");
+    if (bases.length === 0) continue;
+    if (bases.length > 1) {
+      throw new DashParseError(`Representation ${id} 的同一级存在多个 SegmentBase`);
+    }
+
+    const base = bases[0];
+    hasSegmentBase = true;
+    if (child(base, "RepresentationIndex")) {
+      throw new DashParseError(`Representation ${id} 的 SegmentBase 不支持 RepresentationIndex`);
+    }
+    indexRange = attr(base, "indexRange") ?? indexRange;
+    initialization = child(base, "Initialization") ?? initialization;
   }
+
+  if (!hasSegmentBase) return undefined;
+
+  if (hierarchy.some((level) => child(level, "SegmentTemplate") || child(level, "SegmentList"))) {
+    throw new DashParseError(`Representation ${id} 的 SegmentBase 与 SegmentTemplate / SegmentList 寻址冲突`);
+  }
+
+  if (indexRange === undefined) {
+    throw new DashParseError(`Representation ${id} 的 SegmentBase 缺少 indexRange`);
+  }
+  const initializationRange = initialization && attr(initialization, "range");
+  if (!initialization || initializationRange === undefined) {
+    throw new DashParseError(`Representation ${id} 的 SegmentBase 缺少 Initialization@range`);
+  }
+
+  const sourceUrl = attr(initialization, "sourceURL")?.trim();
+  if (sourceUrl && toAbsoluteUrl(sourceUrl, uri, "Initialization@sourceURL") !== uri) {
+    throw new DashParseError(`Representation ${id} 的 SegmentBase 初始化段必须位于同一资源`);
+  }
+
+  return {
+    uri,
+    indexRange: parseByteRange(indexRange, "SegmentBase@indexRange"),
+    initializationRange: parseByteRange(initializationRange, "Initialization@range"),
+  };
 }
 
 function parseRepresentation(options: {
@@ -966,8 +1006,6 @@ function parseRepresentation(options: {
     periodDuration,
   } = options;
 
-  rejectSegmentBase(node, `Representation #${index + 1}`);
-
   const id = attr(node, "id");
 
   if (!id || !id.trim()) {
@@ -990,6 +1028,28 @@ function parseRepresentation(options: {
     ...options.adaptationContentProtection,
     ...children(node, "ContentProtection"),
   ];
+
+  const segmentBase = readSegmentBase(
+    [period, adaptationSet, node],
+    baseUrlForRepresentation,
+    id
+  );
+  if (segmentBase) {
+    return {
+      id,
+      bandwidth,
+      mimeType,
+      codecs: attr(node, "codecs") ?? options.adaptationCodecs,
+      width: optionalIntegerAttr(node, "width", 1) ?? options.adaptationWidth,
+      height: optionalIntegerAttr(node, "height", 1) ?? options.adaptationHeight,
+      frameRate: optionalFrameRate(node) ?? options.adaptationFrameRate,
+      baseUrl: baseUrlForRepresentation,
+      init: { uri: segmentBase.uri, byteRange: segmentBase.initializationRange },
+      segmentBase,
+      segments: [],
+      contentProtection: readContentProtection(contentProtection),
+    };
+  }
 
   const template = mergeTemplate(
     mergeTemplate(
@@ -1105,20 +1165,14 @@ function parseRepresentation(options: {
     };
   }
 
-  rejectSegmentBase(adaptationSet, "AdaptationSet");
-  rejectSegmentBase(period, "Period");
-
   throw new DashParseError(
-    `Representation ${id} 没有 SegmentTemplate / SegmentList，无法确定分片列表`
+    `Representation ${id} 没有 SegmentTemplate / SegmentList / SegmentBase，无法确定分片列表`
   );
 }
 
 /**
- * 解析静态 MPD。
- *
- * 只支持：单 Period、fMP4、SegmentTemplate（含 SegmentTimeline）与 SegmentList。
- * 动态 MPD、多 Period、SegmentBase、WebM 一律抛 DashParseError，
- * 不做「能解析多少算多少」的降级。
+ * 解析静态 MPD：单 Period、fMP4、SegmentTemplate（含 SegmentTimeline）、
+ * SegmentList 与单资源 SegmentBase。动态 MPD、多 Period、WebM 不支持。
  */
 export function parseDashManifest(
   content: string,
@@ -1179,8 +1233,6 @@ export function parseDashManifest(
     optionalDurationAttr(periodNode, "duration") ??
     mediaPresentationDuration;
 
-  rejectSegmentBase(periodNode, "Period");
-
   const adaptationNodes = children(periodNode, "AdaptationSet");
 
   if (adaptationNodes.length === 0) {
@@ -1189,11 +1241,6 @@ export function parseDashManifest(
 
   const adaptations: DashAdaptationSet[] = adaptationNodes.map(
     (adaptationNode, adaptationIndex) => {
-      rejectSegmentBase(
-        adaptationNode,
-        `AdaptationSet #${adaptationIndex + 1}`
-      );
-
       const adaptationMimeType = attr(adaptationNode, "mimeType");
 
       assertSupportedMimeType(

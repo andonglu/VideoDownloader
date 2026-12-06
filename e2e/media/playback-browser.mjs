@@ -14,6 +14,7 @@
  * 运行：
  *   node e2e/media/playback-browser.mjs                  # Chrome + Edge
  *   node e2e/media/playback-browser.mjs --browser chrome
+ *   node e2e/media/playback-browser.mjs --browser chromium  # 本地 Playwright Chromium
  *   node e2e/media/playback-browser.mjs --write          # 结果写回输入 records
  *   node e2e/media/playback-browser.mjs --json e2e/media/reports/dash-playback.json \
  *        --report dash-playback-browser                   # V0.3.1-E 真实 DASH 产物
@@ -120,7 +121,6 @@ const m = document.createElement(tag);
 m.id = "m";
 m.src = q.get("src");
 m.muted = true;
-m.autoplay = true;
 m.controls = true;
 m.style.width = "320px";
 document.body.appendChild(m);
@@ -128,7 +128,12 @@ window.__events = [];
 for (const e of ["loadedmetadata", "loadeddata", "canplay", "playing", "error"]) {
   m.addEventListener(e, () => window.__events.push(e));
 }
-m.play().catch((e) => (window.__playErr = String(e)));
+const play = document.createElement("button");
+play.textContent = "播放";
+play.addEventListener("click", () => {
+  m.play().catch((e) => (window.__playErr = String(e)));
+});
+document.body.appendChild(play);
 </script></body></html>`;
 
 // 以产物绝对路径为键建立 URL 映射，避免路径穿越
@@ -191,6 +196,7 @@ async function testItem(page, item, index) {
   )}`;
 
   await page.goto(url, { waitUntil: "load" });
+  await page.getByRole("button", { name: "播放", exact: true }).click();
 
   return page.evaluate(
     ([windowMs, minSec]) =>
@@ -217,7 +223,7 @@ async function testItem(page, item, index) {
           const m = document.getElementById("m");
           const ev = window.__events || [];
 
-          if (ev.includes("error") || Date.now() - start > 10000) {
+          if (ev.includes("error") || window.__playErr || Date.now() - start > 10000) {
             resolve(snapshot({ events: ev, advanced: false, advanceDelta: 0 }));
             return;
           }
@@ -250,11 +256,14 @@ async function testItem(page, item, index) {
 
 for (const name of browsers) {
   const channel = name === "edge" ? "msedge" : name;
+  const browserOptions = name === "chromium"
+    ? { executablePath: chromium.executablePath() }
+    : { channel };
   console.log(`\n--- 浏览器：${name} ---`);
 
   let browser;
   try {
-    browser = await chromium.launch({ headless: true, channel });
+    browser = await chromium.launch({ headless: true, ...browserOptions });
   } catch (error) {
     const launchError = String(error).split("\n")[0];
     console.log(`  启动失败：${launchError}`);

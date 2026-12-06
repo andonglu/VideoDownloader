@@ -9,7 +9,7 @@ import {
 const resourceCache = new Map<string, DetectedVideo>();
 
 const MEDIA_RESOURCE_RE =
-  /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd)(\?|$)/i;
+  /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd)$/i;
 
 function mergeVideo(
   old: DetectedVideo | undefined,
@@ -69,7 +69,8 @@ function createVideo(
 
   const kind = kindFromUrl(normalized);
 
-  if (!MEDIA_RESOURCE_RE.test(normalized)) {
+  // 只匹配路径后缀，避免查询参数里的 .mp4 等让 FLV 直播混入。
+  if (!MEDIA_RESOURCE_RE.test(new URL(normalized).pathname)) {
     return null;
   }
 
@@ -126,25 +127,37 @@ function addVideo(
   );
 }
 
-/** 第一层：扫描 DOM 视频元素 */
-export function scanVideoElements() {
-  document.querySelectorAll("video").forEach((video) => {
-    const url = video.currentSrc || video.src;
+/** 第一层：扫描当前文档与可访问的开放 Shadow DOM，不跨 iframe。 */
+export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
+  const scopes: (Document | ShadowRoot)[] = [document];
 
-    if (url && !url.startsWith("blob:")) {
-      addVideo(url, "video-element", {
-        width: video.videoWidth,
-        height: video.videoHeight,
-        duration: video.duration,
+  for (let index = 0; index < scopes.length; index++) {
+    for (const element of scopes[index].querySelectorAll("*")) {
+      const shadowRoot = element.shadowRoot;
+      if (shadowRoot) {
+        scopes.push(shadowRoot);
+        onShadowRoot?.(shadowRoot);
+      }
+
+      if (!(element instanceof HTMLVideoElement)) continue;
+
+      const url = element.currentSrc || element.src;
+
+      if (url && !url.startsWith("blob:")) {
+        addVideo(url, "video-element", {
+          width: element.videoWidth,
+          height: element.videoHeight,
+          duration: element.duration,
+        });
+      }
+
+      element.querySelectorAll("source").forEach((source) => {
+        if (source.src && !source.src.startsWith("blob:")) {
+          addVideo(source.src, "video-element");
+        }
       });
     }
-
-    video.querySelectorAll("source").forEach((source) => {
-      if (source.src && !source.src.startsWith("blob:")) {
-        addVideo(source.src, "video-element");
-      }
-    });
-  });
+  }
 }
 
 /** 第二层：扫描 Performance 资源 */
@@ -157,11 +170,7 @@ export function scanPerformanceResources(
   for (const entry of entries) {
     if (entry.startTime < minStartTime) continue;
 
-    if (!MEDIA_RESOURCE_RE.test(entry.name)) continue;
-
-    const kind = kindFromUrl(entry.name);
-
-    // 暂时不把零碎的 ts/m4s 分片作为独立视频
+    // addVideo 统一按 URL 路径过滤，不把 ts/m4s 分片作为独立视频。
     const size =
       entry.encodedBodySize > 0
         ? entry.encodedBodySize
@@ -172,18 +181,16 @@ export function scanPerformanceResources(
     addVideo(entry.name, "performance", {
       sizeBytes: size,
     });
-
-    // 保留 kind 变量，后续扩展 HLS/DASH 检测使用
-    void kind;
   }
 }
 
 /** 扫描并返回当前页面的完整资源集合 */
 export function collectVideos(
-  minStartTime = 0
+  minStartTime = 0,
+  onShadowRoot?: (root: ShadowRoot) => void
 ): DetectedVideo[] {
   scanPerformanceResources(minStartTime);
-  scanVideoElements();
+  scanVideoElements(onShadowRoot);
 
   return Array.from(resourceCache.values())
     .sort((a, b) => b.detectedAt - a.detectedAt);

@@ -16,6 +16,7 @@ import {
   listBindingKeys,
   unifiedStatusHeadline,
   unifiedTaskBindingKey,
+  unifiedTaskKindLabel,
   unifiedTaskListKey,
   upsertUnifiedTask,
   wrapDashTask,
@@ -96,6 +97,21 @@ describe("统一列表绑定键", () => {
       "hls::https://cdn.test/same.m3u8",
       "hls-live::https://cdn.test/same.m3u8",
     ]);
+  });
+});
+
+describe("全局任务类型文案", () => {
+  it("根据恢复的 DASH 轨道标记纯音频，不把空占位或视频任务识别为纯音频", () => {
+    const emptyVideo = { total: 0, completed: 0, failed: 0, bytes: 0 };
+    const restored = acceptUnifiedTasks([wrapDashTask(dashTask({ video: emptyVideo }))])!;
+
+    expect(unifiedTaskKindLabel(restored[0])).toBe("DASH · 纯音频");
+    expect(unifiedTaskKindLabel(wrapDashTask(dashTask()))).toBe("DASH");
+    expect(unifiedTaskKindLabel(wrapDashTask(dashTask({ audio: undefined })))).toBe("DASH");
+    expect(unifiedTaskKindLabel(wrapDashTask(dashTask({
+      status: "queued", video: emptyVideo, audio: undefined,
+    })))).toBe("DASH");
+    expect(unifiedTaskKindLabel(wrapHlsTask(hlsTask()))).toBe("HLS");
   });
 });
 

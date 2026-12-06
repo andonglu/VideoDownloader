@@ -15,9 +15,23 @@ let lastPageUrl = location.href;
 let pageStartTime = 0;
 let lastSignature = "";
 let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+const shadowRootCleanups = new Map<ShadowRoot, () => void>();
 
 function createReport(): VideoQueryResponse {
-  const videos = collectVideos(pageStartTime);
+  const currentRoots = new Set<ShadowRoot>();
+  const videos = collectVideos(pageStartTime, (root) => {
+    currentRoots.add(root);
+    if (!shadowRootCleanups.has(root)) {
+      shadowRootCleanups.set(root, observeMediaScope(root));
+    }
+  });
+
+  for (const [root, cleanup] of shadowRootCleanups) {
+    if (!currentRoots.has(root)) {
+      cleanup();
+      shadowRootCleanups.delete(root);
+    }
+  }
 
   return {
     type: "VIDEOS_FOUND",
@@ -116,19 +130,6 @@ function checkPageNavigation() {
   scheduleReport();
 }
 
-// DOM 动态变化
-const mutationObserver = new MutationObserver(() => {
-  scheduleReport();
-});
-
-mutationObserver.observe(document.documentElement, {
-  childList: true,
-  subtree: true,
-  attributes: true,
-  attributeFilter: ["src"],
-});
-
-// 监听视频元数据变化
 const mediaEvents = [
   "loadedmetadata",
   "durationchange",
@@ -136,17 +137,35 @@ const mediaEvents = [
   "emptied",
 ];
 
-mediaEvents.forEach((eventName) => {
-  document.addEventListener(
-    eventName,
-    (event) => {
-      if (event.target instanceof HTMLVideoElement) {
-        scheduleReport();
-      }
-    },
-    true
-  );
-});
+function handleMediaEvent(event: Event) {
+  if (event.target instanceof HTMLVideoElement) {
+    scheduleReport();
+  }
+}
+
+// Shadow DOM 的变化和非 composed 媒体事件需要在各自的根监听。
+function observeMediaScope(scope: Document | ShadowRoot) {
+  const observer = new MutationObserver(scheduleReport);
+  observer.observe(scope, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["src"],
+  });
+
+  for (const eventName of mediaEvents) {
+    scope.addEventListener(eventName, handleMediaEvent, true);
+  }
+
+  return () => {
+    observer.disconnect();
+    for (const eventName of mediaEvents) {
+      scope.removeEventListener(eventName, handleMediaEvent, { capture: true });
+    }
+  };
+}
+
+observeMediaScope(document);
 
 // 监听后续加载的网络资源
 if ("PerformanceObserver" in window) {
@@ -164,19 +183,17 @@ if ("PerformanceObserver" in window) {
   }
 }
 
-// 接收 Popup 查询
-chrome.runtime.onMessage.addListener(
-  (message, _sender, sendResponse) => {
-    if (message?.type === "QUERY_VIDEOS") {
-      const response = sendReport(true);
-      sendResponse(response);
-    }
-
-    return false;
+// 旧弹窗查询只由顶层响应，避免广播到多帧时返回不确定的结果。
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "QUERY_FRAME_MEDIA" ||
+      (message?.type === "QUERY_VIDEOS" && window === window.top)) {
+    checkPageNavigation();
+    sendResponse(sendReport(true));
   }
-);
+  return false;
+});
 
-// 首次扫描
+// 每个注入帧独立上报，由 Background 使用消息发送者识别帧。
 sendReport(true);
 
 // SPA 导航及漏检兜底

@@ -1,12 +1,14 @@
 import {
   fileNameFromUrl,
-  normalizeUrl,
+  stableId,
+  type DetectedVideo,
   type VideoQueryResponse,
   type VideoSizeResponse,
 } from "./types/video";
 
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
+import { registerNetworkMediaDetection } from "./services/networkMediaDetection";
 import {
   deleteDashTask,
   deleteDirectTask,
@@ -86,8 +88,25 @@ import type {
   UnifiedDownloadTask,
 } from "./types/task";
 
-// 每个 Tab 独立保存检测结果
-const tabVideos = new Map<number, VideoQueryResponse>();
+export interface MediaDocumentIdentity {
+  tabId: number;
+  frameId: number;
+  documentId: string;
+}
+
+type ActiveFrame = chrome.webNavigation.GetAllFrameResultDetails;
+
+interface TabMediaState {
+  revision: number;
+  networkRevision: number;
+  frames: Map<number, ActiveFrame>;
+  reports: Map<number, VideoQueryResponse>;
+  network: Map<number, Map<string, DetectedVideo>>;
+  readingFrames?: Promise<TabMediaState | null>;
+}
+
+const tabMedia = new Map<number, TabMediaState>();
+let mediaRevision = 0;
 
 // HLS 分片下载任务（按任务 ID）
 const downloadTasks = new Map<string, HlsDownloadTask>();
@@ -141,8 +160,8 @@ const DASH_MAX_BYTES = 2 * 1024 * 1024;
 const DASH_TIMEOUT_MS = 12_000;
 const DASH_MAX_CACHE_PER_TAB = 50;
 
-function getDashCacheKey(tabId: number, url: string) {
-  return `${tabId}:${url}`;
+function getDashCacheKey(tabId: number, revision: number, url: string) {
+  return `${tabId}:${revision}:${url}`;
 }
 
 function isDashCacheFresh(result: DashFetchResult): boolean {
@@ -178,11 +197,8 @@ function saveDashCache(tabId: number, result: DashFetchResult) {
   }
 }
 
-function getHlsCacheKey(
-  tabId: number,
-  url: string
-) {
-  return `${tabId}:${url}`;
+function getHlsCacheKey(tabId: number, revision: number, url: string) {
+  return `${tabId}:${revision}:${url}`;
 }
 
 function isHlsCacheFresh(
@@ -235,14 +251,300 @@ function saveHlsCache(
   }
 }
 
-function validHttpUrl(url: string): boolean {
+// Service Worker 中只接受绝对 HTTP(S) URL；去掉 fragment，不改写签名查询参数。
+function mediaUrl(url: string): string | null {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "http:" ||
-      parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.hash = "";
+    return parsed.href;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function validHttpUrl(url: string): boolean {
+  return mediaUrl(url) !== null;
+}
+
+function validTabId(tabId: unknown): tabId is number {
+  return typeof tabId === "number" && Number.isInteger(tabId) && tabId >= 0;
+}
+
+function mediaState(tabId: number): TabMediaState {
+  let state = tabMedia.get(tabId);
+  if (!state) {
+    state = {
+      revision: ++mediaRevision,
+      networkRevision: 0,
+      frames: new Map(),
+      reports: new Map(),
+      network: new Map(),
+    };
+    tabMedia.set(tabId, state);
+  }
+  return state;
+}
+
+function invalidateMediaReads(tabId: number, state: TabMediaState) {
+  state.revision = ++mediaRevision;
+  state.readingFrames = undefined;
+  tabHls.delete(tabId);
+  tabDash.delete(tabId);
+}
+
+function activeFrameTree(frames: ActiveFrame[]): Map<number, ActiveFrame> {
+  const eligible = frames.filter((frame) =>
+    frame.documentLifecycle === "active" && frame.documentId && !frame.errorOccurred
+  );
+  const top = eligible.find((frame) => frame.frameId === 0);
+  if (!top) return new Map();
+
+  const children = new Map<number, ActiveFrame[]>();
+  for (const frame of eligible) {
+    const siblings = children.get(frame.parentFrameId) ?? [];
+    siblings.push(frame);
+    children.set(frame.parentFrameId, siblings);
+  }
+  const tree = new Map<number, ActiveFrame>();
+  const queue = [top];
+  for (const frame of queue) {
+    if (tree.has(frame.frameId)) continue;
+    tree.set(frame.frameId, frame);
+    for (const child of children.get(frame.frameId) ?? []) {
+      if (child.parentDocumentId === frame.documentId) queue.push(child);
+    }
+  }
+  return tree;
+}
+
+async function refreshMediaFrames(tabId: number): Promise<TabMediaState | null> {
+  if (!validTabId(tabId) || !chrome.webNavigation) return null;
+  const state = mediaState(tabId);
+  if (state.readingFrames) return state.readingFrames;
+
+  const revision = state.revision;
+  const read = (async () => {
+    const details = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
+    if (tabMedia.get(tabId) !== state || state.revision !== revision) return null;
+
+    // Chrome 没有 iframe 移除事件；每次读/写前用浏览器帧树剔除已移除的帧。
+    const frames = activeFrameTree(details ?? []);
+    let invalidated = false;
+    for (const [frameId, previous] of state.frames) {
+      const next = frames.get(frameId);
+      if (next?.documentId !== previous.documentId) {
+        state.network.delete(frameId);
+      } else if (next.url === previous.url) {
+        continue;
+      }
+      state.reports.delete(frameId);
+      invalidated = true;
+    }
+    state.frames = frames;
+    if (!frames.has(0)) {
+      tabMedia.delete(tabId);
+      invalidateMediaReads(tabId, state);
+      return null;
+    }
+    if (invalidated) {
+      invalidateMediaReads(tabId, state);
+      broadcastTabVideos(tabId, aggregateTabMedia(state));
+    }
+    return state;
+  })();
+  state.readingFrames = read;
+  try {
+    return await read;
+  } finally {
+    if (state.readingFrames === read) state.readingFrames = undefined;
+  }
+}
+
+function validMediaIdentity(identity: MediaDocumentIdentity): boolean {
+  return validTabId(identity.tabId) && validTabId(identity.frameId) && !!identity.documentId;
+}
+
+function senderMediaIdentity(sender: chrome.runtime.MessageSender): MediaDocumentIdentity | null {
+  const { frameId, documentId, tab } = sender;
+  if (!validTabId(tab?.id) || !validTabId(frameId) || !documentId ||
+      sender.documentLifecycle !== "active") return null;
+  return { tabId: tab.id, frameId, documentId };
+}
+
+function matchesMediaDocument(state: TabMediaState, identity: MediaDocumentIdentity): boolean {
+  return tabMedia.get(identity.tabId) === state &&
+    state.frames.get(identity.frameId)?.documentId === identity.documentId;
+}
+
+function storeFrameReport(
+  state: TabMediaState,
+  identity: MediaDocumentIdentity,
+  report: VideoQueryResponse
+): boolean {
+  if (!matchesMediaDocument(state, identity) || report?.type !== "VIDEOS_FOUND" ||
+      !Array.isArray(report.videos) || !Number.isFinite(report.updatedAt) ||
+      report.pageUrl !== state.frames.get(identity.frameId)?.url ||
+      (state.reports.get(identity.frameId)?.updatedAt ?? -Infinity) > report.updatedAt) return false;
+  state.reports.set(identity.frameId, report);
+  return true;
+}
+
+function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQueryResponse {
+  const top = state.reports.get(0);
+  const pageTitle = top?.pageTitle ?? fallbackTitle;
+  const videos = new Map<string, DetectedVideo>();
+  let updatedAt = 0;
+  const sizeRank = { unknown: 0, estimated: 1, known: 2 };
+
+  function add(video: DetectedVideo) {
+    const url = mediaUrl(video?.url);
+    if (!url || !Array.isArray(video.sources)) return;
+    const previous = videos.get(url);
+    const betterSize = !previous || (video.sizeBytes !== undefined &&
+      (previous.sizeBytes === undefined || sizeRank[video.sizeStatus] > sizeRank[previous.sizeStatus]));
+    videos.set(url, {
+      ...previous,
+      ...video,
+      id: stableId(url),
+      url,
+      kind: video.sources.includes("network") || !previous || previous.kind === "unknown" ? video.kind : previous.kind,
+      sources: [...new Set([...(previous?.sources ?? []), ...video.sources])],
+      width: previous?.width || video.width,
+      height: previous?.height || video.height,
+      duration: previous?.duration ?? video.duration,
+      sizeBytes: betterSize ? video.sizeBytes : previous?.sizeBytes,
+      sizeStatus: betterSize ? video.sizeStatus : previous!.sizeStatus,
+      pageTitle,
+      detectedAt: Math.min(previous?.detectedAt ?? Infinity, video.detectedAt),
+      updatedAt: Math.max(previous?.updatedAt ?? 0, video.updatedAt),
+    });
+    updatedAt = Math.max(updatedAt, video.updatedAt);
+  }
+
+  const frameIds = [...state.frames.keys()].sort((a, b) => a - b);
+  for (const frameId of frameIds) {
+    const report = state.reports.get(frameId);
+    if (!report) continue;
+    updatedAt = Math.max(updatedAt, report.updatedAt);
+    report.videos.forEach(add);
+  }
+  for (const frameId of frameIds) state.network.get(frameId)?.forEach(add);
+  return {
+    type: "VIDEOS_FOUND",
+    videos: [...videos.values()],
+    pageUrl: state.frames.get(0)?.url ?? "",
+    pageTitle,
+    updatedAt: updatedAt || Date.now(),
+  };
+}
+
+// 网络模块只传入已完成 MIME/会话筛选的候选；归属验证和发布由同一聚合负责。
+export async function upsertNetworkMedia(
+  identity: MediaDocumentIdentity,
+  video: DetectedVideo,
+  isSessionCurrent: () => boolean = () => true
+): Promise<boolean> {
+  const url = mediaUrl(video.url);
+  if (!url || !validMediaIdentity(identity)) return false;
+  const before = mediaState(identity.tabId);
+  const networkRevision = before.networkRevision;
+  const state = await refreshMediaFrames(identity.tabId);
+  if (state !== before || state.networkRevision !== networkRevision ||
+      !matchesMediaDocument(state, identity) || !isSessionCurrent()) return false;
+  let candidates = state.network.get(identity.frameId);
+  if (!candidates) {
+    candidates = new Map();
+    state.network.set(identity.frameId, candidates);
+  }
+  candidates.set(url, video);
+  broadcastTabVideos(identity.tabId, aggregateTabMedia(state));
+  return true;
+}
+
+export function clearNetworkMedia(tabId: number): void {
+  const state = tabMedia.get(tabId);
+  if (!state) return;
+  state.networkRevision++;
+  if (!state.network.size) return;
+  state.network.clear();
+  invalidateMediaReads(tabId, state);
+  broadcastTabVideos(tabId, aggregateTabMedia(state));
+}
+
+export async function getTabMedia(tabId: number): Promise<VideoQueryResponse | null> {
+  const state = await refreshMediaFrames(tabId);
+  return state && tabMedia.get(tabId) === state ? aggregateTabMedia(state) : null;
+}
+
+async function queryTabMedia(tabId: number): Promise<VideoQueryResponse | null> {
+  const initial = await refreshMediaFrames(tabId);
+  if (!initial) return null;
+  const revision = initial.revision;
+  const pending = [...initial.frames.values()].filter((frame) => validHttpUrl(frame.url));
+  const [reports, tab] = await Promise.all([
+    Promise.all(pending.map(async (frame) => {
+      const report = await chrome.tabs.sendMessage(tabId, { type: "QUERY_FRAME_MEDIA" }, {
+        documentId: frame.documentId,
+      }).catch(() => undefined);
+      return { frame, report };
+    })),
+    chrome.tabs.get(tabId).catch(() => undefined),
+  ]);
+
+  if (tabMedia.get(tabId) !== initial) {
+    const current = tabMedia.get(tabId);
+    return current?.frames.has(0) ? aggregateTabMedia(current) : null;
+  }
+  const state = await refreshMediaFrames(tabId);
+  if (!state || tabMedia.get(tabId) !== state) return null;
+  if (state === initial && state.revision === revision) {
+    for (const { frame, report } of reports) {
+      storeFrameReport(state, { tabId, frameId: frame.frameId, documentId: frame.documentId }, report);
+    }
+  }
+  return aggregateTabMedia(state, tab && tab.url === state.frames.get(0)?.url ? tab.title : undefined);
+}
+
+function clearTabMedia(tabId: number) {
+  const state = tabMedia.get(tabId);
+  if (state) invalidateMediaReads(tabId, state);
+  tabMedia.delete(tabId);
+}
+
+function onMediaNavigation(
+  details: chrome.webNavigation.WebNavigationTransitionCallbackDetails,
+  sameDocument = false
+) {
+  if (details.documentLifecycle !== "active") return;
+  const { tabId, frameId, documentId, url } = details;
+  const state = tabMedia.get(tabId);
+  if (!state) return;
+  invalidateMediaReads(tabId, state);
+  if (frameId === 0 && !sameDocument) {
+    clearTabMedia(tabId);
+    broadcastTabVideos(tabId, { type: "VIDEOS_FOUND", videos: [], pageUrl: url, pageTitle: "", updatedAt: Date.now() });
+    return;
+  }
+  if (sameDocument) {
+    const frame = state.frames.get(frameId);
+    if (frame?.documentId === documentId && frame) {
+      state.frames.set(frameId, { ...frame, url });
+      state.reports.delete(frameId);
+    }
+  } else {
+    // 父 iframe 被替换时，它的所有后代也随旧文档失效。
+    const removed = new Set([frameId]);
+    for (const frame of state.frames.values()) {
+      if (removed.has(frame.parentFrameId)) removed.add(frame.frameId);
+    }
+    for (const id of removed) {
+      state.frames.delete(id);
+      state.reports.delete(id);
+      state.network.delete(id);
+    }
+  }
+  if (state.frames.has(0)) broadcastTabVideos(tabId, aggregateTabMedia(state));
 }
 
 function broadcastTabVideos(
@@ -261,7 +563,7 @@ function broadcastTabVideos(
 async function lookupFileSize(
   url: string
 ): Promise<VideoSizeResponse> {
-  const normalized = normalizeUrl(url);
+  const normalized = mediaUrl(url);
 
   if (!normalized || !validHttpUrl(normalized)) {
     return {
@@ -458,9 +760,10 @@ async function readLimitedText(
  */
 async function getHlsPlaylist(
   tabId: number,
-  inputUrl: string
+  inputUrl: string,
+  revision: number
 ): Promise<HlsFetchResult> {
-  const normalized = normalizeUrl(inputUrl);
+  const normalized = mediaUrl(inputUrl);
 
   if (!normalized || !validHttpUrl(normalized)) {
     return {
@@ -478,10 +781,7 @@ async function getHlsPlaylist(
     return cached;
   }
 
-  const requestKey = getHlsCacheKey(
-    tabId,
-    normalized
-  );
+  const requestKey = getHlsCacheKey(tabId, revision, normalized);
 
   const existing = hlsInFlight.get(requestKey);
 
@@ -566,11 +866,7 @@ async function getHlsPlaylist(
   hlsInFlight.set(requestKey, task);
 
   try {
-    const result = await task;
-
-    saveHlsCache(tabId, result);
-
-    return result;
+    return await task;
   } finally {
     hlsInFlight.delete(requestKey);
   }
@@ -598,9 +894,10 @@ function broadcastTabHls(
  */
 async function getDashManifest(
   tabId: number,
-  inputUrl: string
+  inputUrl: string,
+  revision: number
 ): Promise<DashFetchResult> {
-  const normalized = normalizeUrl(inputUrl);
+  const normalized = mediaUrl(inputUrl);
 
   if (!normalized || !validHttpUrl(normalized)) {
     return {
@@ -617,7 +914,7 @@ async function getDashManifest(
     return cached;
   }
 
-  const requestKey = getDashCacheKey(tabId, normalized);
+  const requestKey = getDashCacheKey(tabId, revision, normalized);
   const existing = dashInFlight.get(requestKey);
 
   if (existing) {
@@ -697,11 +994,7 @@ async function getDashManifest(
   dashInFlight.set(requestKey, task);
 
   try {
-    const result = await task;
-
-    saveDashCache(tabId, result);
-
-    return result;
+    return await task;
   } finally {
     dashInFlight.delete(requestKey);
   }
@@ -2403,12 +2696,13 @@ function createDirectTaskId(now = Date.now()): string {
 async function startDirectDownload(
   tabId: number,
   sourceUrl: string,
-  kind: "file" | "unknown" | "hls" | "dash" = "file"
+  kind: "file" | "unknown" | "hls" | "dash" = "file",
+  extension?: "flv"
 ): Promise<DirectDownloadTask> {
   await hydrateDownloadTasks();
 
   const now = Date.now();
-  const filename = fileNameFromUrl(sourceUrl, kind);
+  const filename = fileNameFromUrl(sourceUrl, kind, extension);
   const task: DirectDownloadTask = {
     id: createDirectTaskId(now),
     tabId,
@@ -3569,8 +3863,87 @@ async function clearCompletedDirectTask(taskId: string): Promise<HistoryDeleteRe
   });
 }
 
+async function requestMediaManifest(
+  tabId: number,
+  url: string,
+  kind: "hls" | "dash",
+  identity?: MediaDocumentIdentity,
+  isSessionCurrent = () => true
+) {
+  const inactive = { ok: false, error: "资源所属页面已变更" } as const;
+  const state = await refreshMediaFrames(tabId);
+  if (!state || !isSessionCurrent() || tabMedia.get(tabId) !== state ||
+      (identity && !matchesMediaDocument(state, identity))) return inactive;
+  const revision = state.revision;
+  const result = await (kind === "hls" ? getHlsPlaylist(tabId, url, revision) : getDashManifest(tabId, url, revision));
+  if (tabMedia.get(tabId) !== state || state.revision !== revision) return inactive;
+  const current = await refreshMediaFrames(tabId);
+  if (current !== state || tabMedia.get(tabId) !== state || state.revision !== revision || !isSessionCurrent() ||
+      (identity && !matchesMediaDocument(state, identity))) return inactive;
+
+  if (kind === "hls") {
+    const hls = result as HlsFetchResult;
+    if (mediaUrl(hls.url)) saveHlsCache(tabId, hls);
+    if (identity) broadcastTabHls(tabId, hls);
+  } else if (mediaUrl(result.url)) {
+    saveDashCache(tabId, result as DashFetchResult);
+  }
+  return { ok: result.ok, result };
+}
+
+const networkDetection = chrome.permissions?.onAdded && chrome.storage?.session &&
+  chrome.webNavigation?.onCommitted && chrome.tabs.onReplaced
+  ? registerNetworkMediaDetection({
+      onCandidate(candidate, isSessionCurrent) {
+        const { tabId, url, detectedAt, kind } = candidate;
+        void (async () => {
+          const video: DetectedVideo = {
+            id: stableId(url), url, kind, sources: ["network"],
+            pageTitle: "", detectedAt, updatedAt: detectedAt, sizeStatus: "unknown",
+            ...(candidate.kind === "file" && {
+              format: candidate.format, sizeBytes: candidate.sizeBytes, sizeStatus: "known" as const,
+            }),
+          };
+          if (await upsertNetworkMedia(candidate, video, isSessionCurrent) && kind === "hls") {
+            await requestMediaManifest(tabId, url, kind, candidate, isSessionCurrent);
+          }
+        })().catch(() => {});
+      },
+      onClear(target) {
+        clearNetworkMedia(target.tabId);
+        broadcastNetworkTarget(null);
+      },
+    }) : null;
+
+function broadcastNetworkTarget(tabId: number | null) {
+  void chrome.runtime.sendMessage({ type: "NETWORK_MEDIA_TARGET_CHANGED", tabId }).catch(() => {});
+}
+
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
+    if (message?.type === "GET_NETWORK_MEDIA_TARGET" || message?.type === "SET_TAB_NETWORK_MEDIA") {
+      if (!networkDetection || sender.url !== chrome.runtime.getURL("index.html")) return false;
+      const detection = networkDetection;
+      void (async () => {
+        if (message.type === "GET_NETWORK_MEDIA_TARGET") {
+          return { tabId: (await detection.getTarget())?.tabId ?? null };
+        }
+        const { tabId, enabled } = message;
+        if (!validTabId(tabId) || typeof enabled !== "boolean") return { ok: false };
+        if (!enabled) {
+          await detection.disable(tabId);
+          return { ok: true };
+        }
+        const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+        if (!frame?.documentId || !await detection.enable(tabId, frame.documentId)) {
+          return { ok: false, error: "页面已切换或网络识别权限不可用。" };
+        }
+        broadcastNetworkTarget(tabId);
+        return { ok: true };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "无法切换网络识别。" }));
+      return true;
+    }
+
     if (message?.type === "OFFSCREEN_RUNTIME_READY" &&
         sender.url === chrome.runtime.getURL(OFFSCREEN_PATH)) {
       // READY 是令牌握手入口：此时对方还没有令牌，不能做令牌比对，
@@ -3595,155 +3968,57 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    // Content Script 上报资源
     if (message?.type === "VIDEOS_UPDATED") {
-      const tabId = sender.tab?.id;
-      const response = message.response as VideoQueryResponse | undefined;
-
-      if (tabId === undefined || !response) {
-        return false;
-      }
-
-      tabVideos.set(tabId, response);
-
-      broadcastTabVideos(tabId, response);
-
-      return false;
+      const identity = senderMediaIdentity(sender);
+      if (!identity) return false;
+      void refreshMediaFrames(identity.tabId).then((state) => {
+        const report = message.response as VideoQueryResponse;
+        if (state && storeFrameReport(state, identity, report)) {
+          broadcastTabVideos(identity.tabId, aggregateTabMedia(state));
+        }
+        sendResponse();
+      });
+      return true;
     }
 
-    // Content Script 发现 M3U8
     if (message?.type === "HLS_DETECTED") {
-      const tabId = sender.tab?.id;
-      const url = String(message.url ?? "");
-
-      if (tabId === undefined) {
-        sendResponse({
-          ok: false,
-          error: "无法确定资源所属 Tab",
-        });
-
+      const identity = senderMediaIdentity(sender);
+      if (!identity) {
+        sendResponse({ ok: false, error: "无法确定资源所属文档" });
         return false;
       }
-
-      getHlsPlaylist(tabId, url)
-        .then((result) => {
-          broadcastTabHls(tabId, result);
-
-          sendResponse({
-            ok: result.ok,
-            result,
-          });
-        })
-        .catch((error) => {
-          sendResponse({
-            ok: false,
-            error: String(error),
-          });
-        });
-
-      // 保持消息通道，等待异步请求完成
+      void requestMediaManifest(identity.tabId, String(message.url ?? ""), "hls", identity)
+        .then(sendResponse, (error) => sendResponse({ ok: false, error: String(error) }));
       return true;
     }
 
-    // Popup 按需获取某个 M3U8（例如选中的 Variant 子播放列表）
-    if (message?.type === "GET_HLS_PLAYLIST") {
-      const tabId = Number(message.tabId);
-      const url = String(message.url ?? "");
-
-      if (!Number.isInteger(tabId)) {
-        sendResponse({
-          ok: false,
-          error: "缺少 Tab 信息",
-        });
-
-        return false;
-      }
-
-      // 复用与 HLS_DETECTED 相同的获取链路：
-      // 12 秒超时、2 MB 限制、跟随重定向、按 Tab + URL 缓存
-      getHlsPlaylist(tabId, url)
-        .then((result) => {
-          sendResponse({
-            ok: result.ok,
-            result,
-          });
-        })
-        .catch((error) => {
-          sendResponse({
-            ok: false,
-            error: String(error),
-          });
-        });
-
+    // Popup 按需解析清单；下载任务的生命周期不受检测缓存清理影响。
+    if (message?.type === "GET_HLS_PLAYLIST" || message?.type === "GET_DASH_MANIFEST") {
+      if ((sender.tab && sender.url !== chrome.runtime.getURL("index.html")) || !validTabId(message.tabId)) return false;
+      const kind = message.type === "GET_HLS_PLAYLIST" ? "hls" : "dash";
+      void requestMediaManifest(message.tabId, String(message.url ?? ""), kind)
+        .then(sendResponse, (error) => sendResponse({ ok: false, error: String(error) }));
       return true;
     }
 
-    // 查询指定 Tab 的 HLS 解析结果
-    if (message?.type === "GET_TAB_HLS_INFO") {
-      const tabId = Number(message.tabId);
-
-      const results = [
-        ...(tabHls.get(tabId)?.values() ?? []),
-      ];
-
-      sendResponse({
-        results,
+    if (message?.type === "GET_TAB_HLS_INFO" || message?.type === "GET_TAB_DASH_INFO") {
+      if ((sender.tab && sender.url !== chrome.runtime.getURL("index.html")) || !validTabId(message.tabId)) return false;
+      const tabId = message.tabId;
+      const cache = message.type === "GET_TAB_HLS_INFO" ? tabHls : tabDash;
+      void refreshMediaFrames(tabId).then((state) => {
+        sendResponse({ results: state ? [...(cache.get(tabId)?.values() ?? [])] : [] });
       });
-
-      return false;
-    }
-
-    // Popup 按需获取某个 MPD 清单
-    if (message?.type === "GET_DASH_MANIFEST") {
-      const tabId = Number(message.tabId);
-      const url = String(message.url ?? "");
-
-      if (!Number.isInteger(tabId)) {
-        sendResponse({
-          ok: false,
-          error: "缺少 Tab 信息",
-        });
-
-        return false;
-      }
-
-      getDashManifest(tabId, url)
-        .then((result) => {
-          sendResponse({
-            ok: result.ok,
-            result,
-          });
-        })
-        .catch((error) => {
-          sendResponse({
-            ok: false,
-            error: String(error),
-          });
-        });
-
       return true;
     }
 
-    // 查询指定 Tab 已缓存的 MPD 解析结果
-    if (message?.type === "GET_TAB_DASH_INFO") {
-      const tabId = Number(message.tabId);
-
-      sendResponse({
-        results: [...(tabDash.get(tabId)?.values() ?? [])],
-      });
-
-      return false;
-    }
-
-    // 查询指定 Tab 的缓存
-    if (message?.type === "GET_TAB_VIDEOS") {
-      const tabId = Number(message.tabId);
-
-      sendResponse({
-        response: tabVideos.get(tabId) ?? null,
-      });
-
-      return false;
+    if (message?.type === "GET_TAB_MEDIA" || message?.type === "GET_TAB_VIDEOS") {
+      if ((sender.tab && sender.url !== chrome.runtime.getURL("index.html")) || !validTabId(message.tabId)) {
+        sendResponse({ response: null });
+        return false;
+      }
+      const query = message.type === "GET_TAB_MEDIA" ? queryTabMedia : getTabMedia;
+      void query(message.tabId).then((response) => sendResponse({ response }));
+      return true;
     }
 
     // 查询文件大小
@@ -4228,7 +4503,15 @@ chrome.runtime.onMessage.addListener(
         ? Number(message.tabId)
         : sender.tab?.id ?? -1;
 
-      startDirectDownload(tabId, url, kind)
+      void (async () => {
+        const flv = message.format === "flv" || /\.flv$/i.test(new URL(url).pathname);
+        if (flv && (sender.url !== chrome.runtime.getURL("index.html") ||
+            !(await getTabMedia(tabId))?.videos.some((video) =>
+              mediaUrl(video.url) === mediaUrl(url) && video.format === "flv"))) {
+          throw new Error("未确认是有限 FLV 文件，请开启当前标签页网络识别后重新播放。");
+        }
+        return startDirectDownload(tabId, url, kind, flv ? "flv" : undefined);
+      })()
         .then((task) => {
           if (hasUnboundDirectAttempt(task)) {
             sendResponse({ ok: false, taskId: task.id, error: directUnconfirmed });
@@ -4259,10 +4542,17 @@ chrome.downloads.onChanged.addListener((delta) => {
   void onChromeDownloadChanged(delta);
 });
 
+chrome.webNavigation?.onCommitted.addListener((details) => onMediaNavigation(details));
+chrome.webNavigation?.onHistoryStateUpdated.addListener((details) => onMediaNavigation(details, true));
+chrome.webNavigation?.onReferenceFragmentUpdated.addListener((details) => onMediaNavigation(details, true));
+chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+  clearTabMedia(removedTabId);
+  clearTabMedia(addedTabId);
+});
+
 // 标签页关闭时清理该标签页的检测缓存
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabVideos.delete(tabId);
-  tabHls.delete(tabId);
+  clearTabMedia(tabId);
 
   const queue = getDefaultTaskQueue();
 

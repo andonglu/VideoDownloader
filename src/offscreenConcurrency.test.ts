@@ -376,6 +376,12 @@ const MINI_MPD = `<?xml version="1.0"?>
   </Period>
 </MPD>`;
 
+const AUDIO_MPD = MINI_MPD.replace('mimeType="video/mp4" contentType="video"', 'mimeType="audio/mp4" contentType="audio"')
+  .replace('id="v" bandwidth="1000" width="16" height="16" codecs="avc1.42E01E"', 'id="a" bandwidth="1000" codecs="mp4a.40.2"')
+  .replace('sourceURL="init.mp4"', 'sourceURL="audio-init.mp4"')
+  .replace('<SegmentURL media="seg-0.m4s"/>', '<SegmentURL media="audio-0.m4s"/><SegmentURL media="audio-1.m4s"/>');
+const NO_VIDEO = { total: 0, completed: 0, bytes: 0, failed: 0 };
+
 function installDashFetch(): void {
   const init = initSegment("v");
   const media = mediaSegment("m0");
@@ -514,6 +520,137 @@ afterEach(async () => {
 });
 
 describe("Offscreen 派发 ACK 与冷恢复", () => {
+  const baseUri = `${BASE}/dash/base.mp4`;
+  const baseInit = initSegment("v");
+  const baseMedia = mediaSegment("base");
+  const baseIndex = new ArrayBuffer(56);
+  const sidx = new DataView(baseIndex);
+  sidx.setUint32(0, 56);
+  sidx.setUint32(4, 0x73696478);
+  sidx.setUint32(16, 1000);
+  sidx.setUint16(30, 2);
+  for (const position of [32, 44]) {
+    sidx.setUint32(position, baseMedia.length);
+    sidx.setUint32(position + 4, 1000);
+  }
+  const first = baseInit.length + baseIndex.byteLength;
+  const second = first + baseMedia.length;
+  const total = second + baseMedia.length;
+  const initRange = `bytes=0-${baseInit.length - 1}`;
+  const indexRange = `bytes=${baseInit.length}-${first - 1}`;
+  const firstRange = `bytes=${first}-${second - 1}`;
+  const secondRange = `bytes=${second}-${total - 1}`;
+  const baseMpd = MINI_MPD.replace(/<BaseURL>[\s\S]*?<\/SegmentList>/, `<BaseURL>${baseUri}</BaseURL>
+    <SegmentBase indexRange="${indexRange.slice(6)}"><Initialization range="${initRange.slice(6)}"/></SegmentBase>`);
+  const etag = '"fixture"';
+
+  function baseReply(range: string | null): Response {
+    const bodies = new Map<string, BlobPart>([[initRange, baseInit], [indexRange, baseIndex], [firstRange, baseMedia], [secondRange, baseMedia]]);
+    expect(bodies.has(range!)).toBe(true);
+    return new Response(new Blob([bodies.get(range!)!]), {
+      status: 206, headers: { "Content-Range": `bytes ${range!.slice(6)}/${total}`, ETag: etag },
+    });
+  }
+
+  it.each(["only-missing", "range-drift", "etag-drift", "template-switch"] as const)("SegmentBase 冷恢复：%s", async (scenario) => {
+    const taskId = `dash-segmentbase-${scenario}`;
+    const sourceUrl = `${BASE}/dash/cold-base.mpd`;
+    const switched = scenario === "template-switch";
+    const legacy = MINI_MPD.replace('media="seg-0.m4s"', `media="${baseUri}"`);
+    await hlsStorage.putDashTask(recordFromDashTask({
+      id: taskId, tabId: 5, sourceUrl, status: "paused", videoRepresentationId: "v",
+      video: { total: 3, completed: 2, bytes: 0, failed: 0 }, retries: 0, startedAt: 1, updatedAt: 2,
+    }));
+    const saved = (type: "init" | "media", index: number, start: number, data: BlobPart) => {
+      const blob = new Blob([data]);
+      return {
+        ...hlsSegment(taskId, type, index, baseUri), blob, size: blob.size,
+        dashRange: { representationId: "v", totalLength: total, strongETag: etag, range: { start, end: start + blob.size - 1 } },
+      };
+    };
+    const cached = saved("media", 0, first + (scenario === "range-drift" ? 1 : 0), baseMedia);
+    if (scenario === "etag-drift") cached.dashRange.strongETag = '"old"';
+    await saveSegments([saved("init", 0, 0, baseInit), cached, saved("media", 2, second, baseMedia)]);
+    const ranges: Array<string | null> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      if (String(input) === sourceUrl) return new Response(switched ? legacy : baseMpd);
+      const headers = new Headers(options?.headers);
+      if (switched && String(input).endsWith("/init.mp4")) return new Response(new Blob([baseInit]));
+      const range = headers.get("Range");
+      ranges.push(range);
+      if (switched) return new Response(new Blob([baseMedia]));
+      expect(headers.get("If-Match")).toBe(range === indexRange ? null : etag);
+      return baseReply(range);
+    });
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    expect(ranges).toEqual(switched ? [null] : scenario === "only-missing"
+      ? [indexRange, secondRange] : [indexRange, firstRange, secondRange]);
+    expect(lastDash(taskId)?.merge).toMatchObject({ segmentCount: switched ? 1 : 2 });
+    const { mergeDashProduct } = await import("./services/dashMerge");
+    const cold = await mergeDashProduct(taskId, lastDash(taskId)!.video.total);
+    expect(cold.blob.size).toBe(baseInit.length + (switched ? 1 : 2) * baseMedia.length);
+  });
+
+  it("SegmentBase 热续传保留索引及已落库分片", async () => {
+    const taskId = "dash-segmentbase-hot";
+    const sourceUrl = `${BASE}/dash/hot-base.mpd`;
+    let hold = true;
+    let pending = false;
+    const ranges: Array<string | null> = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      if (String(input) === sourceUrl) return new Response(baseMpd);
+      const range = new Headers(options?.headers).get("Range");
+      ranges.push(range);
+      if (hold && range === secondRange) {
+        pending = true;
+        const signal = options!.signal!;
+        return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
+      return baseReply(range);
+    });
+    expect(await send({ type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => pending && lastDash(taskId)?.video.bytes === baseInit.length + baseMedia.length);
+    expect(await send({ type: "OFFSCREEN_PAUSE_DASH_TASK", taskId })).toEqual({ ok: true });
+    expect((await hlsStorage.getSegments(taskId)).map(({ dashRange }) => dashRange?.strongETag)).toEqual([etag, etag]);
+    fetch.mockClear();
+    ranges.length = 0;
+    hold = false;
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(ranges).toEqual([secondRange]);
+  });
+
+  it.each(["PAUSE", "CANCEL"] as const)("SegmentBase 索引中的 %s 中断同步到请求", async (action) => {
+    const taskId = `dash-segmentbase-index-${action}`;
+    const sourceUrl = `${BASE}/dash/index-${action}.mpd`;
+    let hold = true;
+    let indexSignal: AbortSignal | undefined;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      if (String(input) === sourceUrl) return new Response(baseMpd);
+      const range = new Headers(options?.headers).get("Range");
+      if (hold && range === indexRange) {
+        const signal = options!.signal!;
+        indexSignal = signal;
+        return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
+      return baseReply(range);
+    });
+    expect(await send({ type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => !!indexSignal);
+    expect(await send({ type: `OFFSCREEN_${action}_DASH_TASK`, taskId })).toEqual({ ok: true });
+    expect(indexSignal?.aborted).toBe(true);
+    expect(lastDash(taskId)?.status).toBe(action === "PAUSE" ? "paused" : "canceled");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await hlsStorage.getSegments(taskId)).toEqual([]);
+    if (action === "PAUSE") {
+      hold = false;
+      expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+      await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+      expect(fetch).toHaveBeenCalledTimes(7);
+    }
+  });
   it.each(["cold", "queued-cache"] as const)("DASH 暂停 %s 恢复原 Representation，跳过已保存分片", async (scenario) => {
     const taskId = `dash-resume-${scenario}`;
     const sourceUrl = `${BASE}/dash/manifest.mpd`;
@@ -548,6 +685,104 @@ describe("Offscreen 派发 ACK 与冷恢复", () => {
       sourceUrl, `${BASE}/dash/init.mp4`, `${BASE}/dash/seg-1.m4s`,
     ]);
   });
+  it.each(["hot", "cold"] as const)("纯音频 %s 续传不重复请求已保存的片段", async (scenario) => {
+    const taskId = `dash-audio-${scenario}`;
+    const sourceUrl = `${BASE}/dash/manifest.mpd`;
+    const hold = scenario === "hot";
+    let pauseLast = hold;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      const url = String(input);
+      if (url === sourceUrl) return new Response(AUDIO_MPD);
+      if (url.endsWith("audio-1.m4s") && pauseLast) {
+        const signal = options!.signal!;
+        return new Promise<Response>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return new Response(url.endsWith(".mp4") ? initSegment("a") : mediaSegment(url));
+    });
+    if (hold) {
+      expect(await send({ type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+      const initAndFirst = initSegment("a").byteLength + mediaSegment(`${BASE}/dash/audio-0.m4s`).byteLength;
+      await waitUntil(() => lastDash(taskId)?.audio?.bytes === initAndFirst);
+      expect(await send({ type: "OFFSCREEN_PAUSE_DASH_TASK", taskId })).toEqual({ ok: true });
+      expect(await hlsStorage.getDashTask(taskId)).toMatchObject({ status: "paused", video: NO_VIDEO, audio: { total: 2, completed: 1 } });
+      expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([
+        sourceUrl, `${BASE}/dash/audio-init.mp4`, `${BASE}/dash/audio-0.m4s`, `${BASE}/dash/audio-1.m4s`,
+      ]);
+      fetch.mockClear();
+      pauseLast = false;
+    } else {
+      await hlsStorage.putDashTask(recordFromDashTask({
+        id: taskId, tabId: 5, sourceUrl, status: "downloading", audioRepresentationId: "a",
+        video: NO_VIDEO, audio: { total: 2, completed: 1, bytes: 100, failed: 0 },
+        retries: 0, startedAt: 1, updatedAt: 2,
+      }));
+      const blob = new Blob([initSegment("a")]);
+      await saveSegments([
+        { ...hlsSegment(taskId, "audio-init", 0, `${BASE}/dash/audio-init.mp4`), blob, size: blob.size },
+        hlsSegment(taskId, "audio", 0, `${BASE}/dash/audio-0.m4s`),
+      ]);
+      await send({ type: "OFFSCREEN_GET_DASH_TASKS" });
+      expect(lastDash(taskId)?.status).toBe("paused");
+    }
+
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([
+      ...(hold ? [] : [sourceUrl]), `${BASE}/dash/audio-1.m4s`,
+    ]);
+    expect(lastDash(taskId)).toMatchObject({
+      status: "completed", video: NO_VIDEO, audio: { total: 2, completed: 2 },
+      audioRepresentationId: "a", export: { filename: "VideoDownloader/manifest.audio.m4a" },
+    });
+    expect((await hlsStorage.getSegments(taskId)).map(({ type }) => type).sort())
+      .toEqual(["audio", "audio", "audio-init"]);
+  });
+
+  it.each(["audio", "video"] as const)("旧双轨冷恢复拒绝缺失 %s 轨，保留原结构", async (missing) => {
+    const taskId = `dash-resume-missing-${missing}`;
+    const sourceUrl = `${BASE}/dash/manifest.mpd`;
+    const progress = { total: 1, completed: 0, failed: 0, bytes: 0 };
+    const record = recordFromDashTask({
+      id: taskId, tabId: 5, sourceUrl, status: "paused", videoRepresentationId: "v", audioRepresentationId: "a",
+      video: progress, audio: progress, retries: 0, startedAt: 1, updatedAt: 2,
+    });
+    await hlsStorage.putDashTask(record);
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(missing === "video" ? AUDIO_MPD : MINI_MPD));
+    expect(await send({ type: "OFFSCREEN_RESUME_DASH_TASK", taskId })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.status === "failed");
+    expect(lastDash(taskId)).toMatchObject({ error: expect.stringContaining("轨道结构已变化"), video: progress, audio: progress });
+    expect(fetch.mock.calls.map(([input]) => String(input))).toEqual([sourceUrl]);
+    await vi.waitFor(async () => expect(await hlsStorage.getDashTask(taskId)).toMatchObject({ status: "failed", video: progress, audio: progress }));
+  });
+
+  it("冷启动重试纯音频保存时重新合并，不请求清单或分片", async () => {
+    const taskId = "dash-audio-cold-export";
+    const filename = "VideoDownloader/manifest.audio.m4a";
+    await hlsStorage.putDashTask(recordFromDashTask({
+      id: taskId, tabId: 5, sourceUrl: `${BASE}/dash/manifest.mpd`, status: "completed", audioRepresentationId: "a",
+      video: NO_VIDEO, audio: { total: 1, completed: 1, failed: 0, bytes: 100 },
+      export: { status: "failed", filename, updatedAt: 2 }, retries: 0, startedAt: 1, updatedAt: 2,
+    }));
+    const blob = new Blob([initSegment("a")]);
+    await saveSegments([
+      { ...hlsSegment(taskId, "audio-init", 0, `${BASE}/dash/audio-init.mp4`), blob, size: blob.size },
+      hlsSegment(taskId, "audio", 0, `${BASE}/dash/audio-0.m4s`),
+    ]);
+    const fetch = vi.spyOn(globalThis, "fetch");
+    expect(await send({ type: "OFFSCREEN_EXPORT_DASH_TASK", taskId })).toEqual({ ok: true });
+    expect(await send({ type: "OFFSCREEN_EXPORT_DASH_TASK", taskId })).toEqual({ ok: true });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toEqual([
+      expect.objectContaining({ filename }),
+    ]);
+    expect(await hlsStorage.getDashTask(taskId)).toMatchObject({
+      video: NO_VIDEO, audio: { total: 1 }, merge: { status: "merged", segmentCount: 1 }, export: { status: "saved", filename },
+    });
+  });
+
   it("DASH 网络失败后显式继续沿用原任务和已保存分片", async () => {
     const taskId = "dash-network-retry";
     let offline = true;
