@@ -1003,6 +1003,63 @@ describe("Offscreen 派发 ACK 与冷恢复", () => {
   });
 });
 
+describe("Offscreen 媒体请求拒绝", () => {
+  it.each([
+    ["hls", "manifest", 401],
+    ["hls", "init", 403],
+    ["dash", "manifest", 403],
+    ["dash", "init", 401],
+    ["live", "refresh", 401],
+    ["live", "segment", 403],
+  ] as const)("%s %s 的 HTTP %i 不重试或切换请求上下文", async (kind, stage, status) => {
+    const taskId = `${kind}-${stage}-denied`;
+    const sourceUrl = `${BASE}/denied.${kind === "dash" ? "mpd" : "m3u8"}`;
+    const starts = { hls: "OFFSCREEN_START_TASK", dash: "OFFSCREEN_START_DASH_TASK", live: "OFFSCREEN_START_LIVE" };
+    const read = { hls: lastHls, dash: lastDash, live: lastLive }[kind];
+    const playlist = `#EXTM3U\n#EXT-X-TARGETDURATION:4\n${stage === "init" ? '#EXT-X-MAP:URI="init.mp4"\n' : ""}#EXTINF:4,\nseg.ts\n`;
+    let manifestCalls = 0;
+    let deniedCalls = 0;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      const headers = new Headers(options?.headers);
+      expect(headers.has("Referer") || headers.has("Origin")).toBe(false);
+      const url = String(input);
+      if (url === sourceUrl) {
+        manifestCalls++;
+        if (stage !== "manifest" && (stage !== "refresh" || manifestCalls <= 2)) {
+          return new Response(kind === "dash" ? MINI_MPD : playlist);
+        }
+      } else if (kind === "dash" && !url.endsWith("/init.mp4")) {
+        // DASH may already have sent a sibling request by the time init is denied.
+        return new Response("segment");
+      }
+      deniedCalls++;
+      return new Response(null, { status });
+    });
+    expect(await send({ type: starts[kind], taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => read(taskId)?.status === "failed");
+    expect(read(taskId)).toMatchObject({ error: expect.stringContaining(`HTTP ${status}`), retries: 0 });
+    expect(deniedCalls).toBe(1);
+    if (stage === "manifest" || (kind === "hls" && stage === "init")) {
+      expect(fetch).toHaveBeenCalledTimes(stage === "manifest" ? 1 : 2);
+    }
+    expect(env.sent.filter(({ type }) => type === "ENSURE_MEDIA_REFERER" || type === "FETCH_MEDIA_VIA_PAGE")).toEqual([]);
+  });
+  it("直播刷新 HTTP 503 后重试，并在下一次 HTTP 403 停止", async () => {
+    const taskId = "live-refresh-transient";
+    const sourceUrl = `${BASE}/refresh.m3u8`;
+    const playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n";
+    const mock = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async () => new Response(playlist))
+      .mockImplementationOnce(async () => new Response(playlist))
+      .mockImplementationOnce(async () => new Response(null, { status: 503 }))
+      .mockImplementationOnce(async () => new Response(null, { status: 403 }));
+    expect(await send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => lastLive(taskId)?.status === "failed");
+    expect(lastLive(taskId)).toMatchObject({ error: expect.stringContaining("HTTP 403"), retries: 1 });
+    expect(mock.mock.calls.map(([url]) => url)).toEqual(Array(4).fill(sourceUrl));
+  });
+});
+
 describe("Offscreen 直播停止提交屏障", () => {
   const playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,\nlive-seg-0.ts\n#EXTINF:1,\nlive-seg-1.ts\n";
 
@@ -1454,6 +1511,24 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     );
     expect(ok).toHaveLength(1);
     expect(rejected).toHaveLength(1);
+  });
+
+  it("转封装超过用户输入预算后仍可从缓存保存原始 TS", async () => {
+    const taskId = "hls-budget-original-ts";
+    await seedHls(taskId);
+    await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`, (Math.floor(1024 * 1024 / 188) + 1) * 188)]);
+    const api = chrome as unknown as { storage?: unknown };
+    const previous = api.storage;
+    api.storage = { local: { get: async () => ({ tsExportBudgetMiB: { input: 1 } }) } };
+    try {
+      expect(await send({ type: "OFFSCREEN_MERGE_TASK", taskId, outputFormat: "mp4" }))
+        .toMatchObject({ ok: false, error: expect.stringContaining("累计 TS 输入字节上限") });
+      expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+      expect(await send({ type: "OFFSCREEN_SAVE_HLS_ORIGINAL_TS", taskId })).toMatchObject({ ok: true });
+      expect(await getTask(taskId)).toMatchObject({ outputFormat: "original", export: { status: "saved" } });
+    } finally {
+      api.storage = previous;
+    }
   });
 
   it.each(["hls", "live"] as const)("%s 只有转封装失败才允许显式保存原始 TS，且不会重复派发", async (kind) => {

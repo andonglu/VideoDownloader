@@ -53,7 +53,7 @@ if (mismatched.length) {
 }
 
 const permissions = Array.isArray(json.permissions) ? json.permissions : [];
-const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
+const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
 const missing = required.filter((item) => !permissions.includes(item));
 if (missing.length) {
   console.error(
@@ -62,6 +62,12 @@ if (missing.length) {
     "；当前权限：",
     JSON.stringify(permissions)
   );
+  process.exit(1);
+}
+
+const dnrPermissions = ["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"];
+if (dnrPermissions.some((item) => permissions.includes(item) || json.optional_permissions?.includes(item))) {
+  console.error("dist/manifest.json 不得声明 DNR 权限");
   process.exit(1);
 }
 

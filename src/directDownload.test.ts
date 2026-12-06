@@ -72,6 +72,7 @@ const env = vi.hoisted(() => {
       },
     },
     runtime: {
+      id: "test",
       sendMessage: vi.fn(async () => undefined),
       onMessage: {
         addListener: (listener: MessageListener) => {
@@ -138,7 +139,7 @@ function listener(): MessageListener {
   return env.listeners[0];
 }
 
-function send(message: unknown, sender: unknown = {}): Promise<unknown> {
+function send(message: unknown, sender: unknown = { id: "test", url: "chrome-extension://test/index.html" }): Promise<unknown> {
   return new Promise((resolve) => {
     const handled = listener()(message, sender, (response) =>
       resolve(response)

@@ -16,6 +16,7 @@ import {
   decryptCencFragment,
   type TrackEncryption,
 } from "./cencDecrypt";
+import { isMediaAccessDenied, mediaHttpStatus, MediaHttpError } from "./mediaRequest";
 
 /** 字节范围（含首含尾） */
 export interface DownloadByteRange {
@@ -110,6 +111,9 @@ export interface SegmentDownloadResult {
 
   /** 失败或中断原因 */
   error?: string;
+
+  /** 收到 HTTP 错误响应时的原始状态码 */
+  httpStatus?: number;
 
   /** 完成情况分类，便于续传时区分 */
   outcome: SegmentOutcome;
@@ -224,7 +228,7 @@ export async function fetchStrictByteRange(
     });
     const fail = (reason: string): never => {
       void response.body?.cancel().catch(() => {});
-      throw new Error(`DASH 字节范围 ${start}-${end}：HTTP ${response.status}，${reason}`);
+      throw new MediaHttpError(response.status, `DASH 字节范围 ${start}-${end}：HTTP ${response.status}，${reason}`);
     };
     if (response.status !== 206) fail("必须返回 206");
     const contentRange = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("Content-Range") ?? "");
@@ -248,7 +252,7 @@ export async function fetchStrictByteRange(
           received += value.byteLength;
           if (received > expected) {
             void reader.cancel().catch(() => {});
-            throw new Error(`DASH 字节范围 ${start}-${end}：HTTP 206，正文长度超出 ${expected}`);
+            throw new MediaHttpError(206, `DASH 字节范围 ${start}-${end}：HTTP 206，正文长度超出 ${expected}`);
           }
           parts.push(value);
         }
@@ -323,7 +327,7 @@ async function fetchSegmentBlob(
         void response.body.cancel().catch(() => {});
       }
 
-      throw new Error(`HTTP ${response.status}`);
+      throw new MediaHttpError(response.status);
     }
 
     let blob = await response.blob();
@@ -355,22 +359,31 @@ async function fetchSegmentBlob(
 }
 
 /**
- * 取 AES-128 密钥：同一下载批次内按 URI 复用请求；失败时不缓存，
- * 便于下一个分片重试时重新拉取。
+ * 取 AES-128 密钥：同一下载批次内按 URI 复用请求；临时失败后重新请求。
  */
 function loadAes128Key(
   uri: string,
   cache: Map<string, Promise<HlsKeyBytes>>,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  signal: AbortSignal
 ): Promise<HlsKeyBytes> {
   const cached = cache.get(uri);
 
   if (cached) return cached;
 
-  const pending = fetchAes128Key(uri, fetchImpl);
+  const pending = fetchAes128Key(uri, async (input, init) => {
+    const response = await fetchImpl(input, { ...init, signal });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new MediaHttpError(response.status, `密钥请求失败：HTTP ${response.status}`);
+    }
+    return response;
+  });
 
   cache.set(uri, pending);
-  pending.catch(() => cache.delete(uri));
+  pending.catch((error) => {
+    if (!isMediaAccessDenied(mediaHttpStatus(error))) cache.delete(uri);
+  });
 
   return pending;
 }
@@ -387,6 +400,7 @@ async function decodeSegmentBlob(
   blob: Blob,
   cache: Map<string, Promise<HlsKeyBytes>>,
   fetchImpl: typeof fetch,
+  signal: AbortSignal,
   cenc?: Map<number, TrackEncryption>
 ): Promise<Blob> {
   if (key.method === "AES-128") {
@@ -397,7 +411,8 @@ async function decodeSegmentBlob(
     const keyBytes = await loadAes128Key(
       key.uri,
       cache,
-      fetchImpl
+      fetchImpl,
+      signal
     );
 
     const plain = await decryptAes128(
@@ -423,7 +438,8 @@ async function decodeSegmentBlob(
     const keyBytes = await loadAes128Key(
       key.uri,
       cache,
-      fetchImpl
+      fetchImpl,
+      signal
     );
 
     const plain = await decryptCencFragment(
@@ -485,10 +501,12 @@ export async function downloadSegments(
     fetchImpl = fetch,
     onProgress,
     onSegment,
-    signal,
+    signal: externalSignal,
     previous,
     cenc,
   } = options;
+  const batch = new AbortController();
+  const signal = externalSignal ? AbortSignal.any([externalSignal, batch.signal]) : batch.signal;
 
   const specs: DownloadSegmentSpec[] = items.map((item) =>
     typeof item === "string" ? { uri: item } : item
@@ -589,12 +607,9 @@ export async function downloadSegments(
     const before = results[index];
 
     let lastError: unknown;
+    let attempt = 0;
 
-    for (
-      let attempt = 0;
-      attempt <= maxRetries;
-      attempt++
-    ) {
+    for (; attempt <= maxRetries; attempt++) {
       if (signal?.aborted) {
         markAborted(index, before);
         return;
@@ -615,6 +630,7 @@ export async function downloadSegments(
               raw,
               keyCache,
               fetchImpl,
+              signal,
               cenc
             )
           : raw;
@@ -639,18 +655,23 @@ export async function downloadSegments(
           return;
         }
 
-        if (attempt < maxRetries) {
-          await sleep(retryDelayMs * (attempt + 1), signal);
+        if (isMediaAccessDenied(mediaHttpStatus(error))) {
+          batch.abort(error);
+          break;
         }
+        if (attempt === maxRetries) break;
+        await sleep(retryDelayMs * (attempt + 1), signal);
       }
     }
 
+    const httpStatus = mediaHttpStatus(lastError);
     setResult(index, before, {
       uri: spec.uri,
       range: spec.range,
       ok: false,
       bytes: 0,
-      retries: before.retries + maxRetries,
+      retries: before.retries + attempt,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
       error:
         lastError instanceof Error
           ? lastError.message

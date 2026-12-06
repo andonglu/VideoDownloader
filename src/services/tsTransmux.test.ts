@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { childBoxes, parseBoxes, readU32 } from "./mp4Box";
-import { DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, DEFAULT_MAX_TOTAL_BYTES, transmuxTsToMp4 } from "./tsTransmux";
+import { DEFAULT_MAX_SEGMENT_BYTES, DEFAULT_MAX_SEGMENTS, DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES, tsExportBudget, transmuxTsToMp4 } from "./tsTransmux";
 
 const root = "e2e/media/samples";
 function fixture(subdir: string): Buffer<ArrayBuffer>[] {
@@ -111,12 +111,14 @@ describe("transmuxTsToMp4", () => {
     await expect(transmuxTsToMp4(blobs([badCounter]))).rejects.toThrow("连续计数异常");
   });
 
-  it("exposes raised default size caps without large fixtures", () => {
+  it("uses separate conservative defaults", () => {
     const MiB = 1024 * 1024;
-    expect(DEFAULT_MAX_SEGMENT_BYTES).toBe(128 * MiB);
-    expect(DEFAULT_MAX_TOTAL_BYTES).toBe(8 * 1024 * MiB);
+    expect(DEFAULT_MAX_SEGMENT_BYTES).toBe(64 * MiB);
+    expect(DEFAULT_MAX_INPUT_BYTES).toBe(512 * MiB);
+    expect(DEFAULT_MAX_OUTPUT_BYTES).toBe(1024 * MiB);
     expect(DEFAULT_MAX_SEGMENTS).toBe(10_000);
-    expect(DEFAULT_MAX_TOTAL_BYTES).toBeGreaterThan(256 * MiB);
+    expect(tsExportBudget(undefined)).toEqual({ maxSegmentBytes: 64 * MiB, maxInputBytes: 512 * MiB, maxOutputBytes: 1024 * MiB });
+    expect(tsExportBudget({ segment: 129, input: 2048, output: "2048" })).toEqual({ maxSegmentBytes: 64 * MiB, maxInputBytes: 2048 * MiB, maxOutputBytes: 1024 * MiB });
   });
 
   it.skipIf(!hasSamples)("accepts discontinuity_indicator with a continuity-counter jump", async () => {
@@ -191,7 +193,8 @@ describe("transmuxTsToMp4", () => {
     }
     await expect(transmuxTsToMp4(oversized(), { maxSegmentBytes: segment.length - 1 })).rejects.toThrow("输入字节上限");
     expect(closed).toBe(true);
-    await expect(transmuxTsToMp4(blobs(fixture("s1-ts")), { maxTotalBytes: segment.length - 1 })).rejects.toThrow("输入字节上限");
+    await expect(transmuxTsToMp4(blobs([segment, segment]), { maxInputBytes: segment.length })).rejects.toThrow("累计 TS 输入字节上限");
+    await expect(transmuxTsToMp4(blobs([segment]), { maxOutputBytes: 1 })).rejects.toThrow("MP4 输出字节上限");
     await expect(transmuxTsToMp4(blobs(fixture("s1-ts")), { maxSegments: 1 })).rejects.toThrow("数量上限");
     await expect(transmuxTsToMp4(blobs([]), { maxSegments: 0 })).rejects.toBeInstanceOf(RangeError);
   });

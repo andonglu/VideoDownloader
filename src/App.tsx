@@ -66,6 +66,52 @@ import {
   type UnifiedDownloadTask,
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
+import { normalizeTsExportBudget, TS_EXPORT_BUDGET_KEY, TS_EXPORT_MAX_MIB } from "./services/tsTransmux";
+
+const TS_BUDGET_FIELDS = [
+  ["segment", "单个 TS 分片"], ["input", "累计 TS 输入"], ["output", "累计 MP4 输出"],
+] as const;
+
+function TsExportSettings() {
+  const [budget, setBudget] = useState<ReturnType<typeof normalizeTsExportBudget> | null>(null);
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    void chrome.storage.local.get(TS_EXPORT_BUDGET_KEY).then(
+      (saved) => setBudget(normalizeTsExportBudget(saved[TS_EXPORT_BUDGET_KEY])),
+      () => setMessage("无法读取转封装设置。")
+    );
+  }, []);
+
+  return (
+    <details>
+      <summary>高级：TS 转封装预算</summary>
+      <p>单位 MiB，仅在下一次转封装时生效，不是内存占用上限。</p>
+      {budget && <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        const form = new FormData(event.currentTarget);
+        const value = Object.fromEntries(TS_BUDGET_FIELDS.map(([key]) => [key, Number(form.get(key))]));
+        setSaving(true);
+        setMessage("");
+        try {
+          await chrome.storage.local.set({ [TS_EXPORT_BUDGET_KEY]: normalizeTsExportBudget(value) });
+          setMessage("已保存转封装预算。");
+        } catch {
+          setMessage("无法保存转封装预算。");
+        } finally {
+          setSaving(false);
+        }
+      }}>
+        {TS_BUDGET_FIELDS.map(([key, label]) => <div key={key}><label>{label}{" "}
+          <input name={key} type="number" defaultValue={budget[key]} min={1} max={TS_EXPORT_MAX_MIB[key]} step={1} required />
+        </label></div>)}
+        <button type="submit" disabled={saving}>保存预算</button>
+      </form>}
+      {message && <p role="status">{message}</p>}
+    </details>
+  );
+}
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.3.0";
 const APP_GIT_SHA = typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "";
@@ -96,6 +142,8 @@ export default function App() {
   const [pageUrl, setPageUrl] = useState("");
   const editPage = useRef<{ tabId: number; pageUrl: string; documentId?: string } | null>(null);
   const [filenameDrafts, setFilenameDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const mediaRefresh = useRef(0);
+  const mediaUpdate = useRef(0);
   const [status, setStatus] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] =
     useState<string | null>(null);
@@ -207,8 +255,7 @@ export default function App() {
 
   const updateEditPage = useCallback((tabId: number, pageUrl: string, documentId?: string) => {
     const previous = editPage.current;
-    if (previous?.tabId === tabId && previous.pageUrl === pageUrl &&
-        (documentId === undefined || previous.documentId === documentId)) {
+    if (previous?.tabId === tabId && previous.pageUrl === pageUrl && previous.documentId === documentId) {
       return;
     }
     editPage.current = { tabId, pageUrl, documentId };
@@ -229,12 +276,10 @@ export default function App() {
       const list = [...response.videos].sort(
         (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]
       );
-
-      const previous = editPage.current;
-      const url = response.pageUrl || (previous?.tabId === tabId ? previous.pageUrl : "");
+      const url = response.pageUrl || editPage.current?.pageUrl || "";
       updateEditPage(tabId, url, response.documentId);
       setVideos(list);
-      setPageUrl(response.pageUrl);
+      setPageUrl(url);
       setStatus(null);
     },
     [updateEditPage]
@@ -451,6 +496,8 @@ export default function App() {
   );
 
   const refresh = useCallback(async () => {
+    const request = ++mediaRefresh.current;
+    let update = mediaUpdate.current;
     setStatus(null);
 
     // 全局任务列表与当前标签页无关，始终刷新
@@ -462,16 +509,23 @@ export default function App() {
         currentWindow: true,
       });
 
+      if (request !== mediaRefresh.current) return;
       if (!tab?.id) {
         setStatus("找不到当前标签页");
         return;
       }
 
-      // 页面切换时清理旧数据
-      if (currentTabId !== tab.id) {
+      const previous = editPage.current;
+      const url = tab.url || (previous?.tabId === tab.id ? previous.pageUrl : "");
+      if (previous?.tabId !== tab.id || previous.pageUrl !== url) {
+        updateEditPage(tab.id, url);
+        setVideos([]);
+      }
+
+      // 标签页切换时清理旧数据
+      if (previous?.tabId !== tab.id) {
         sizeRequested.current.clear();
         dashRequested.current.clear();
-        setVideos([]);
         setHlsResults(new Map());
         setDashResults(new Map());
         setSelectedVariants(new Map());
@@ -480,17 +534,18 @@ export default function App() {
         setCurrentTabId(tab.id);
       }
 
-      const previousEditPage = editPage.current;
-      updateEditPage(tab.id, tab.url || (previousEditPage?.tabId === tab.id ? previousEditPage.pageUrl : ""));
-      setPageUrl(tab.url ?? "");
+      setPageUrl(url);
 
+      update = mediaUpdate.current;
       const { response } = await chrome.runtime.sendMessage({
         type: "GET_TAB_MEDIA",
         tabId: tab.id,
       }) as { response: VideoQueryResponse | null };
 
+      if (request !== mediaRefresh.current) return;
       if (response?.type === "VIDEOS_FOUND") {
-        applyResponse(tab.id, response);
+        // 查询期间若已收到实时推送，不用较早的快照覆盖页面身份。
+        if (update === mediaUpdate.current) applyResponse(tab.id, response);
 
         // 获取当前 Tab 已缓存的 HLS 解析结果
         const hlsResponse = await chrome.runtime.sendMessage({
@@ -550,11 +605,12 @@ export default function App() {
         if (Array.isArray(liveResponse?.tasks)) {
           applyLiveTasks(liveResponse.tasks);
         }
-      } else {
+      } else if (update === mediaUpdate.current) {
         setVideos([]);
         setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
       }
     } catch {
+      if (request !== mediaRefresh.current || update !== mediaUpdate.current) return;
       setVideos([]);
       setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
     }
@@ -567,7 +623,6 @@ export default function App() {
     applyTasks,
     applyLiveTasks,
     refreshGlobalTasks,
-    currentTabId,
   ]);
 
   // 初始化
@@ -584,10 +639,11 @@ export default function App() {
         return;
       }
 
-      if (message.tabId !== currentTabId) {
+      if (message.tabId !== editPage.current?.tabId) {
         return;
       }
 
+      mediaUpdate.current++;
       applyResponse(message.tabId, message.response);
     };
 
@@ -596,7 +652,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [currentTabId, applyResponse]);
+  }, [applyResponse]);
 
   // 监听 Background 推送的 HLS 解析结果
   useEffect(() => {
@@ -1189,6 +1245,7 @@ export default function App() {
         </button>
       </div>
       {networkError && <p className="status" role="status">{networkError}</p>}
+      <TsExportSettings />
 
       {status && (
         <p className="status">{status}</p>

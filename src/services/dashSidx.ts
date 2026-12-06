@@ -1,5 +1,6 @@
 import type { DashByteRange } from "../types/dash";
 import { fetchStrictByteRange } from "./hlsDownloader";
+import { isTransientMediaHttpStatus, mediaHttpStatus } from "./mediaRequest";
 import type { DashTrackPlan } from "./dashPlan";
 
 const MAX_INDEX_BYTES = 1024 * 1024;
@@ -95,7 +96,8 @@ export function parseDashSidx(
 export async function expandDashTrack(
   track: DashTrackPlan,
   signal: AbortSignal,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  retryDelayMs = 800
 ): Promise<DashTrackPlan> {
   signal.throwIfAborted();
   const base = track.segmentBase;
@@ -107,10 +109,30 @@ export async function expandDashTrack(
       indexRange.end - indexRange.start + 1 > MAX_INDEX_BYTES) {
     invalid("初始化段或索引范围不符、重叠或过大");
   }
-  const { blob, identity } = await fetchStrictByteRange(uri, indexRange, {
-    signal,
-    fetchImpl,
-  });
+  let index: Awaited<ReturnType<typeof fetchStrictByteRange>>;
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      index = await fetchStrictByteRange(uri, indexRange, { signal, fetchImpl });
+      break;
+    } catch (error) {
+      signal.throwIfAborted();
+      const status = mediaHttpStatus(error);
+      const transient = status !== undefined ? isTransientMediaHttpStatus(status) :
+        error instanceof TypeError || (error instanceof DOMException && error.name === "AbortError");
+      if (!transient || attempt >= 3) throw error;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, retryDelayMs * (attempt + 1));
+        signal.addEventListener("abort", done, { once: true });
+      });
+    }
+  }
+  const { blob, identity } = index;
   const bytes = await blob.arrayBuffer();
   signal.throwIfAborted();
   const { ranges, totalDuration } = parseDashSidx(bytes, indexRange, initializationRange, identity.totalLength);

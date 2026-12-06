@@ -191,13 +191,15 @@ function listener(): MessageListener {
   return env.listeners[0];
 }
 
+const popupSender = { id: "test", url: env.chromeMock.runtime.getURL("index.html") };
+const offscreenSender = { id: "test", url: env.chromeMock.runtime.getURL("offscreen.html") };
+
 /** 向 Background 发送消息并等待其 sendResponse */
 async function send(message: unknown): Promise<unknown> {
-  const progress = ["HLS_DOWNLOAD_UPDATED", "DASH_DOWNLOAD_UPDATED", "LIVE_RECORDING_UPDATED"].includes((message as { type?: string }).type ?? "");
-  const sender = progress ? {
-    url: env.chromeMock.runtime.getURL("offscreen.html"),
-    documentId: "fixture-offscreen",
-  } : {};
+  const type = (message as { type?: string }).type ?? "";
+  const progress = ["HLS_DOWNLOAD_UPDATED", "DASH_DOWNLOAD_UPDATED", "LIVE_RECORDING_UPDATED"].includes(type);
+  const sender = progress ? { ...offscreenSender, documentId: "fixture-offscreen" }
+    : ["EXPORT_MERGED_BLOB", "RECONCILE_MERGED_EXPORT"].includes(type) ? offscreenSender : popupSender;
   if (progress) env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
   const response = await new Promise((resolve) => {
     const handled = listener()(message, sender, (response) =>
@@ -277,7 +279,7 @@ describe("后台媒体聚合", () => {
     return { promise, resolve };
   }
 
-  function dispatch(message: unknown, sender: unknown = {}) {
+  function dispatch(message: unknown, sender: unknown = popupSender) {
     return new Promise<unknown>((resolve) => {
       if (!listener()(message, sender, resolve)) resolve(undefined);
     });
@@ -285,7 +287,7 @@ describe("后台媒体聚合", () => {
 
   function push(f: typeof main, response: VideoQueryResponse, senderOverride: object = {}) {
     return dispatch({ type: "VIDEOS_UPDATED", response, tabId: 999, frameId: 0 }, {
-      tab: { id: tabId }, frameId: f.frameId, documentId: f.documentId, documentLifecycle: "active", ...senderOverride,
+      id: "test", tab: { id: tabId }, frameId: f.frameId, documentId: f.documentId, documentLifecycle: "active", ...senderOverride,
     });
   }
 
@@ -440,6 +442,108 @@ describe("后台媒体聚合", () => {
     expect((await query()).response?.videos.map(({ url }) => url)).toEqual([signed]);
   });
 
+  it("拒绝非弹窗探测及旧代拉消息，保留标签页中打开的弹窗入口", async () => {
+    const fetcher = vi.fn(async () => new Response(null, { headers: { "Content-Length": "12" } }));
+    vi.stubGlobal("fetch", fetcher);
+    const probe = { type: "GET_VIDEO_SIZE", tabId, url: signed };
+    const pageSender = { id: "test", url: mainUrl, tab: { id: tabId } };
+    for (const sender of [{}, pageSender, offscreenSender, { ...popupSender, id: "other" }]) {
+      expect(await dispatch(probe, sender)).toBeUndefined();
+      expect(await dispatch({ ...probe, type: "GET_HLS_PLAYLIST" }, sender)).toBeUndefined();
+    }
+    for (const type of ["ENSURE_MEDIA_REFERER", "FETCH_MEDIA_VIA_PAGE"]) {
+      expect(await dispatch({ ...probe, type, urls: [signed], kind: "text" }, offscreenSender)).toBeUndefined();
+    }
+    expect(await dispatch({ type: "EXPORT_MERGED_BLOB", url: "blob:chrome-extension://test/export", filename: "video.mp4" }, popupSender)).toBeUndefined();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(env.sendToDocument).not.toHaveBeenCalled();
+    expect(await dispatch(probe, { ...popupSender, tab: { id: 1000 } })).toMatchObject({ ok: true, sizeBytes: 12 });
+  });
+
+  it("同页并发复用大小探测，不共享同 CDN 的跨标签页结果", async () => {
+    const otherTab = 902;
+    env.frames.set(otherTab, [frame(0, "other-top", "https://other.test/watch?private=1")]);
+    const head = deferred<Response>();
+    const fetcher = vi.fn()
+      .mockReturnValueOnce(head.promise)
+      .mockResolvedValueOnce(new Response(null, { headers: { "Content-Length": "22" } }));
+    vi.stubGlobal("fetch", fetcher);
+    const probe = { type: "GET_VIDEO_SIZE", tabId, url: signed };
+    const first = dispatch(probe);
+    const duplicate = dispatch({ ...probe, url: `${signed}#t=2` });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    expect(await dispatch({ ...probe, tabId: otherTab })).toMatchObject({ ok: true, sizeBytes: 22 });
+    head.resolve(new Response(null, { headers: { "Content-Length": "11" } }));
+    for (const result of await Promise.all([first, duplicate, dispatch(probe)])) {
+      expect(result).toMatchObject({ ok: true, sizeBytes: 11 });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetcher.mock.calls) {
+      expect(url).toBe(signed);
+      expect(init).toMatchObject({ method: "HEAD" });
+      expect(init).not.toHaveProperty("headers");
+      expect(init).not.toHaveProperty("referrer");
+    }
+    env.tabRemoved[0](otherTab);
+  });
+
+  it.each(["导航", "关闭", "替换"])("大小探测中%s后不发 Range，也不复用旧结果", async (change) => {
+    const head = deferred<Response>();
+    const fetcher = vi.fn().mockReturnValueOnce(head.promise)
+      .mockResolvedValueOnce(new Response(null, { headers: { "Content-Length": "25" } }));
+    vi.stubGlobal("fetch", fetcher);
+    await push(child, report(child, [video(signed)]));
+    const probe = { type: "GET_VIDEO_SIZE", tabId, url: signed };
+    const pending = dispatch(probe);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    const replacement = frame(0, "new-top", mainUrl);
+    if (change === "导航") nav(replacement);
+    else if (change === "关闭") env.tabRemoved[0](tabId);
+    else env.tabReplaced[0](902, tabId);
+    env.frames.set(tabId, [replacement]);
+    head.resolve(new Response(null, { status: 405 }));
+    expect(await pending).toMatchObject({ ok: false, error: "资源所属页面已变更" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(await dispatch(probe)).toMatchObject({ ok: true, sizeBytes: 25 });
+  });
+
+  it.each([401, 403])("探测和清单保留 HTTP %i，不再发起代拉或额外请求", async (httpStatus) => {
+    const fetcher = vi.fn(async () => new Response(null, { status: httpStatus, headers: { "Content-Length": "99" } }));
+    vi.stubGlobal("fetch", fetcher);
+    expect(await dispatch({ type: "GET_VIDEO_SIZE", tabId, url: signed })).toMatchObject({ ok: false, httpStatus, sizeStatus: "unknown" });
+    for (const type of ["GET_HLS_PLAYLIST", "GET_DASH_MANIFEST"]) {
+      expect(await dispatch({ type, tabId, url: signed })).toMatchObject({ ok: false, result: { httpStatus } });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(env.sendToDocument).not.toHaveBeenCalled();
+  });
+
+  it("HEAD 临时失败仍可发 Range，Range 403 不采纳错误页大小", async () => {
+    const fetcher = vi.fn().mockRejectedValueOnce(new TypeError("network unavailable"))
+      .mockResolvedValueOnce(new Response(null, { status: 206, headers: { "Content-Range": "bytes 0-0/31" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 405 }))
+      .mockResolvedValueOnce(new Response(null, { status: 403, headers: { "Content-Length": "99" } }));
+    vi.stubGlobal("fetch", fetcher);
+    const probe = { type: "GET_VIDEO_SIZE", tabId, url: signed };
+    expect(await dispatch(probe)).toMatchObject({ ok: true, sizeBytes: 31 });
+    expect(await dispatch({ ...probe, url: `${signed}&v=2` })).toMatchObject({ ok: false, httpStatus: 403 });
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: "GET", headers: { Range: "bytes=0-0" } });
+    expect(env.sendToDocument).not.toHaveBeenCalled();
+  });
+
+  it("同标签页的两个活动文档不共享同 URL 的 HLS 清单", async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetcher);
+    const message = { type: "HLS_DETECTED", url: `${BASE}/shared.m3u8?sig=1` };
+    const sender = (doc: typeof main) => ({ id: "test", tab: { id: tabId }, ...doc });
+    expect(await dispatch(message, sender(main))).toMatchObject({ result: { httpStatus: 403 } });
+    expect(await dispatch(message, sender(child))).toMatchObject({ result: { httpStatus: 404 } });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["hls", "dash"] as const)("iframe 移除后不回填迟到的 %s，也不复用旧请求", async (kind) => {
     const response = deferred<Response>();
     const started = deferred<void>();
@@ -450,7 +554,7 @@ describe("后台媒体聚合", () => {
     vi.stubGlobal("fetch", fetcher);
     const url = kind === "hls" ? `${BASE}/media.m3u8?sig=1` : `${BASE}/media.mpd?sig=1`;
     const message = { type: kind === "hls" ? "HLS_DETECTED" : "GET_DASH_MANIFEST", tabId, url };
-    const sender = kind === "hls" ? { tab: { id: tabId }, ...identity, documentLifecycle: "active" } : {};
+    const sender = kind === "hls" ? { id: "test", tab: { id: tabId }, ...identity, documentLifecycle: "active" } : popupSender;
     const pending = dispatch(message, sender);
     await started.promise;
     env.frames.set(tabId, [main]);
@@ -1171,7 +1275,7 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
           updatedAt: Date.now(),
         },
       },
-      { url: env.chromeMock.runtime.getURL("offscreen.html"), documentId: "fixture-offscreen" },
+      { ...offscreenSender, documentId: "fixture-offscreen" },
       () => {}
     );
 
@@ -1308,7 +1412,7 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
           updatedAt: Date.now(),
         },
       },
-      { url: env.chromeMock.runtime.getURL("offscreen.html"), documentId: "fixture-offscreen" },
+      { ...offscreenSender, documentId: "fixture-offscreen" },
       () => {}
     );
 

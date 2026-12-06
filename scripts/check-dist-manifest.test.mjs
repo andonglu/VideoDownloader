@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const script = fileURLToPath(new URL("./check-dist-manifest.mjs", import.meta.url));
 const version = "0.3.0";
-const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
+const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
 
 function fixture() {
   return {
@@ -100,5 +100,16 @@ describe("check-dist-manifest CLI", () => {
     const result = run(data);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("dist/manifest.json 缺少权限： storage");
+  });
+
+  it.each([
+    ["permissions", "declarativeNetRequest"],
+    ["optional_permissions", "declarativeNetRequestWithHostAccess"],
+  ])("拒绝 %s 中的 %s", (field, permission) => {
+    const data = fixture();
+    data.dist[field] = [...data.dist[field], permission];
+    const result = run(data);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("dist/manifest.json 不得声明 DNR 权限");
   });
 });

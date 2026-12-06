@@ -25,18 +25,35 @@ type Muxer = {
   on(event: "data", listener: (segment: SegmentEvent) => void): void;
 };
 
-/** 单个 TS 分片默认上限：128 MiB。 */
-export const DEFAULT_MAX_SEGMENT_BYTES = 128 * MiB;
-/** 累计 TS 输入与累计 MP4 输出各自的默认上限：8 GiB。 */
-export const DEFAULT_MAX_TOTAL_BYTES = 8 * 1024 * MiB;
-/** 默认最多接受的分片数。 */
+export const TS_EXPORT_BUDGET_KEY = "tsExportBudgetMiB";
+export const TS_EXPORT_MAX_MIB = { segment: 128, input: 2048, output: 2048 } as const;
+export const TS_EXPORT_DEFAULT_MIB = { segment: 64, input: 512, output: 1024 } as const;
+
+export const DEFAULT_MAX_SEGMENT_BYTES = TS_EXPORT_DEFAULT_MIB.segment * MiB;
+export const DEFAULT_MAX_INPUT_BYTES = TS_EXPORT_DEFAULT_MIB.input * MiB;
+export const DEFAULT_MAX_OUTPUT_BYTES = TS_EXPORT_DEFAULT_MIB.output * MiB;
 export const DEFAULT_MAX_SEGMENTS = 10_000;
 
+export function normalizeTsExportBudget(value: unknown) {
+  const saved = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const read = (key: keyof typeof TS_EXPORT_MAX_MIB) => {
+    const n = saved[key];
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= TS_EXPORT_MAX_MIB[key]
+      ? n : TS_EXPORT_DEFAULT_MIB[key];
+  };
+  return { segment: read("segment"), input: read("input"), output: read("output") };
+}
+
+export function tsExportBudget(value: unknown): TsTransmuxOptions {
+  const { segment, input, output } = normalizeTsExportBudget(value);
+  return { maxSegmentBytes: segment * MiB, maxInputBytes: input * MiB, maxOutputBytes: output * MiB };
+}
+
 export interface TsTransmuxOptions {
-  /** 单个 TS 分片的最大字节数，默认 128 MiB。 */
   maxSegmentBytes?: number;
-  /** 累计 TS 输入与累计 MP4 输出分别受此上限约束，默认 8 GiB。不是堆内存上限。 */
-  maxTotalBytes?: number;
+  /** 输入和输出预算不是浏览器的内存上限。 */
+  maxInputBytes?: number;
+  maxOutputBytes?: number;
   /** 最多接受的分片数，默认 10,000。 */
   maxSegments?: number;
   signal?: AbortSignal;
@@ -220,7 +237,8 @@ function validateFragment(
  */
 export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: TsTransmuxOptions = {}): Promise<Blob> {
   const maxSegment = limit(options.maxSegmentBytes, DEFAULT_MAX_SEGMENT_BYTES, "maxSegmentBytes");
-  const maxTotal = limit(options.maxTotalBytes, DEFAULT_MAX_TOTAL_BYTES, "maxTotalBytes");
+  const maxInput = limit(options.maxInputBytes, DEFAULT_MAX_INPUT_BYTES, "maxInputBytes");
+  const maxOutput = limit(options.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES, "maxOutputBytes");
   const maxSegments = limit(options.maxSegments, DEFAULT_MAX_SEGMENTS, "maxSegments");
   const { signal } = options;
   signal?.throwIfAborted();
@@ -304,7 +322,8 @@ export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: Ts
       signal?.throwIfAborted();
       requireMedia(index <= maxSegments, "超过 TS 分片数量上限");
       requireMedia(blob instanceof Blob && blob.size > 0 && blob.size % TS_PACKET_SIZE === 0, "需要非空且整包对齐的 TS Blob");
-      requireMedia(blob.size <= maxSegment && blob.size <= maxTotal - inputBytes, "超过 TS 输入字节上限");
+      requireMedia(blob.size <= maxSegment, "超过单个 TS 分片的输入字节上限");
+      requireMedia(blob.size <= maxInput - inputBytes, "超过累计 TS 输入字节上限");
       inputBytes += blob.size;
       const bytes = new Uint8Array(await blob.arrayBuffer());
       signal?.throwIfAborted();
@@ -332,7 +351,7 @@ export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: Ts
       }
       requireMedia(!init || equalBytes(init, fragment.initSegment), "MP4 初始化段发生变化");
       const newBytes = fragment.data.length + (init ? 0 : fragment.initSegment.length);
-      requireMedia(newBytes <= maxTotal - outputBytes, "超过 MP4 输出字节上限");
+      requireMedia(newBytes <= maxOutput - outputBytes, "超过 MP4 输出字节上限");
       outputBytes += newBytes;
       if (!init) {
         init = fragment.initSegment;

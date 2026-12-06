@@ -41,6 +41,7 @@ const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const chromeMock = {
     runtime: {
+      id: "test",
       sendMessage: vi.fn(async (_message: OffscreenMessage): Promise<unknown> => undefined),
       onMessage: {
         addListener: (listener: MessageListener) => {
@@ -88,9 +89,9 @@ function listener(): MessageListener {
   return env.listeners[0];
 }
 
-function send(message: unknown, sender: Partial<chrome.runtime.MessageSender> = {}): Promise<unknown> {
+function send(message: unknown, sender: Partial<chrome.runtime.MessageSender> = { url: env.chromeMock.runtime.getURL("index.html") }): Promise<unknown> {
   return new Promise((resolve) => {
-    const handled = listener()(message, sender, (response) => resolve(response));
+    const handled = listener()(message, { id: env.chromeMock.runtime.id, ...sender }, (response) => resolve(response));
     if (!handled) resolve(undefined);
   });
 }

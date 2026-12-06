@@ -1,9 +1,25 @@
-/**
- * 媒体请求路径的共享常量与纯函数。
- *
- * 统一约定：先按目标主机安装 Referer/Origin 会话规则，再发起带 Cookie 的
- * 扩展侧 fetch；若仍 401/403，再回退到顶层页面上下文代拉。
- */
+/** 携带原始 HTTP 状态，供各层独立判断是否重试。 */
+export class MediaHttpError extends Error {
+  constructor(public readonly httpStatus: number, message = `HTTP ${httpStatus}`) {
+    super(message);
+    this.name = "MediaHttpError";
+  }
+}
+
+export function mediaHttpStatus(error: unknown): number | undefined {
+  return error instanceof MediaHttpError ? error.httpStatus : undefined;
+}
+
+export function isMediaAccessDenied(status: number | undefined): boolean {
+  return status === 401 || status === 403;
+}
+
+export function isTransientMediaHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
+}
+
+// 以下页面代拉工具由后台/内容脚本维护，Offscreen 不使用。
+
 
 /** 清单 / 文本类页面代拉上限（与 content FETCH_TEXT 一致） */
 export const PAGE_TEXT_MAX_BYTES = 2 * 1024 * 1024;

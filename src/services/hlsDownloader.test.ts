@@ -62,6 +62,29 @@ describe("HLS 分片下载引擎", () => {
     expect(results[0].retries).toBe(2);
   });
 
+  it.each([401, 403])("密钥 HTTP %i 终止当前批次，不重复请求密钥或调度后续分片", async (status) => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      calls.push(String(input));
+      return input === "key" ? new Response(null, { status }) : okResponse(16);
+    };
+    const [first, second] = await downloadSegments([
+      { uri: "first", key: { method: "AES-128", uri: "key", iv: "0" } }, "second",
+    ], { fetchImpl, concurrency: 1, retryDelayMs: 0 });
+    expect(first).toMatchObject({ outcome: "failed", httpStatus: status, retries: 0 });
+    expect(second.outcome).toBe("pending");
+    expect(calls).toEqual(["first", "key"]);
+  });
+
+  it("临时 HTTP 503 可以重试，随后的 HTTP 403 保留状态与实际重试次数", async () => {
+    const statuses = [503, 403, 200];
+    const [result] = await downloadSegments(["seg"], {
+      fetchImpl: async () => new Response(null, { status: statuses.shift() }), retryDelayMs: 0,
+    });
+    expect(result).toMatchObject({ outcome: "failed", httpStatus: 403, retries: 1 });
+    expect(statuses).toEqual([200]);
+  });
+
   it("超过重试上限后标记失败", async () => {
     const fetchImpl = (async () => {
       throw new Error("network down");

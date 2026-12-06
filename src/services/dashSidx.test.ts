@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseDashSidx } from "./dashSidx";
+import { expandDashTrack, parseDashSidx } from "./dashSidx";
+import type { DashTrackPlan } from "./dashPlan";
 import { downloadSegments, fetchStrictByteRange } from "./hlsDownloader";
 
 function fixture(version: 0 | 1, firstOffset = 0n) {
@@ -95,6 +96,39 @@ describe("SegmentBase 严格 Range", () => {
     }));
     await expect(fetchStrictByteRange(uri, range, { fetchImpl })).rejects.toThrow(/正文长度超出/);
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  const bytes = fixture(0).bytes;
+  const index = indexRange(bytes);
+  const track: DashTrackPlan = {
+    kind: "video", representationId: "video", segments: [], totalDuration: 0,
+    segmentBase: { uri, indexRange: index, initializationRange: init },
+  };
+
+  it.each([401, 403])("索引 HTTP %i 保留状态且只请求一次", async (status) => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status }));
+    await expect(expandDashTrack(track, new AbortController().signal, fetchImpl, 0))
+      .rejects.toMatchObject({ httpStatus: status });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("索引临时 HTTP 503 后按原 Range 重试并解析", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(bytes, {
+        status: 206, headers: { "Content-Range": `bytes ${index.start}-${index.end}/500` },
+      }));
+    const parsed = await expandDashTrack(track, new AbortController().signal, fetchImpl, 0);
+    expect(parsed.segments).toHaveLength(2);
+    expect(fetchImpl.mock.calls.map(([, options]) => new Headers(options?.headers).get("Range")))
+      .toEqual([`bytes=${index.start}-${index.end}`, `bytes=${index.start}-${index.end}`]);
+  });
+
+  it.each([401, 403])("严格 Range 媒体段 HTTP %i 不重试", async (status) => {
+    const fetchImpl = vi.fn(async () => response(status));
+    const [result] = await downloadSegments([{ uri, range, strictRange: identity }], { fetchImpl, retryDelayMs: 0 });
+    expect(result).toMatchObject({ outcome: "failed", httpStatus: status, retries: 0 });
+    expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
   it("发送 Range 及 If-Match；索引只记录强 ETag", async () => {
