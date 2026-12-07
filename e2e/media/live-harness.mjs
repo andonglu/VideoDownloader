@@ -765,6 +765,7 @@ export async function runLiveRecording({
     const launched = await launchExtension({
       dist: DIST,
       browsersPath: path.join(ROOT, ".pw-browsers"),
+      channel: process.env.VD_BROWSER_CHANNEL || undefined,
       userDataDir,
       downloadsPath,
     });

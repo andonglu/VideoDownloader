@@ -12,6 +12,8 @@ const channel = process.argv[2] ?? "chrome";
 const root = await mkdtemp(join(tmpdir(), "vd-dnr-transition-"));
 const ext = join(root, "extension");
 const transition = join(root, "transition");
+const dist = join(root, "formal");
+const repo = fileURLToPath(new URL("../", import.meta.url));
 const manifestFile = join(ext, "manifest.json");
 const check = "<!doctype html><title>DNR migration test</title>";
 const seen = new Map();
@@ -29,7 +31,10 @@ try {
   await mkdir(ext);
   await writeFile(manifestFile, JSON.stringify(old));
   await writeFile(join(ext, "check.html"), check);
-  execFileSync(process.execPath, [fileURLToPath(new URL("../scripts/build-dnr-transition.mjs", import.meta.url)), transition, "0.3.0.1"]);
+  execFileSync(process.execPath, [join(repo, "scripts/build-dnr-transition.mjs"), transition, "0.3.0.1"], { stdio: "inherit" });
+  execFileSync(process.execPath, [join(repo, "node_modules/vite/bin/vite.js"), "build", "--outDir", dist], {
+    cwd: repo, stdio: "inherit",
+  });
   context = await chromium.launchPersistentContext(join(root, "profile"), {
     channel, headless: false, timeout: 15000, ignoreDefaultArgs: ["--disable-extensions"],
     args: ["--enable-unsafe-extension-debugging"],
@@ -90,7 +95,8 @@ try {
       do {
         try {
           await next.goto(`${extension}/check.html`, { timeout: 2000 });
-          if (await next.evaluate(() => globalThis.chrome?.runtime?.getManifest()?.version) === version) return next;
+          if (await next.evaluate(({ id, version }) => globalThis.chrome?.runtime?.id === id &&
+              chrome.runtime.getManifest().version === version, { id, version })) return next;
         } catch { /* reload may be between unload and registration */ }
       } while (Date.now() < deadline);
       throw new Error(`${product}: 未确认同 ID 重载到 ${version}`);
@@ -105,6 +111,21 @@ try {
   const rules = (tab) => tab.evaluate(async () => (await chrome.declarativeNetRequest.getSessionRules()).map(({ id }) => id).sort());
   assert.deepEqual(await rules(middle), [seeds.id, seeds.controlId].sort());
   assert.deepEqual(await probe("before-delete"), baseline, "过渡包不得恢复改头能力");
+  const failingCleanup = await context.newPage();
+  await failingCleanup.addInitScript(() => {
+    chrome.declarativeNetRequest.updateSessionRules = async () => {
+      document.documentElement.dataset.removeAttempted = "true";
+      throw new Error("E2E removal failure");
+    };
+  });
+  await failingCleanup.goto(`${extension}/cleanup.html`);
+  const errorStatus = failingCleanup.locator('#status[data-result="error"]');
+  await errorStatus.waitFor({ timeout: 5000 });
+  assert.equal(await failingCleanup.locator("html").getAttribute("data-remove-attempted"), "true");
+  assert.match(await errorStatus.innerText(), /未能确认旧规则已清理。请勿升级到正式版本；重新打开本窗口重试。/);
+  assert.deepEqual(await rules(middle), [seeds.id, seeds.controlId].sort());
+  await failingCleanup.close();
+
   const cleanup = await context.newPage();
   await cleanup.goto(`${extension}/cleanup.html`);
   await cleanup.locator('#status[data-result="ok"]').waitFor({ timeout: 5000 });
@@ -115,7 +136,6 @@ try {
   assert.match(await cleanup.locator("#status").innerText(), /删除 0 条/);
   await cleanup.close();
 
-  const dist = fileURLToPath(new URL("../dist/", import.meta.url));
   const formal = JSON.parse(await readFile(join(dist, "manifest.json"), "utf8"));
   assert.ok(![...(formal.permissions ?? []), ...(formal.optional_permissions ?? [])].some((p) => p.startsWith("declarativeNetRequest")));
   await cp(dist, ext, { recursive: true });
@@ -126,7 +146,7 @@ try {
   const final = await restartExtension(middle, "0.3.1");
   assert.equal(await final.evaluate(() => typeof chrome.declarativeNetRequest), "undefined");
   assert.deepEqual(await probe("formal"), baseline);
-  console.log(`${product}: 同 ID 热重载；过渡前请求头已恢复基线；只删除旧规则 ${seeds.id}，保留 ${seeds.controlId}；正式包无 DNR。`);
+  console.log(`${product}: 同 ID 热重载；过渡包不改请求头；清理失败提示勿升级；重试只删除旧规则 ${seeds.id}，保留 ${seeds.controlId}；重复清理删除 0 条；正式包无 DNR。`);
 } finally {
   await context?.close();
   if (server.listening) await new Promise((resolve) => server.close(resolve));

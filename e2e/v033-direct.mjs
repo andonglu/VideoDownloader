@@ -99,6 +99,12 @@ const staticServer = await startStaticServer({
   port: 0,
   routes: {
     [SECOND]: { headers: { "Content-Type": "video/mp4" }, body: secondBytes },
+    ...(process.env.VD_DIRECT_WEBM ? {
+      "/e2e/fixtures/direct-test.webm": {
+        headers: { "Content-Type": "video/webm" },
+        body: fs.readFileSync(process.env.VD_DIRECT_WEBM),
+      },
+    } : {}),
   },
 });
 const BASE = `http://localhost:${staticServer.address().port}`;
@@ -269,6 +275,22 @@ try {
   assert.deepEqual(fs.readFileSync(manual.path), sampleBytes);
   check("N5", "同名下载由 Chromium 编号，两个文件均在且原内容未覆盖", true,
     `${manual.filename}, ${duplicate.filename}`);
+
+  if (process.env.VD_DIRECT_WEBM) {
+    stage = "直链 WebM 下载及字节一致性";
+    const webmUrl = `${BASE}/e2e/fixtures/direct-test.webm`;
+    await testPage.evaluate((url) => {
+      const video = document.createElement("video");
+      video.preload = "none";
+      video.src = url;
+      document.body.append(video);
+    }, webmUrl);
+    await refreshFrom(popup, testPage);
+    const webm = await downloadNext(popup, cardFor(popup, webmUrl), webmUrl);
+    assert.equal(path.extname(webm.filename), ".webm");
+    assert.deepEqual(fs.readFileSync(webm.path), fs.readFileSync(process.env.VD_DIRECT_WEBM));
+    check("D5", "WebM 原生下载完成，扩展名正确且字节一致", true, webm.filename);
+  }
 
   await shoot(popup, path.join(TEMP, "v033-direct.png"));
 } catch (error) {

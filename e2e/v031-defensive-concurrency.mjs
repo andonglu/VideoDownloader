@@ -88,6 +88,21 @@ routes["/fixture/probe"] = { handler(req, res) {
   reply(res, 200, { "access-control-allow-origin": origin, vary: "Origin" }, "ok");
 } };
 
+const retryManifest = "/fixture/retry/index.m3u8";
+const retrySegment = "/fixture/retry/segment.ts";
+// Deterministic transport bytes: this checks request policy and persistence, not decoding.
+const retryBody = Buffer.alloc(188 * 4, 0x47);
+routes[retryManifest] = {
+  headers: { ...noStore, "content-type": "application/vnd.apple.mpegurl" },
+  body: "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n",
+};
+let retrySegmentRequests = 0;
+routes[retrySegment] = { handler(req, res) {
+  if (req.headers.referer) return reply(res, 400, {});
+  if (++retrySegmentRequests === 1) return reply(res, 503, {}, "Fixture HTTP 503");
+  reply(res, 200, { "content-type": "video/mp2t" }, retryBody);
+} };
+
 function record(req, url, status) {
   if (!url.startsWith("/fixture/")) return;
   requests.push({
@@ -106,37 +121,6 @@ async function until(label, read, timeout = 10000) {
   throw new Error(`等待超时：${label}`);
 }
 
-async function launchChromeStable({ userDataDir, downloadsPath }) {
-  const { chromium } = await import("playwright-core");
-  const context = await chromium.launchPersistentContext(userDataDir, {
-    channel: "chrome",
-    headless: false,
-    viewport: { width: 420, height: 900 },
-    downloadsPath,
-    ignoreDefaultArgs: ["--disable-extensions"],
-    // Chrome Stable ignores --load-extension; load this checkout's dist via the local CDP pipe.
-    args: ["--enable-unsafe-extension-debugging"],
-  });
-  try {
-    const cdp = await context.browser().newBrowserCDPSession();
-    try {
-      const { id: extensionId } = await cdp.send("Extensions.loadUnpacked", { path: DIST });
-      const belongsToExtension = (worker) => worker.url().startsWith(`chrome-extension://${extensionId}/`);
-      const worker = context.serviceWorkers().find(belongsToExtension) ?? await context.waitForEvent("serviceworker", {
-        predicate: belongsToExtension, timeout: 20000,
-      });
-      const expectedVersion = JSON.parse(fs.readFileSync(path.join(DIST, "manifest.json"), "utf8")).version;
-      assert.equal(await worker.evaluate(() => chrome.runtime.getManifest().version), expectedVersion);
-      return { context, extensionId };
-    } finally {
-      await cdp.detach();
-    }
-  } catch (error) {
-    await context.close().catch(() => {});
-    throw error;
-  }
-}
-
 let mediaServer, pageServer, context, popup, mediaOrigin, extensionOrigin;
 const hits = (url) => requests.filter((item) => item.url === url && item.status === undefined);
 const responses = (url) => requests.filter((item) => item.url === url && item.status !== undefined);
@@ -144,7 +128,7 @@ const send = (message) => popup.evaluate((payload) => chrome.runtime.sendMessage
 
 async function detected(leg, type = "GET_TAB_VIDEOS") {
   const result = await send({ type, tabId: leg.tabId });
-  return result?.response?.videos?.some((video) => video.url === mediaOrigin + leg.manifest) ?? false;
+  return result?.response?.videos?.some((video) => video.url === leg.mediaOrigin + leg.manifest) ?? false;
 }
 
 async function pageHeaders(leg, phase) {
@@ -197,6 +181,7 @@ async function verifyWorkerRestart(leg) {
     assert.equal(await replacement.evaluate(() => globalThis.__vdE2eBeforeRestart), undefined,
       "重启后的 Worker 不应保留旧实例的内存标记");
     await pageHeaders(leg, "after-worker-restart");
+    await expectFailed(leg);
   } finally {
     await cdp.detach();
   }
@@ -225,12 +210,14 @@ try {
     onResponse: ({ req, url, status }) => record(req, url, status),
   });
   mediaOrigin = `http://127.0.0.1:${mediaServer.address().port}`;
+  legs[0].mediaOrigin = mediaOrigin;
+  legs[1].mediaOrigin = `http://localhost:${mediaServer.address().port}`;
   const pageRoutes = { "/after-navigation": { headers: noStore, body: "fixture: new document" } };
   for (const leg of legs) {
     pageRoutes[`/${leg.name}`] = {
       headers: { ...noStore, "content-type": "text/html; charset=utf-8", "referrer-policy": "origin" },
       // The content script detects this source without Chromium playing it.
-      body: `<!doctype html><title>Fixture ${leg.name}</title><video preload="none"><source src="${mediaOrigin}${leg.manifest}" type="application/x-vd-fixture"></video>`,
+      body: `<!doctype html><title>Fixture ${leg.name}</title><video preload="none"><source src="${leg.mediaOrigin}${leg.manifest}" type="application/x-vd-fixture"></video>`,
     };
   }
   pageServer = await startStaticServer({ root: emptyRoot, port: 0, routes: pageRoutes });
@@ -240,7 +227,7 @@ try {
   for (const leg of legs) allowedPageOrigins.add(leg.origin);
 
   const profile = { userDataDir: path.join(workDir, "profile"), downloadsPath: path.join(workDir, "downloads") };
-  const browser = values.browser === "chrome" ? await launchChromeStable(profile) : await launchExtension({
+  const browser = await launchExtension({
     ...profile,
     dist: DIST, browsersPath: path.join(ROOT, ".pw-browsers"),
     channel: channels.get(values.browser),
@@ -248,6 +235,10 @@ try {
   context = browser.context;
   assert(browser.extensionId, "未加载测试扩展");
   extensionOrigin = `chrome-extension://${browser.extensionId}`;
+  const extensionWorker = context.serviceWorkers().find((worker) => worker.url().startsWith(`${extensionOrigin}/`));
+  assert(extensionWorker, "未找到测试扩展 Service Worker");
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(DIST, "manifest.json"), "utf8")).version;
+  assert.equal(await extensionWorker.evaluate(() => chrome.runtime.getManifest().version), expectedVersion);
   for (const leg of legs) {
     leg.page = await context.newPage();
     leg.pageUrl = `${leg.origin}/${leg.name}`;
@@ -269,10 +260,10 @@ try {
   assert.notEqual(a.tabId, b.tabId);
 
   for (const leg of legs) {
-    const result = await send({ type: "GET_VIDEO_SIZE", tabId: leg.tabId, url: mediaOrigin + leg.size });
+    const result = await send({ type: "GET_VIDEO_SIZE", tabId: leg.tabId, url: leg.mediaOrigin + leg.size });
     assert.equal(result?.ok, false);
     assert.equal(result?.httpStatus, leg.status, "大小探测应保留 HEAD 拒绝的原始状态");
-    const started = await send({ type: "START_HLS_DOWNLOAD", tabId: leg.tabId, url: mediaOrigin + leg.manifest });
+    const started = await send({ type: "START_HLS_DOWNLOAD", tabId: leg.tabId, url: leg.mediaOrigin + leg.manifest });
     assert(started?.ok && started.task?.id, `标签 ${leg.name} 启动失败：${JSON.stringify(started)}`);
     leg.taskId = started.task.id;
   }
@@ -302,7 +293,22 @@ try {
     hits(leg.manifest).forEach(assertExtensionHeaders);
   }
   await verifyWorkerRestart(b);
-  console.log(`[PASS] ${values.browser}: 双标签原生请求头、401/403 原样终止、导航和关闭隔离、Service Worker 重启`);
+  const started = await send({ type: "START_HLS_DOWNLOAD", tabId: b.tabId, url: mediaOrigin + retryManifest });
+  assert(started?.ok && started.task?.id, `跨域下载启动失败：${JSON.stringify(started)}`);
+  const finished = await until("跨域分片经一次重试完成", async () => {
+    const item = await task({ tabId: b.tabId, taskId: started.task.id });
+    return item?.status === "completed" && item;
+  });
+  assert.equal(finished.completed, 1);
+  assert.equal(finished.failed, 0);
+  assert.equal(finished.retries, 1);
+  assert.equal(finished.bytes, retryBody.length);
+  assert.deepEqual(responses(retrySegment).map(({ status }) => status), [503, 200]);
+  assert.equal(hits(retrySegment).length, 2);
+  hits(retrySegment).forEach(assertExtensionHeaders);
+  assert(hits(retryManifest).length > 0);
+  hits(retryManifest).forEach(assertExtensionHeaders);
+  console.log(`[PASS] ${values.browser} ${context.browser().version()}: 双标签隔离、401/403 原样终止、Worker 重启保留失败任务、无 Referer 跨域下载（503 后一次重试）`);
 } finally {
   for (const leg of legs) leg.gate.release();
   try {
