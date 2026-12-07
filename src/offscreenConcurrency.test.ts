@@ -52,6 +52,7 @@ const env = vi.hoisted(() => {
     exportResult: { ok: true } as import("./services/exportReconcile").ExportSaveResponse | undefined,
     exportDelayMs: 0,
     reconcileResult: undefined as import("./services/exportReconcile").ReconcileMergedExportResponse | undefined,
+    budget: async (): Promise<unknown> => ({ ok: true }),
     mergeDelayMs: 0,
     deleteDelayMs: 0,
     deleteRunThrow: false,
@@ -64,6 +65,7 @@ const env = vi.hoisted(() => {
       return { ok: true, documentId: "offscreen-concurrency-test" };
     }
     if (type === "RECONCILE_MERGED_EXPORT") return gates.reconcileResult;
+    if (type === "GET_TS_EXPORT_BUDGET") return gates.budget();
     if (type === "EXPORT_MERGED_BLOB") {
       if (gates.exportDelayMs > 0) {
         await new Promise((resolve) =>
@@ -130,6 +132,7 @@ vi.mock("./services/taskIoLock", async (importOriginal) => {
 
 import "./offscreen";
 import * as hlsStorage from "./services/hlsStorage";
+import * as tsTransmux from "./services/tsTransmux";
 import {
   closeHlsStorage,
   putLiveTask,
@@ -167,6 +170,7 @@ function send(message: unknown): Promise<unknown> {
 function resetGates(): void {
   env.gates.exportResult = { ok: true };
   env.gates.exportDelayMs = 0;
+  env.gates.budget = async () => ({ ok: true });
   env.gates.mergeDelayMs = 0;
   env.gates.deleteDelayMs = 0;
   env.gates.deleteRunThrow = false;
@@ -224,10 +228,10 @@ async function pendingDispatchIds(): Promise<string[]> {
   return snapshot.pendingDispatchTaskIds;
 }
 
-async function seedHls(taskId: string): Promise<void> {
+async function seedHls(taskId: string, restore = true): Promise<void> {
   await putTask(hlsRecord(taskId));
   await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
-  await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
+  if (restore) await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
   env.sent.length = 0;
 }
 
@@ -448,7 +452,7 @@ function liveRecordItem(sequence: number): HlsLiveSegmentRecord {
   };
 }
 
-async function seedLive(taskId: string): Promise<void> {
+async function seedLive(taskId: string, restore = true): Promise<void> {
   const records = [liveRecordItem(0), liveRecordItem(1)];
   await saveSegments(
     records.map((item) => ({
@@ -500,7 +504,7 @@ async function seedLive(taskId: string): Promise<void> {
   };
 
   await putLiveTask(stored);
-  await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+  if (restore) await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
   env.sent.length = 0;
 }
 
@@ -1517,18 +1521,122 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     const taskId = "hls-budget-original-ts";
     await seedHls(taskId);
     await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`, (Math.floor(1024 * 1024 / 188) + 1) * 188)]);
-    const api = chrome as unknown as { storage?: unknown };
-    const previous = api.storage;
-    api.storage = { local: { get: async () => ({ tsExportBudgetMiB: { input: 1 } }) } };
+    env.gates.budget = async () => ({ ok: true, budget: { input: 1 } });
+    expect(await send({ type: "OFFSCREEN_MERGE_TASK", taskId, outputFormat: "mp4" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("累计 TS 输入字节上限") });
+    expect(env.sent).toContainEqual({ type: "GET_TS_EXPORT_BUDGET", documentId: "offscreen-concurrency-test" });
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+    expect(await send({ type: "OFFSCREEN_SAVE_HLS_ORIGINAL_TS", taskId })).toMatchObject({ ok: true });
+    expect(await getTask(taskId)).toMatchObject({ outputFormat: "original", export: { status: "saved" } });
+  });
+
+  it.each(["hls", "live"] as const)("%s 预算未回包时取消可收尾解锁，晚回包不影响新尝试", async (engine) => {
+    const taskId = `${engine}-cancel-blocked-ts`;
+    await (engine === "hls" ? seedHls : seedLive)(taskId);
+    const read = () => engine === "hls" ? getTask(taskId) : getLiveTask(taskId);
+    const before = await read();
+    const segments = async () => (await hlsStorage.getSegments(taskId)).map(({ index, size }) => ({ index, size }));
+    const beforeSegments = await segments();
+    const request = { type: engine === "hls" ? "OFFSCREEN_MERGE_TASK" : "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "mp4" };
+    const entered = gate();
+    const blocked = gate();
+    env.gates.budget = async () => {
+      entered.open();
+      await blocked.wait;
+      return { ok: true };
+    };
+    const current = async () => {
+      const snapshot = await send({ type: "OFFSCREEN_SYNC_TASKS" }) as Record<typeof engine, Array<{ id: string; tsExportAttempt?: { id: string; cancellable: boolean } }>>;
+      return snapshot[engine].find(task => task.id === taskId)?.tsExportAttempt;
+    };
+    const exporting = send(request);
+    await entered.wait;
+    const attempt = await current();
+    expect(attempt).toEqual({ id: expect.any(String), cancellable: true });
+    const canceledId = attempt!.id;
+    const cancel = { type: "OFFSCREEN_CANCEL_TS_EXPORT", engine, taskId, attemptId: canceledId };
+    expect(await send({ ...cancel, attemptId: "stale" })).toMatchObject({ ok: false });
+    expect(await send({ ...cancel, engine: engine === "hls" ? "live" : "hls" })).toMatchObject({ ok: false });
+    expect(await send(cancel)).toEqual({ ok: true });
+    expect(await send(cancel)).toMatchObject({ ok: false });
+    expect(await exporting).toEqual({ ok: true });
+    expect(await current()).toBeUndefined();
+    expect((await read())?.merge).toEqual(before?.merge);
+    expect((await read())?.export).toEqual(before?.export);
+    expect(await segments()).toEqual(beforeSegments);
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+
+    const nextEntered = gate();
+    const nextBlocked = gate();
+    env.gates.budget = async () => {
+      nextEntered.open();
+      await nextBlocked.wait;
+      return { ok: false, error: "预算读取失败" };
+    };
+    const next = send(request);
     try {
-      expect(await send({ type: "OFFSCREEN_MERGE_TASK", taskId, outputFormat: "mp4" }))
-        .toMatchObject({ ok: false, error: expect.stringContaining("累计 TS 输入字节上限") });
-      expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
-      expect(await send({ type: "OFFSCREEN_SAVE_HLS_ORIGINAL_TS", taskId })).toMatchObject({ ok: true });
-      expect(await getTask(taskId)).toMatchObject({ outputFormat: "original", export: { status: "saved" } });
+      await nextEntered.wait;
+      const active = await current();
+      expect(active).toEqual({ id: expect.any(String), cancellable: true });
+      expect(active?.id).not.toBe(canceledId);
+      blocked.open();
+      expect(await send(cancel)).toMatchObject({ ok: false });
+      expect(await current()).toEqual(active);
     } finally {
-      api.storage = previous;
+      blocked.open();
+      nextBlocked.open();
+      expect(await next).toMatchObject({ ok: false, error: expect.stringContaining("预算读取失败") });
     }
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+  });
+
+  it.each(["hls", "live"] as const)("%s 仅落库的重试先恢复任务，写入保存意图前关掉取消", async (engine) => {
+    const taskId = `${engine}-cold-ts-save-cutoff`;
+    const read = engine === "hls" ? getTask : getLiveTask;
+    await (engine === "hls" ? seedHls : seedLive)(taskId, false);
+    if (engine === "hls") await putTask({ ...(await getTask(taskId))!, outputFormat: "mp4" });
+    else await putLiveTask({ ...(await getLiveTask(taskId))!, outputFormat: "mp4" });
+    const current = () => engine === "hls" ? lastHls(taskId) : lastLive(taskId);
+    const mux = vi.spyOn(tsTransmux, "transmuxTsToMp4").mockResolvedValue(new Blob([concat([initSegment("v"), mediaSegment("v")])], { type: "video/mp4" }));
+    const entered = gate();
+    const blocked = gate();
+    const checkIntent = async (record: Parameters<typeof putTask>[0] | StoredLiveTask) => {
+      if (record.taskId === taskId && record.export?.status === "saving") {
+        entered.open();
+        await blocked.wait;
+      }
+    };
+    const putHls = putTask;
+    const putLive = putLiveTask;
+    if (engine === "hls") vi.spyOn(hlsStorage, "putTask").mockImplementation(async record => { await checkIntent(record); await putHls(record); });
+    else vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async record => { await checkIntent(record); await putLive(record); });
+    const dispatches = () => env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB");
+    const saving = send({ type: engine === "hls" ? "OFFSCREEN_EXPORT_TASK" : "OFFSCREEN_EXPORT_LIVE_TASK", taskId });
+    try {
+      await entered.wait;
+      await waitUntil(() => current()?.tsExportAttempt?.cancellable === false);
+      const attempt = current()!.tsExportAttempt!;
+      expect((await read(taskId))?.export?.status).not.toBe("saving");
+      expect(dispatches()).toHaveLength(0);
+      expect(await send({ type: "OFFSCREEN_CANCEL_TS_EXPORT", engine, taskId, attemptId: attempt.id })).toMatchObject({ ok: false });
+      expect(env.sent).toContainEqual(expect.objectContaining({
+        documentId: "offscreen-concurrency-test",
+        task: expect.objectContaining({ id: taskId, tsExportAttempt: { id: attempt.id, cancellable: true } }),
+      }));
+    } finally {
+      blocked.open();
+      expect(await saving).toEqual({ ok: true });
+    }
+    expect(mux).toHaveBeenCalledTimes(1);
+    expect(mux).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ maxInputBytes: tsTransmux.DEFAULT_MAX_INPUT_BYTES, signal: expect.any(AbortSignal) }));
+    expect(dispatches()).toHaveLength(1);
+    expect((await read(taskId))?.export?.status).toBe("saved");
+    expect(current()?.tsExportAttempt).toBeUndefined();
+    const updates = env.sent.flatMap(({ task }) => task?.id === taskId ? [task] : []);
+    const firstAttempt = updates.findIndex(task => "tsExportAttempt" in task && task.tsExportAttempt?.cancellable);
+    expect(firstAttempt).toBeGreaterThanOrEqual(0);
+    const times = updates.slice(firstAttempt).map(task => task.updatedAt);
+    expect(times.every((time, index) => index === 0 || time > times[index - 1])).toBe(true);
   });
 
   it.each(["hls", "live"] as const)("%s 只有转封装失败才允许显式保存原始 TS，且不会重复派发", async (kind) => {

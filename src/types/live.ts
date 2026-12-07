@@ -11,6 +11,7 @@ import type {
   HlsExportState,
   HlsMergeState,
   HlsOutputFormat,
+  TsExportAttempt,
 } from "./download";
 
 export type LiveRecordingStatus =
@@ -29,6 +30,8 @@ export type LiveRecordingStopReason =
   | "vod";
 
 export interface LiveRecordingTask {
+  tsExportAttempt?: TsExportAttempt;
+
   /** 任务 ID，统一以 live- 开头 */
   id: string;
 
@@ -107,6 +110,7 @@ export type LiveRecordingAction =
   | "pause"
   | "resume"
   | "stop"
+  | "cancel-ts-export"
   | "merge"
   | "save-original-ts"
   | "retry-save"

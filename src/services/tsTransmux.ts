@@ -233,7 +233,7 @@ function validateFragment(
  * 按播放顺序读取已解密、连续且可独立解码的完整 TS 分片（每个 Blob 一片），输出单个 fMP4 Blob。
  * 支持单 H.264（AUD、分片以 IDR 起始）和/或单 AAC（每个 PES 内为完整 ADTS 帧）；不合并外置轨道。
  * 将双轨 PTS/DTS 按同一原点平移，保留轨道间和样本间时差，不补音或裁音；轨道、编码配置或时间线变化时拒绝。
- * 中止在 I/O 前后检查，不能打断正在同步执行的 mux.js；输出 Blob 的数据仍需占用存储/内存。
+ * 中止在 I/O 前后及分片之间检查，不能打断正在同步执行的 mux.js；输出 Blob 的数据仍需占用存储/内存。
  */
 export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: TsTransmuxOptions = {}): Promise<Blob> {
   const maxSegment = limit(options.maxSegmentBytes, DEFAULT_MAX_SEGMENT_BYTES, "maxSegmentBytes");
@@ -358,6 +358,11 @@ export async function transmuxTsToMp4(segments: AsyncIterable<Blob>, options: Ts
         parts.push(new Blob([init]));
       }
       parts.push(new Blob([fragment.data]));
+      if (signal) {
+        // 即使下一片已在内存中，也让消息事件有机会在读取下一片前中止。
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        signal.throwIfAborted();
+      }
     }
     signal?.throwIfAborted();
     requireMedia(init && tracks, "未收到 TS 分片");

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 
 import type { DetectedVideo } from "../types/video";
 import { formatFileSize, suggestedFilenameStem } from "../types/video";
@@ -914,7 +914,7 @@ export function hlsOutputAction(
     ? task.status === "stopped" && task.segments > 0
     : task.status === "completed";
   if (
-    !ready || task.merge?.status === "merging" ||
+    !ready || task.tsExportAttempt || task.merge?.status === "merging" ||
     hasNativeSaveAttempt(task.export) || hasNativeSaveAttempt(task.audioExport)
   ) return null;
 
@@ -978,6 +978,30 @@ function HlsOutputSave({
   );
 }
 
+// 两处任务卡片共用 Popup 的请求状态；取消成功后仍等待运行时结束该尝试。
+export const PendingTsExportCancels = createContext<ReadonlyMap<string, string>>(new Map());
+
+function CancelTsExportButton({ task, engine, onCancel }: {
+  task: HlsDownloadTask | LiveRecordingTask;
+  engine: "hls" | "live";
+  onCancel: () => void;
+}) {
+  const pending = useContext(PendingTsExportCancels);
+  const attempt = task.tsExportAttempt;
+  if (!attempt?.cancellable) return null;
+  const cancelling = pending.get(`${engine}:${task.id}`) === attempt.id;
+  return (
+    <button
+      type="button"
+      className="hls-download-action hls-download-cancel-ts-export"
+      disabled={cancelling}
+      onClick={onCancel}
+    >
+      {cancelling ? "正在取消转封装…" : "取消转封装"}
+    </button>
+  );
+}
+
 /**
  * HLS 分片下载的其他操作。输出格式与保存入口由 hlsOutputAction 决定。
  */
@@ -985,6 +1009,8 @@ function actionsFor(task: HlsDownloadTask, showSave: boolean): {
   key: HlsDownloadAction;
   label: string;
 }[] {
+  if (task.tsExportAttempt) return [];
+
   if (task.status === "downloading" || task.status === "queued") {
     return [
       { key: "pause", label: "暂停" },
@@ -1286,8 +1312,9 @@ export function HlsDownloadStatus({
         </div>
       )}
 
-      {(output || actions.length > 0) && (
+      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable) && (
         <div className="hls-download-actions">
+          <CancelTsExportButton task={task} engine="hls" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
             <HlsOutputSave
               key={`${task.id}:${output.format}:${output.canChoose}`}
@@ -1485,19 +1512,20 @@ export function LiveRecordingStatus({
   })();
 
   const output = hlsOutputAction(task);
-  const actions: Exclude<LiveRecordingAction, "merge" | "save-original-ts">[] = [];
+  type RecordingAction = Exclude<LiveRecordingAction, "merge" | "save-original-ts" | "cancel-ts-export">;
+  const actions: RecordingAction[] = [];
 
-  if (task.status === "queued") {
+  if (!task.tsExportAttempt && task.status === "queued") {
     actions.push("stop");
-  } else if (task.status === "paused") {
+  } else if (!task.tsExportAttempt && task.status === "paused") {
     actions.push("resume", "stop");
-  } else if (
+  } else if (!task.tsExportAttempt && (
     task.status === "starting" ||
     task.status === "observing" ||
     task.status === "recording"
-  ) {
+  )) {
     actions.push("pause", "stop");
-  } else if (task.status === "stopped" || task.status === "failed") {
+  } else if (!task.tsExportAttempt && (task.status === "stopped" || task.status === "failed")) {
     const item = wrapLiveTask(task);
     const reexport = output ? null : reexportActionLabel(item);
     if (canConfirmUnifiedTask(item)) actions.push("confirm-save");
@@ -1505,7 +1533,7 @@ export function LiveRecordingStatus({
     if (canDeleteUnifiedTask(item)) actions.push("delete");
   }
 
-  const labels: Record<Exclude<LiveRecordingAction, "merge" | "save-original-ts">, string> = {
+  const labels: Record<RecordingAction, string> = {
     pause: "暂停",
     resume: "继续",
     stop: "停止录制",
@@ -1539,8 +1567,9 @@ export function LiveRecordingStatus({
           <SaveProductRow track="audio" product={task.audioExport} summary="独立音轨" />
         </div>
       )}
-      {(output || actions.length > 0) && (
+      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable) && (
         <div className="hls-download-actions">
+          <CancelTsExportButton task={task} engine="live" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
             <HlsOutputSave
               key={`${task.id}:${output.format}:${output.canChoose}`}
@@ -1882,7 +1911,7 @@ export function VideoCard({
     video.kind === "hls" &&
     !!liveKind &&
     liveKind !== "vod" &&
-    !liveActive;
+    !liveActive && !liveTask?.tsExportAttempt;
 
   const suggestedStem = suggestedFilenameStem(video);
   const filenameStem = filenameDraft?.trim() || suggestedStem;
@@ -1964,7 +1993,7 @@ export function VideoCard({
 
       <button
         className="download-btn"
-        disabled={downloading || !supported || taskActive || dashActive}
+        disabled={downloading || !supported || taskActive || !!downloadTask?.tsExportAttempt || dashActive}
         onClick={() => onDownload(video, filenameStem)}
       >
         {!supported

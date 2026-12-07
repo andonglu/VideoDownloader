@@ -131,7 +131,21 @@ export interface HlsMergeState {
 
 export type HlsOutputFormat = "original" | "mp4";
 
+/** 正在运行的 TS 转封装尝试，不写入存储。 */
+export interface TsExportAttempt {
+  id: string;
+  cancellable: boolean;
+}
+
+export interface CancelTsExportMessage {
+  type: "CANCEL_TS_EXPORT";
+  taskId: string;
+  attemptId: string;
+  engine: "hls" | "live";
+}
+
 export interface HlsDownloadTask {
+  tsExportAttempt?: TsExportAttempt;
   sourceFormat?: "ts" | "fmp4";
   outputFormat?: HlsOutputFormat;
   /** 任务 ID */
@@ -216,6 +230,7 @@ export type HlsDownloadAction =
   | "pause"
   | "resume"
   | "cancel"
+  | "cancel-ts-export"
   | "merge"
   | "save-original-ts"
   | "export"

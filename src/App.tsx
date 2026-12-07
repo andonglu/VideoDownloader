@@ -11,6 +11,7 @@ import {
   DirectDownloadStatus,
   HlsDownloadStatus,
   LiveRecordingStatus,
+  PendingTsExportCancels,
   type DirectDownloadAction,
 } from "./components/VideoCard";
 import {
@@ -47,6 +48,7 @@ import type {
 } from "./types/dash";
 
 import type {
+  CancelTsExportMessage,
   HlsDownloadAction,
   HlsDownloadTask,
   HlsDownloadUpdatedMessage,
@@ -249,6 +251,21 @@ export default function App() {
   const [isBulkClearing, setIsBulkClearing] = useState(false);
   const [bulkClearMessage, setBulkClearMessage] = useState<string | null>(null);
   const globalTaskRequest = useRef(0);
+  const pendingTsCancelsRef = useRef(new Map<string, string>());
+  const [pendingTsCancels, setPendingTsCancels] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [tsCancelError, setTsCancelError] = useState<string | null>(null);
+
+  const clearPendingTsCancel = useCallback((key: string, attemptId: string) => {
+    if (pendingTsCancelsRef.current.get(key) !== attemptId) return;
+    pendingTsCancelsRef.current.delete(key);
+    setPendingTsCancels(new Map(pendingTsCancelsRef.current));
+  }, []);
+
+  const syncPendingTsCancel = useCallback((engine: CancelTsExportMessage["engine"], task: HlsDownloadTask | LiveRecordingTask) => {
+    const key = `${engine}:${task.id}`;
+    const pendingId = pendingTsCancelsRef.current.get(key);
+    if (pendingId !== undefined && task.tsExportAttempt?.id !== pendingId) clearPendingTsCancel(key, pendingId);
+  }, [clearPendingTsCancel]);
 
   // 防止重复查询同一资源的文件大小
   const sizeRequested = useRef(new Set<string>());
@@ -442,12 +459,16 @@ export default function App() {
 
       const accepted = acceptUnifiedTasks(res?.tasks);
       if (accepted && request === globalTaskRequest.current) {
+        for (const item of accepted) {
+          if (item.kind === "hls") syncPendingTsCancel("hls", item.task);
+          if (item.kind === "hls-live") syncPendingTsCancel("live", item.task);
+        }
         setGlobalTasks(accepted);
       }
     } catch {
       // 拉取失败时保留已有列表，避免界面闪烁
     }
-  }, []);
+  }, [syncPendingTsCancel]);
 
   // 请求某个 M3U8（例如 Variant 对应的子播放列表）
   const requestPlaylist = useCallback(
@@ -742,6 +763,7 @@ export default function App() {
       const task = message.task;
 
       // 全局任务列表与 Tab 无关，任何任务的更新都要反映到列表
+      syncPendingTsCancel("hls", task);
       upsertGlobalTask(wrapHlsTask(task));
 
       // 当前页面卡片只关心当前 Tab 的任务
@@ -761,7 +783,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [currentTabId, upsertGlobalTask]);
+  }, [currentTabId, syncPendingTsCancel, upsertGlobalTask]);
 
   // 监听 HLS 直播录制进度
   useEffect(() => {
@@ -773,6 +795,7 @@ export default function App() {
       }
 
       // 不按 tabId 过滤：重启后标签页 ID 变了，但录制任务要继续显示
+      syncPendingTsCancel("live", message.task);
       upsertLiveTask(message.task);
       upsertGlobalTask(wrapLiveTask(message.task));
     };
@@ -782,7 +805,7 @@ export default function App() {
     return () => {
       chrome.runtime.onMessage.removeListener(listener);
     };
-  }, [upsertLiveTask, upsertGlobalTask]);
+  }, [syncPendingTsCancel, upsertLiveTask, upsertGlobalTask]);
 
   useEffect(() => {
     const listener = (message: {
@@ -1002,6 +1025,33 @@ export default function App() {
     [currentTabId]
   );
 
+  const cancelTsExport = useCallback(async (
+    engine: CancelTsExportMessage["engine"],
+    task: HlsDownloadTask | LiveRecordingTask
+  ) => {
+    const attempt = task.tsExportAttempt;
+    const key = `${engine}:${task.id}`;
+    if (!attempt?.cancellable || pendingTsCancelsRef.current.has(key)) return;
+
+    pendingTsCancelsRef.current.set(key, attempt.id);
+    setPendingTsCancels(new Map(pendingTsCancelsRef.current));
+    setTsCancelError(null);
+    try {
+      const message: CancelTsExportMessage = {
+        type: "CANCEL_TS_EXPORT", taskId: task.id, attemptId: attempt.id, engine,
+      };
+      const result = await chrome.runtime.sendMessage(message) as { ok?: boolean; error?: string } | undefined;
+      if (!result?.ok) {
+        clearPendingTsCancel(key, attempt.id);
+        setTsCancelError(result?.error || "取消转封装失败，请重试。");
+      }
+      // 成功仅表示接受取消；以任务更新为准，避免清理尚未完成时重复操作。
+    } catch (err) {
+      clearPendingTsCancel(key, attempt.id);
+      setTsCancelError(`取消转封装失败：${String(err)}`);
+    }
+  }, [clearPendingTsCancel]);
+
   // 控制 HLS 直播录制任务：暂停 / 继续 / 停止
   const controlLiveTask = useCallback(
     async (
@@ -1009,6 +1059,9 @@ export default function App() {
       action: LiveRecordingAction,
       outputFormat?: HlsOutputFormat
     ) => {
+      if (action === "cancel-ts-export") return cancelTsExport("live", task);
+      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(`live:${task.id}`)) return;
+
       const type = action === "save-original-ts"
         ? "SAVE_LIVE_ORIGINAL_TS"
         : action === "confirm-save"
@@ -1044,7 +1097,7 @@ export default function App() {
         setStatus(`停止录制失败：${String(err)}`);
       }
     },
-    []
+    [cancelTsExport]
   );
 
   // 控制 HLS 下载任务：暂停 / 继续 / 取消 / 合并 / 重试保存
@@ -1054,6 +1107,9 @@ export default function App() {
       action: HlsDownloadAction,
       outputFormat?: HlsOutputFormat
     ) => {
+      if (action === "cancel-ts-export") return cancelTsExport("hls", task);
+      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(`hls:${task.id}`)) return;
+
       const type = action === "save-original-ts"
         ? "SAVE_HLS_ORIGINAL_TS"
         : action === "confirm-save"
@@ -1089,7 +1145,7 @@ export default function App() {
         setStatus(`操作失败：${String(err)}`);
       }
     },
-    []
+    [cancelTsExport]
   );
 
   const controlDirectTask = useCallback(
@@ -1154,7 +1210,10 @@ export default function App() {
   );
 
   const visibleTasks = filterTaskManagementTasks(globalTasks, taskFilter);
-  const clearableTasks = visibleTasks.filter(canBulkClearUnifiedTask);
+  const tsExportBusy = (item: UnifiedDownloadTask) =>
+    (item.kind === "hls" || item.kind === "hls-live") &&
+    (!!item.task.tsExportAttempt || pendingTsCancelsRef.current.has(`${item.kind === "hls" ? "hls" : "live"}:${item.task.id}`));
+  const clearableTasks = visibleTasks.filter((item) => !tsExportBusy(item) && canBulkClearUnifiedTask(item));
 
   const openBulkClearConfirmation = () => {
     if (!clearableTasks.length || bulkClearConfirmation || isBulkClearing) return;
@@ -1168,8 +1227,13 @@ export default function App() {
 
   const confirmBulkClear = async () => {
     if (!bulkClearConfirmation || isBulkClearing) return;
-    const { tasks } = bulkClearConfirmation;
+    const blocked = new Set(globalTasks.filter(tsExportBusy).map(unifiedTaskListKey));
+    const tasks = bulkClearConfirmation.tasks.filter(({ kind, taskId }) => !blocked.has(`${kind}:${taskId}`));
     setBulkClearConfirmation(null);
+    if (!tasks.length) {
+      setBulkClearMessage("所选任务正在转封装或收尾，请稍后再试。");
+      return;
+    }
     setIsBulkClearing(true);
     try {
       const result = (await chrome.runtime.sendMessage({
@@ -1250,7 +1314,9 @@ export default function App() {
       {status && (
         <p className="status">{status}</p>
       )}
+      {tsCancelError && <p className="status" role="alert">{tsCancelError}</p>}
 
+      <PendingTsExportCancels.Provider value={pendingTsCancels}>
       <VideoList
         videos={videos}
         filenameDrafts={filenameDrafts}
@@ -1378,6 +1444,7 @@ export default function App() {
             ))}
           </div>
       </section>
+      </PendingTsExportCancels.Provider>
 
       <footer className="app-footer">
         {APP_BUILD_LABEL} · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测

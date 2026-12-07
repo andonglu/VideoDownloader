@@ -12,6 +12,7 @@ import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
 import { registerNetworkMediaDetection } from "./services/networkMediaDetection";
 import { isMediaAccessDenied, sizeFromHeaders } from "./services/mediaRequest";
+import { TS_EXPORT_BUDGET_KEY } from "./services/tsTransmux";
 import {
   deleteDashTask,
   deleteDirectTask,
@@ -1097,12 +1098,24 @@ function assertOffscreenEpoch(epoch: number): void {
   if (epoch !== offscreenEpoch) throw staleOffscreenGeneration;
 }
 
+function clearExitedTsExports(): void {
+  for (const [id, task] of downloadTasks) {
+    if (task.tsExportAttempt) downloadTasks.set(id, { ...task, tsExportAttempt: undefined,
+      merge: task.merge?.status === "merging" ? undefined : task.merge });
+  }
+  for (const [id, task] of liveTasks) {
+    if (task.tsExportAttempt) liveTasks.set(id, { ...task, tsExportAttempt: undefined,
+      merge: task.merge?.status === "merging" ? undefined : task.merge });
+  }
+}
+
 function observeOffscreenDocument(documentId: string): void {
   const previous = offscreenDocumentId;
   if (previous === documentId) return;
   offscreenDocumentId = documentId;
   offscreenEpoch++;
   if (!previous) return;
+  clearExitedTsExports();
   recovered = false;
   const queue = getDefaultTaskQueue();
   queue.setSuspended(true);
@@ -2117,6 +2130,7 @@ async function reconcileUnifiedOffscreenTasks(): Promise<void> {
 
   if (probe.kind === "absent") {
     if (creating || offscreenCreating || !documentId) return;
+    clearExitedTsExports();
     const pools = new Set<TaskQueueItem["pool"]>();
     const recoveries: Promise<void>[] = [];
     for (const [id, attempt] of attempts) {
@@ -3975,6 +3989,7 @@ chrome.runtime.onMessage.addListener(
       case "LIVE_RECORDING_UPDATED":
       case "EXPORT_MERGED_BLOB":
       case "RECONCILE_MERGED_EXPORT":
+      case "GET_TS_EXPORT_BUDGET":
         if (!fromOffscreen) return false;
         break;
       default:
@@ -4000,6 +4015,28 @@ chrome.runtime.onMessage.addListener(
         broadcastNetworkTarget(tabId);
         return { ok: true };
       })().then(sendResponse, () => sendResponse({ ok: false, error: "无法切换网络识别。" }));
+      return true;
+    }
+
+    if (message?.type === "GET_TS_EXPORT_BUDGET") {
+      void (async () => {
+        if (!(await acceptOffscreenSender(sender, message))) {
+          return { ok: false, error: "转封装页面已变更，请重新导出。" };
+        }
+        const stored = await chrome.storage.local.get(TS_EXPORT_BUDGET_KEY);
+        return { ok: true, budget: stored[TS_EXPORT_BUDGET_KEY] };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "无法读取 TS 转封装预算。" }));
+      return true;
+    }
+
+    if (message?.type === "CANCEL_TS_EXPORT") {
+      const { taskId, attemptId, engine } = message;
+      const ended = { ok: false, error: "本次转封装已结束或已进入保存阶段。" };
+      void (async () => {
+        if (typeof taskId !== "string" || !taskId || typeof attemptId !== "string" || !attemptId ||
+            (engine !== "hls" && engine !== "live") || !(await hasOffscreenDocument())) return ended;
+        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, attemptId, engine })) ?? ended;
+      })().then(sendResponse, () => sendResponse(ended));
       return true;
     }
 

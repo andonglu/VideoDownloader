@@ -199,6 +199,44 @@ describe("transmuxTsToMp4", () => {
     await expect(transmuxTsToMp4(blobs([]), { maxSegments: 0 })).rejects.toBeInstanceOf(RangeError);
   });
 
+  it("closes the source when cancelled during a Blob read", async () => {
+    const abort = new AbortController();
+    let started!: () => void;
+    let finishRead!: (bytes: ArrayBuffer) => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    const read = new Promise<ArrayBuffer>(resolve => { finishRead = resolve; });
+    let closed = false;
+    class BlockedBlob extends Blob {
+      override arrayBuffer(): Promise<ArrayBuffer> {
+        started();
+        return read;
+      }
+    }
+    async function* source() {
+      try { yield new BlockedBlob([new Uint8Array(188)]); } finally { closed = true; }
+    }
+    const output = transmuxTsToMp4(source(), { signal: abort.signal });
+    await reading;
+    abort.abort();
+    finishRead(new ArrayBuffer(188));
+    await expect(output).rejects.toBe(abort.signal.reason);
+    expect(closed).toBe(true);
+  });
+
+  it.skipIf(!hasSamples)("yields to a cancellation event before pulling the next segment", async () => {
+    const abort = new AbortController();
+    const [segment] = fixture("s1-ts");
+    let next = false;
+    async function* source() {
+      setTimeout(() => abort.abort(), 0);
+      yield new Blob([segment]);
+      next = true;
+      yield new Blob([segment]);
+    }
+    await expect(transmuxTsToMp4(source(), { signal: abort.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(next).toBe(false);
+  });
+
   it.skipIf(!hasSamples)("propagates abort and source failures without producing partial output", async () => {
     const abort = new AbortController();
     const [segment] = fixture("s1-ts");

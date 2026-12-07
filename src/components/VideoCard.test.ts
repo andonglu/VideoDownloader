@@ -11,6 +11,7 @@ import {
   DirectDownloadStatus,
   HlsDownloadStatus,
   LiveRecordingStatus,
+  PendingTsExportCancels,
   VideoCard,
   hlsOutputAction,
   showSavedDownload,
@@ -123,6 +124,48 @@ describe("HLS Popup 输出格式", () => {
     expect(markup).toContain("hls-download-confirm-save");
     expect(markup).not.toContain("hls-download-export");
     expect(markup).not.toContain("hls-download-merge");
+  });
+});
+
+describe("HLS Popup 取消转封装", () => {
+  const attempt = { id: "attempt-1", cancellable: true };
+  const rows = [
+    { engine: "hls", task: vod, render: (changes: Partial<HlsDownloadTask>, pending = new Map<string, string>()) =>
+      renderToStaticMarkup(createElement(PendingTsExportCancels.Provider, { value: pending },
+        createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop }))) },
+    { engine: "live", task: live, render: (changes: Partial<LiveRecordingTask>, pending = new Map<string, string>()) =>
+      renderToStaticMarkup(createElement(PendingTsExportCancels.Provider, { value: pending },
+        createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop }))) },
+  ];
+
+  it.each(rows)("$engine 只在运行时允许取消时显示按钮，且收尾前不提供其他任务操作", ({ render }) => {
+    expect(render({ merge: { status: "merging", updatedAt: 3 } })).not.toContain("取消转封装");
+    const merged = { status: "merged", updatedAt: 3 } as const;
+    const active = render({ tsExportAttempt: attempt, merge: merged });
+    expect(active).toContain('hls-download-cancel-ts-export">取消转封装</button>');
+    expect(active).not.toMatch(/hls-download-(merge|delete|export|retry-save|save-original-ts)/);
+
+    const closing = render({ tsExportAttempt: { ...attempt, cancellable: false }, merge: merged });
+    expect(closing).not.toContain("hls-download-actions");
+    expect(render({ outputFormat: "mp4" })).toContain("保存 MP4");
+  });
+
+  it.each(rows)("$engine 有待完成的取消时，仅禁用同一引擎、任务和尝试的取消按钮", ({ engine, task, render }) => {
+    const pending = new Map([[`${engine}:${task.id}`, attempt.id]]);
+    expect(render({ tsExportAttempt: attempt }, pending))
+      .toContain('hls-download-cancel-ts-export" disabled="">正在取消转封装…</button>');
+    expect(render({ tsExportAttempt: { ...attempt, id: "attempt-2" } }, pending))
+      .toContain('hls-download-cancel-ts-export">取消转封装</button>');
+  });
+
+  it.each(rows)("$engine 明确的转封装失败仍显示错误和原始 TS 兜底", ({ render }) => {
+    const markup = render({
+      outputFormat: "mp4",
+      merge: { status: "failed", failureStage: "transmux", updatedAt: 3, error: "超出输出预算" },
+    });
+    expect(markup).toContain("合并失败：超出输出预算");
+    expect(markup).toContain("保存原始 TS（无需重新下载）");
+    expect(markup).not.toContain("取消转封装");
   });
 });
 

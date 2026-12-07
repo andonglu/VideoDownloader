@@ -54,6 +54,9 @@ const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
 const mp4Only = process.env.VD_MP4_ONLY === "1";
 const workerOnly = process.env.VD_EXPORT_WORKER_ONLY === "1";
+const tsBudgetOnly = process.env.VD_TS_BUDGET_CANCEL_ONLY === "1";
+const largePlaylist = process.env.VD_TS_LARGE_PLAYLIST;
+const focused = mp4Only || workerOnly || tsBudgetOnly || !!largePlaylist;
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
@@ -290,6 +293,62 @@ const recoveryRoutes = Object.fromEntries([...recoveryCases, workerCase, ...noAu
   }],
 ]));
 
+const budgetCases = [
+  { id: "TS-BUDGET-VOD", filename: "ts-budget-vod.m3u8" },
+  { id: "TS-BUDGET-LIVE", filename: "ts-budget-live.m3u8", live: "stop" },
+  { id: "TS-CANCEL-WORKER", filename: "ts-cancel-vod.m3u8", restart: "worker" },
+  { id: "TS-CANCEL-OFFSCREEN", filename: "ts-cancel-live.m3u8", live: "stop", restart: "offscreen" },
+];
+const largeCase = { id: "TS-BUDGET-480", filename: "ts-budget-480.m3u8" };
+const budgetRoutes = {};
+const budgetMedia = new Map();
+for (const scenario of largePlaylist ? [largeCase] : budgetCases) {
+  const { filename, live } = scenario;
+  const prefix = `/e2e/ts-budget/${path.parse(filename).name}`;
+  const source = largePlaylist ? fs.readFileSync(largePlaylist, "utf8") : tsPlaylist;
+  const segments = listFixtureSegments(source).slice(0, largePlaylist ? Number(process.env.VD_TS_LARGE_SEGMENTS || 31) : undefined);
+  assert.ok(segments.length > 0);
+  const remaining = new Set(segments);
+  // 旧大夹具可只取连续前缀，以避开默认 512 MiB 输入上限。
+  let playlist = source.replace(/^#EXTINF:[^\r\n]*\r?\n([^\r\n]+)\r?\n/gm,
+    (entry, name) => remaining.has(name.trim()) ? entry : "");
+  if (live) playlist = playlist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "");
+  budgetRoutes[`/e2e/${filename}.html`] = {
+    headers: { "content-type": "text/html; charset=utf-8" },
+    body: `<!doctype html><script>fetch('${prefix}/${filename}').then(r => r.text())</script>`,
+  };
+  budgetRoutes[`${prefix}/${filename}`] = {
+    headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" }, body: playlist,
+  };
+  const parts = segments.map((name) => {
+    assert.equal(name, path.basename(name), "测试清单应只使用本地文件名");
+    const url = `${prefix}/${name}`;
+    if (largePlaylist) {
+      const file = path.join(path.dirname(largePlaylist), name);
+      budgetRoutes[url] = {
+        handler(_request, response) {
+          response.writeHead(200, { "content-type": "video/mp2t", "cache-control": "no-store", "content-length": fs.statSync(file).size });
+          const stream = fs.createReadStream(file);
+          response.on("close", () => stream.destroy());
+          stream.on("error", (error) => response.destroy(error));
+          stream.pipe(response);
+        },
+      };
+    } else {
+      // 合法 MPEG-TS null packets：增大输入到 >1 MiB，不改变音画数据或时间戳。
+      const packet = Buffer.alloc(188, 0xff);
+      packet.set([0x47, 0x1f, 0xff, 0x10]);
+      const padding = Buffer.alloc(1000 * packet.length, packet);
+      budgetRoutes[url] = {
+        headers: { "content-type": "video/mp2t", "cache-control": "no-store" },
+        body: Buffer.concat([fs.readFileSync(path.join(ROOT, SAMPLE_DIR, name)), padding]),
+      };
+    }
+    return url;
+  });
+  budgetMedia.set(filename, parts);
+}
+
 async function until(label, read, timeout = 20000) {
   const end = Date.now() + timeout;
   do {
@@ -338,7 +397,7 @@ function verifyNewFile(before, after, record, expected) {
   return { name, ...after[name] };
 }
 
-async function holdExportReceipt(context, popup, documentUrl, taskId) {
+async function attachOffscreen(context, popup, documentUrl) {
   const cdp = await context.newCDPSession(popup);
   let sessionId;
   try {
@@ -346,21 +405,6 @@ async function holdExportReceipt(context, popup, documentUrl, taskId) {
     const target = targetInfos.find((item) => item.url === documentUrl);
     assert.ok(target, `未找到 Offscreen CDP target：${documentUrl}`);
     ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: false }));
-    const expression = `(${((id) => {
-      const original = chrome.runtime.sendMessage;
-      chrome.runtime.sendMessage = function (message, ...rest) {
-        const response = original.call(this, message, ...rest);
-        if (message?.type !== "EXPORT_MERGED_BLOB" || message.taskId !== id) return response;
-        chrome.runtime.sendMessage = original;
-        globalThis.__vdHeldExportReceipt = { dispatched: true };
-        Promise.resolve(response).then(
-          () => { globalThis.__vdHeldExportReceipt.settled = true; },
-          () => { globalThis.__vdHeldExportReceipt.settled = true; }
-        );
-        // 不改请求、回执值或原生下载 API：只让这一条回执无法交付给业务代码。
-        return new Promise(() => {});
-      };
-    }).toString()})(${JSON.stringify(taskId)})`;
     let commandId = 0;
     return {
       async evaluate(expression) {
@@ -391,7 +435,6 @@ async function holdExportReceipt(context, popup, documentUrl, taskId) {
           cdp.off("Target.receivedMessageFromTarget", listener);
         }
       },
-      expression,
       async close() {
         await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
         await cdp.detach();
@@ -401,6 +444,25 @@ async function holdExportReceipt(context, popup, documentUrl, taskId) {
     await cdp.detach().catch(() => {});
     throw error;
   }
+}
+
+async function holdExportReceipt(context, popup, documentUrl, taskId) {
+  const target = await attachOffscreen(context, popup, documentUrl);
+  return { ...target, expression: `(${((id) => {
+    const original = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = function (message, ...rest) {
+      const response = original.call(this, message, ...rest);
+      if (message?.type !== "EXPORT_MERGED_BLOB" || message.taskId !== id) return response;
+      chrome.runtime.sendMessage = original;
+      globalThis.__vdHeldExportReceipt = { dispatched: true };
+      Promise.resolve(response).then(
+        () => { globalThis.__vdHeldExportReceipt.settled = true; },
+        () => { globalThis.__vdHeldExportReceipt.settled = true; }
+      );
+      // 只让这一条真实回执无法交付给业务代码。
+      return new Promise(() => {});
+    };
+  }).toString()})(${JSON.stringify(taskId)})` };
 }
 
 function probeMedia(file) {
@@ -801,6 +863,287 @@ async function runNoAudCase({ context, popup, scenario }) {
   }
 }
 
+async function setTsBudget(popup, field, value) {
+  const summary = popup.getByText("高级：TS 转封装预算", { exact: true });
+  const settings = popup.locator("details").filter({ has: summary });
+  if ((await settings.getAttribute("open")) === null) await summary.click();
+  const input = settings.locator(`input[name="${field}"]`);
+  await input.fill(String(value));
+  const saved = settings.getByRole("status").filter({ hasText: "已保存转封装预算。" });
+  await settings.getByRole("button", { name: "保存预算", exact: true }).click();
+  await saved.waitFor();
+  // 重载后由设置界面读回，避免把表单的临时值当成已保存。
+  await popup.reload({ waitUntil: "load" });
+  await summary.click();
+  await input.waitFor();
+  assert.equal(await input.inputValue(), String(value));
+}
+
+function persistedParts(popup, taskId, hash) {
+  return popup.evaluate(({ taskId, hash }) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("video-downloader-hls");
+    open.onerror = () => reject(open.error);
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("segments", "readonly");
+      const read = tx.objectStore("segments").index("taskId").getAll(taskId);
+      tx.onabort = () => { db.close(); reject(tx.error); };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(Promise.all(read.result.map(async ({ type, index, blob }) => ({
+          type, index, size: blob.size,
+          sha256: hash ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())))
+            .map((byte) => byte.toString(16).padStart(2, "0")).join("") : undefined,
+        }))));
+      };
+    };
+  }), { taskId, hash });
+}
+
+const offscreenContexts = (popup) => popup.evaluate(() => chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] }));
+
+async function pauseTsRead(context, popup, documentUrl, sizes) {
+  const target = await attachOffscreen(context, popup, documentUrl);
+  try {
+    await target.evaluate(`(${((sizes) => {
+      const originalSend = chrome.runtime.sendMessage;
+      const originalRead = Blob.prototype.arrayBuffer;
+      const gate = globalThis.__vdTsRead = { bytes: 0 };
+      chrome.runtime.sendMessage = function (message, ...args) {
+        const response = originalSend.call(this, message, ...args);
+        if (message?.type === "GET_TS_EXPORT_BUDGET") {
+          return Promise.resolve(response).then((value) => { gate.budget = value; return value; });
+        }
+        return response;
+      };
+      Blob.prototype.arrayBuffer = async function (...args) {
+        const bytes = await originalRead.apply(this, args);
+        if (gate.budget?.ok === true && !gate.bytes && sizes.includes(this.size)) {
+          gate.bytes = bytes.byteLength;
+          await new Promise((resolve) => { gate.resume = resolve; });
+        }
+        return bytes;
+      };
+      gate.release = () => {
+        chrome.runtime.sendMessage = originalSend;
+        Blob.prototype.arrayBuffer = originalRead;
+        gate.resume?.();
+      };
+    }).toString()})(${JSON.stringify(sizes)})`);
+    return target;
+  } catch (error) {
+    await target.close();
+    throw error;
+  }
+}
+
+async function restartTsWorker(context, popup, page) {
+  const worker = context.serviceWorkers().at(-1);
+  await worker.evaluate(() => { globalThis.__vdTsWorkerBeforeRestart = true; });
+  const cdp = await context.newCDPSession(page);
+  try {
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    const target = targetInfos.find((item) => item.type === "service_worker" && item.url === worker.url());
+    assert.ok(target);
+    await cdp.send("ServiceWorker.enable");
+    await cdp.send("Target.closeTarget", { targetId: target.targetId });
+    await cdp.send("ServiceWorker.stopAllWorkers");
+    await popup.reload({ waitUntil: "load" });
+    await refreshFrom(popup, page);
+    await until("TS Service Worker 新实例", async () => {
+      const active = context.serviceWorkers().at(-1);
+      return active && (await Promise.race([
+        active.evaluate(() => globalThis.__vdTsWorkerBeforeRestart ?? null).catch(() => false),
+        delay(1000, false),
+      ])) === null && active;
+    });
+  } finally {
+    await cdp.detach();
+  }
+}
+
+async function runTsBudgetCase({ context, popup, scenario }) {
+  const { id, filename, live, restart } = scenario;
+  const isLarge = scenario === largeCase;
+  const timeout = isLarge ? 180000 : 20000;
+  const parts = budgetMedia.get(filename);
+  const requestCounts = () => parts.map((name) => segmentRequests.get(name) ?? 0);
+  const beforeDisk = diskSnapshot();
+  const beforeNative = await nativeDownloads(popup);
+  const page = await context.newPage();
+  let gate;
+  try {
+    const field = isLarge ? "output" : "input";
+    await setTsBudget(popup, field, isLarge ? 480 : restart ? 512 : 1);
+    await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    await refreshFrom(popup, page);
+    const card = popup.locator(".video-card").filter({ hasText: filename });
+    const status = live ? "stopped" : "completed";
+    const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    const cancel = card.getByRole("button", { name: "取消转封装", exact: true });
+    const merge = task.locator(".hls-download-merge");
+    const clickMp4 = async () => {
+      const format = task.getByLabel("输出格式");
+      await merge.waitFor({ timeout });
+      if (await format.count()) await format.selectOption("mp4", { timeout });
+      // 转封装失败后 UI 可能保留 MP4 格式，只显示「重试保存 MP4」。
+      await merge.and(task.getByRole("button", { name: /^(?:重试)?保存 MP4$/ })).click({ timeout });
+    };
+    await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout });
+    if (live) {
+      await card.locator(`[data-live-segments="${parts.length}"]`).waitFor({ timeout });
+      await card.getByRole("button", { name: "停止录制", exact: true }).click();
+    }
+    await task.waitFor({ timeout });
+    const taskId = await getTaskId(popup, filename);
+    assert.ok(taskId);
+    const readTask = () => persistedTask(popup, taskId, live);
+    const readAttempt = () => popup.evaluate(async (id) => {
+      const response = await chrome.runtime.sendMessage({ type: "GET_ALL_UNIFIED_TASKS" });
+      const item = response?.tasks?.find(({ task }) => task?.id === id);
+      if (!item) throw new Error(`缺少运行时任务 ${id}`);
+      return item.task.tsExportAttempt ?? null;
+    }, taskId);
+    const ready = await until(`${id} 已持久化 ${status}`, async () => {
+      const record = await readTask();
+      return record?.status === status && record;
+    }, timeout);
+    const afterFetch = requestCounts();
+    assert.ok(afterFetch.every((count) => count > 0), "每个媒体分片都应真实请求");
+    const stored = await persistedParts(popup, taskId, !isLarge);
+    assert.equal(stored.length, parts.length);
+    const inputBytes = stored.reduce((sum, part) => sum + part.size, 0);
+    assert.ok(inputBytes > (isLarge ? 480 : 1) * 1024 ** 2 && inputBytes <= 512 * 1024 ** 2);
+    const assertUnchanged = async () => {
+      assert.deepEqual(await persistedParts(popup, taskId, !isLarge), stored, "IDB 中的实际分片未变化");
+      assert.deepEqual(requestCounts(), afterFetch, "不应重新请求分片");
+      assert.deepEqual(await nativeDownloads(popup), beforeNative, "不应新增原生下载");
+      assert.deepEqual(diskSnapshot(), beforeDisk, "不应新增文件");
+    };
+
+    if (!restart) {
+      await clickMp4();
+      const error = isLarge ? /超过 MP4 输出字节上限/ : /超过累计 TS 输入字节上限/;
+      await task.locator(".hls-download-text").filter({ hasText: error }).waitFor({ timeout });
+      await popup.locator(".status").filter({ hasText: error }).waitFor({ timeout });
+      const failed = await readTask();
+      assert.equal(failed?.merge?.status, "failed");
+      assert.equal(failed.merge.failureStage, "transmux");
+      assert.match(failed.merge.error ?? "", error);
+      assert.equal(failed.export, undefined);
+      await assertUnchanged();
+      if (isLarge) {
+        check(id, "480 MiB 输出预算拒绝旧 TS 夹具，未保存文件", true, JSON.stringify({ taskId, inputBytes, error: failed.merge.error }));
+        return;
+      }
+      await setTsBudget(popup, "input", 512);
+      await refreshFrom(popup, page);
+    } else {
+      const [oldDocument] = await offscreenContexts(popup);
+      assert.ok(oldDocument?.documentId);
+      const startPausedAttempt = async () => {
+        gate = await pauseTsRead(context, popup, oldDocument.documentUrl, stored.map(({ size }) => size));
+        await clickMp4();
+        const paused = await until(`${id} 已收到真实预算并读完首个 TS Blob`, () => gate.evaluate(
+          "globalThis.__vdTsRead.bytes && ({ bytes: globalThis.__vdTsRead.bytes, budget: globalThis.__vdTsRead.budget })"
+        ));
+        assert.equal(paused.budget.ok, true);
+        assert.equal(paused.budget.budget?.input, 512);
+        await cancel.waitFor({ timeout });
+        const attempt = await until(`${id} 可取消尝试`, async () => {
+          const attempt = await readAttempt();
+          return attempt?.cancellable === true && attempt.id && attempt;
+        });
+        assert.equal((await readTask()).tsExportAttempt, undefined, "尝试 ID 仅属于运行时");
+        return attempt;
+      };
+      const first = await startPausedAttempt();
+      if (restart === "worker") {
+        await restartTsWorker(context, popup, page);
+        assert.equal((await offscreenContexts(popup))[0]?.documentId, oldDocument.documentId);
+        await cancel.waitFor({ timeout });
+        assert.deepEqual(await readAttempt(), first, "仅重启 Worker 应恢复同一尝试");
+      }
+      // 只观察真实按钮发出的请求/回执；等取消被接受，再释放实际读片结果。
+      await popup.evaluate(() => {
+        const original = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = function (message, ...args) {
+          const response = original.call(this, message, ...args);
+          if (message?.type !== "CANCEL_TS_EXPORT") return response;
+          chrome.runtime.sendMessage = original;
+          return Promise.resolve(response).then((reply) => {
+            globalThis.__vdTsCancel = { message, reply };
+            return reply;
+          });
+        };
+      });
+      await cancel.click({ timeout });
+      const cancelled = await until(`${id} UI 取消回执`, () => popup.evaluate(() => globalThis.__vdTsCancel));
+      assert.equal(cancelled.message.taskId, taskId);
+      assert.equal(cancelled.message.attemptId, first.id);
+      assert.equal(cancelled.reply?.ok, true, JSON.stringify(cancelled.reply));
+      await gate.evaluate("globalThis.__vdTsRead.release()");
+      await gate.close();
+      gate = undefined;
+      const waitIdle = async () => {
+        await until(`${id} 转封装锁释放`, async () => (await readAttempt()) === null);
+        await cancel.waitFor({ state: "hidden", timeout });
+        await merge.waitFor({ timeout });
+        const record = await readTask();
+        assert.equal(record.status, status);
+        assert.deepEqual(record.merge, ready.merge);
+        assert.deepEqual(record.export, ready.export);
+        assert.doesNotMatch(await task.innerText(), /(?:合并|转封装|保存)失败/);
+        await assertUnchanged();
+      };
+      await waitIdle();
+      if (restart === "offscreen") {
+        const second = await startPausedAttempt();
+        assert.notEqual(second.id, first.id);
+        const worker = context.serviceWorkers().at(-1);
+        await gate.close();
+        gate = undefined;
+        await worker.evaluate(async () => {
+          await chrome.offscreen.closeDocument();
+          await chrome.offscreen.createDocument({
+            url: "offscreen.html", reasons: ["BLOBS"], justification: "E2E interrupted TS conversion recovery",
+          });
+        });
+        await popup.reload({ waitUntil: "load" });
+        await refreshFrom(popup, page);
+        const [newDocument] = await offscreenContexts(popup);
+        assert.ok(newDocument?.documentId && newDocument.documentId !== oldDocument.documentId);
+        await waitIdle();
+      }
+    }
+
+    await clickMp4();
+    await task.and(card.locator(live ? '[data-live-export="saved"]' : '[data-export-status="saved"]')).waitFor({ timeout });
+    const native = await until(`${id} 原生 MP4 下载完成`, async () => {
+      const records = (await nativeDownloads(popup)).filter((item) => !beforeNative.some((old) => old.id === item.id));
+      assert.ok(records.length <= 1, JSON.stringify(records));
+      return records[0]?.state === "complete" && records[0];
+    }, timeout);
+    assert.ok(native.url.startsWith("blob:") && native.filename.endsWith(".mp4") && native.totalBytes > 0);
+    const afterDisk = diskSnapshot();
+    const file = verifyNewFile(beforeDisk, afterDisk, native, afterDisk[path.relative(downloadsPath, native.filename)]);
+    await verifyMp4(context, native.filename);
+    assert.deepEqual(requestCounts(), afterFetch, "显式重试不应重新请求分片");
+    assert.equal(await getTaskId(popup, filename), taskId);
+    assert.equal((await readTask()).export?.status, "saved");
+    assert.deepEqual(await nativeDownloads(popup), [...beforeNative, native]);
+    assert.deepEqual(diskSnapshot(), afterDisk);
+    check(id, "真实 UI 导出、保留分片与显式重试仅保存一次", true, JSON.stringify({ taskId, inputBytes, file }));
+  } finally {
+    if (gate) {
+      await gate.evaluate("globalThis.__vdTsRead.release()").catch(() => {});
+      await gate.close();
+    }
+    await page.close();
+  }
+}
+
 async function launchChromeStable() {
   const { chromium } = await import("playwright-core");
   const context = await chromium.launchPersistentContext(userDataDir, {
@@ -837,9 +1180,9 @@ async function launchChromeStable() {
 const staticServer = await startStaticServer({
   root: ROOT,
   port: PORT,
-  routes: recoveryRoutes,
+  routes: { ...recoveryRoutes, ...budgetRoutes },
   onRequest(_request, pathname) {
-    if (pathname.startsWith(`${NO_AUD_DIR}/`) && pathname.endsWith(".ts")) {
+    if ((pathname.startsWith(`${NO_AUD_DIR}/`) || pathname.startsWith("/e2e/ts-budget/")) && pathname.endsWith(".ts")) {
       segmentRequests.set(pathname, (segmentRequests.get(pathname) ?? 0) + 1);
     }
   },
@@ -866,7 +1209,7 @@ try {
 
   const popup = await openPopup(session.context, session.extensionId);
   let expected;
-  if (!mp4Only && !workerOnly) {
+  if (!focused) {
   const testPage = await session.context.newPage();
   await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
   await refreshFrom(popup, testPage);
@@ -962,22 +1305,29 @@ try {
   }
 
   const worker = session.context.serviceWorkers()[0];
-  if (!mp4Only && !workerOnly) await worker.evaluate(() => {
+  if (!focused) await worker.evaluate(() => {
     chrome.downloads.download = globalThis.__vdOrigDownload;
     globalThis.__vdDownloadHookInstalled = false;
   });
-  for (const scenario of workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
+  for (const scenario of largePlaylist || tsBudgetOnly ? [] : workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
     try {
       await runRecoveryCase({ context: session.context, popup, worker, expected, scenario });
     } catch (error) {
       check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
     }
   }
-  for (const scenario of workerOnly ? [] : noAudCases) {
+  for (const scenario of workerOnly || tsBudgetOnly || largePlaylist ? [] : noAudCases) {
     try {
       await runNoAudCase({ context: session.context, popup, scenario });
     } catch (error) {
       check(scenario.id, "MP4 失败并保存原始 TS", false, error.stack ?? String(error));
+    }
+  }
+  for (const scenario of largePlaylist ? [largeCase] : mp4Only || workerOnly ? [] : budgetCases) {
+    try {
+      await runTsBudgetCase({ context: session.context, popup, scenario });
+    } catch (error) {
+      check(scenario.id, "TS 转封装预算与取消 E2E", false, error.stack ?? String(error));
     }
   }
 } catch (error) {

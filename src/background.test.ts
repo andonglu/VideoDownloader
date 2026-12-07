@@ -212,6 +212,56 @@ async function send(message: unknown): Promise<unknown> {
   return response;
 }
 
+describe("TS 转封装消息", () => {
+  function budget(documentId: string, sender = offscreenSender) {
+    return new Promise((resolve) => {
+      if (!listener()({ type: "GET_TS_EXPORT_BUDGET", documentId, key: "ignored" }, sender, resolve)) {
+        resolve(undefined);
+      }
+    });
+  }
+
+  it("只为当前代 Offscreen 读取固定键，区分未设置和读取失败", async () => {
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
+    const get = vi.spyOn(env.chromeMock.storage.local, "get");
+    expect(await budget("fixture-offscreen", popupSender)).toBeUndefined();
+    expect(await budget("old-document")).toMatchObject({ ok: false });
+    expect(get).not.toHaveBeenCalled();
+    get.mockResolvedValueOnce({ tsExportBudgetMiB: { output: 480 } });
+    expect(await budget("fixture-offscreen")).toEqual({ ok: true, budget: { output: 480 } });
+    expect(get).toHaveBeenCalledWith("tsExportBudgetMiB");
+    get.mockResolvedValueOnce({});
+    expect(await budget("fixture-offscreen")).toEqual({ ok: true, budget: undefined });
+    get.mockRejectedValueOnce(new Error("storage failure"));
+    expect(await budget("fixture-offscreen")).toEqual({ ok: false, error: "无法读取 TS 转封装预算。" });
+  });
+
+  it("Offscreen 消失后不返回失效的转封装尝试", async () => {
+    const task = liveRecord({ status: "stopped", merge: { status: "merging", updatedAt: Date.now() },
+      tsExportAttempt: { id: "old-attempt", cancellable: true } });
+    await send({ type: "LIVE_RECORDING_UPDATED", task });
+    expect((await getAllUnifiedTasks()).find((item) => item.task.id === task.id)?.task)
+      .toMatchObject({ tsExportAttempt: { id: "old-attempt" } });
+    env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+    const exited = (await getAllUnifiedTasks()).find((item) => item.task.id === task.id)?.task;
+    expect(exited).toMatchObject({ status: "stopped" });
+    expect(exited).not.toHaveProperty("merge.status");
+    expect(exited).not.toHaveProperty("tsExportAttempt.id");
+  });
+
+  it("取消只转发现存文档，无应答不能当作成功", async () => {
+    const message = { type: "CANCEL_TS_EXPORT", taskId: "job", attemptId: "attempt", engine: "hls" };
+    expect(await send(message)).toMatchObject({ ok: false });
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
+    expect(env.sendMessage).not.toHaveBeenCalled();
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
+    expect(await send(message)).toMatchObject({ ok: false });
+    env.sendMessage.mockResolvedValueOnce({ ok: true });
+    expect(await send(message)).toEqual({ ok: true });
+    expect(env.sendMessage).toHaveBeenLastCalledWith({ ...message, type: "OFFSCREEN_CANCEL_TS_EXPORT" });
+  });
+});
+
 async function getDownloadTasks(
   tabId: number
 ): Promise<HlsDownloadTask[]> {

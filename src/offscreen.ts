@@ -108,7 +108,7 @@ import {
   mergeLiveTrack,
   readLiveTsParts,
 } from "./services/liveMerge";
-import { TS_EXPORT_BUDGET_KEY, tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
+import { tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
 import {
   buildExportFilename,
   verifyMergedBlob,
@@ -389,7 +389,8 @@ function update(
   const next: HlsDownloadTask = {
     ...task,
     ...patch,
-    updatedAt: Date.now(),
+    // 同次导出的开放、截止和清除快照可能在同一毫秒产生。
+    updatedAt: Math.max(Date.now(), task.updatedAt + (task.tsExportAttempt || patch.tsExportAttempt ? 1 : 0)),
   };
 
   tasks.set(taskId, next);
@@ -1718,25 +1719,25 @@ async function mergeTaskCore(taskId: string): Promise<{
   try {
     const result = await mergedProduct(taskId, "video");
 
-    // 产物保留给导出阶段，摘要通过任务广播回卡片
-    update(taskId, {
-      merge: {
-        status: "merged",
-        format: result.format,
-        remuxed: result.remuxed,
-        segmentCount: result.segmentCount,
-        bytes: result.bytes,
-        updatedAt: Date.now(),
-      },
-    });
-
-    // 先落库再触发导出，避免两次写入乱序覆盖。
-    await persistHlsExportPatch(taskId, { merge: tasks.get(taskId)?.merge }).catch((error) => {
+    const tsAttempt = tsExportAttempts.get(taskId);
+    tsAttempt?.controller.signal.throwIfAborted();
+    const merge: HlsMergeState = {
+      status: "merged",
+      format: result.format,
+      remuxed: result.remuxed,
+      segmentCount: result.segmentCount,
+      bytes: result.bytes,
+      updatedAt: Date.now(),
+    };
+    update(taskId, { merge });
+    if (tsAttempt) tsAttempt.merge = merge;
+    else await persistHlsExportPatch(taskId, { merge }).catch((error) => {
       console.warn("合并状态持久化失败：", error);
     });
 
     return { ok: true };
   } catch (error) {
+    closeTsExportCancellation(taskId, tsExportAttempts.get(taskId));
     const message = errorText(error);
 
     update(taskId, {
@@ -1792,15 +1793,10 @@ async function mergeTask(taskId: string, requested?: HlsOutputFormat, saveOrigin
         return { ok: false, error: errorText(error) };
       }
     }
-    const result = await mergeTaskCore(taskId);
-    if (!result.ok) {
-      return result;
-    }
-    const exportResult = await exportTaskCore(taskId);
-    if (!exportResult.ok) {
-      return exportResult;
-    }
-    return { ok: true };
+    return runTsExportAttempt(taskId, "hls", tasks.get(taskId)?.outputFormat === "mp4", async () => {
+      const result = await mergeTaskCore(taskId);
+      return result.ok ? exportTaskCore(taskId) : result;
+    });
   });
 }
 
@@ -1817,7 +1813,8 @@ async function setExportState(
   state: HlsExportState,
   publishOnWriteFailure = false
 ): Promise<void> {
-  const patch = kind === "audio" ? { audioExport: state } : { export: state };
+  const merge = tsExportAttempts.get(taskId)?.merge;
+  const patch = { ...(merge ? { merge } : {}), ...(kind === "audio" ? { audioExport: state } : { export: state }) };
   try {
     await persistHlsExportPatch(taskId, patch);
   } catch (error) {
@@ -1829,7 +1826,92 @@ async function setExportState(
 
 class TsTransmuxFailure extends Error {}
 
+type TsExportEngine = "hls" | "live";
+interface TsExportAttempt {
+  id: string;
+  engine: TsExportEngine;
+  controller: AbortController;
+  cancellable: boolean;
+  // 暂存此次合并摘要，到保存边界才与导出状态一起落库。
+  merge?: HlsMergeState;
+}
+const tsExportAttempts = new Map<string, TsExportAttempt>();
+
+function publishTsExportAttempt(taskId: string, engine: TsExportEngine, attempt?: TsExportAttempt) {
+  const updateTask = engine === "hls" ? update : updateLive;
+  const patch = {
+    tsExportAttempt: attempt && { id: attempt.id, cancellable: attempt.cancellable },
+  };
+  updateTask(taskId, patch);
+}
+
+/** 由持有 merge-export 锁的入口调用，直到取消收尾完成才释放锁。 */
+async function runTsExportAttempt(
+  taskId: string,
+  engine: TsExportEngine,
+  needed: boolean,
+  run: () => Promise<{ ok: boolean; error?: string }>,
+) {
+  if (!needed) return run();
+  const previousMerge = (engine === "hls" ? tasks : liveTasks).get(taskId)?.merge;
+  const attempt: TsExportAttempt = { id: crypto.randomUUID(), engine, controller: new AbortController(), cancellable: true };
+  tsExportAttempts.set(taskId, attempt);
+  publishTsExportAttempt(taskId, engine, attempt);
+  try {
+    const result = await run();
+    attempt.controller.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    if (!attempt.controller.signal.aborted) return { ok: false, error: errorText(error) };
+    (engine === "hls" ? merged : liveMerged).delete(taskId);
+    const updateTask = engine === "hls" ? update : updateLive;
+    const patch = { merge: previousMerge, tsExportAttempt: undefined };
+    updateTask(taskId, patch);
+    return { ok: true };
+  } finally {
+    tsExportAttempts.delete(taskId);
+    if (!attempt.controller.signal.aborted) publishTsExportAttempt(taskId, engine);
+  }
+}
+
+function cancelTsExport(taskId: string, attemptId: string, engine: TsExportEngine) {
+  const attempt = tsExportAttempts.get(taskId);
+  if (!attempt || attempt.id !== attemptId || attempt.engine !== engine || !attempt.cancellable) {
+    return { ok: false, error: "此转封装尝试已不可取消" };
+  }
+  attempt.cancellable = false;
+  attempt.controller.abort();
+  publishTsExportAttempt(taskId, engine, attempt);
+  return { ok: true };
+}
+
+function closeTsExportCancellation(taskId: string, attempt?: TsExportAttempt) {
+  if (!attempt) return;
+  attempt.controller.signal.throwIfAborted();
+  if (!attempt.cancellable) return;
+  attempt.cancellable = false;
+  publishTsExportAttempt(taskId, attempt.engine, attempt);
+}
+
+// READY/预算请求都是只读消息，不能中止浏览器端回包；取消只结束本次等待。
+async function waitForTsExportReply<T>(reply: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort!: () => void;
+  const abort = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    return await Promise.race([reply, abort]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function convertTsProduct(taskId: string, parts: AsyncIterable<Blob>): Promise<HlsMergeResult> {
+  const attempt = tsExportAttempts.get(taskId);
+  if (!attempt) throw new Error("缺少 TS 转封装尝试");
+  const signal = attempt.controller.signal;
   let segmentCount = 0;
   let inputFailure: { error: unknown } | undefined;
   async function* countParts() {
@@ -1845,13 +1927,23 @@ async function convertTsProduct(taskId: string, parts: AsyncIterable<Blob>): Pro
   }
   let blob: Blob;
   try {
-    let saved: Record<string, unknown> | undefined;
+    signal.throwIfAborted();
+    await waitForTsExportReply(ensureDocumentToken(), signal);
+    signal.throwIfAborted();
+    if (!offscreenDocumentId) throw new Error("无法读取 TS 导出预算：未取得 Offscreen 文档令牌");
+    let response: { ok?: boolean; budget?: unknown; error?: unknown } | undefined;
     try {
-      saved = await chrome.storage?.local?.get(TS_EXPORT_BUDGET_KEY);
-    } catch {
-      // 设置读取失败时使用默认预算。
+      response = await waitForTsExportReply(chrome.runtime.sendMessage({ type: "GET_TS_EXPORT_BUDGET", documentId: offscreenDocumentId }), signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new Error(`无法读取 TS 导出预算：${errorText(error)}`, { cause: error });
     }
-    blob = await transmuxTsToMp4(countParts(), tsExportBudget(saved?.[TS_EXPORT_BUDGET_KEY]));
+    signal.throwIfAborted();
+    if (response?.ok !== true) {
+      throw new Error(`无法读取 TS 导出预算：${typeof response?.error === "string" ? response.error : "未收到有效响应"}`);
+    }
+    blob = await transmuxTsToMp4(countParts(), { ...tsExportBudget(response.budget), signal });
+    signal.throwIfAborted();
   } catch (error) {
     // 分片读取或来源校验失败不是转封装器失败。
     if (inputFailure) throw inputFailure.error;
@@ -1881,6 +1973,7 @@ async function mergedProduct(
       ? await mergeTaskSegments(taskId, "audio")
       : await mergedVideoProduct(taskId);
 
+  tsExportAttempts.get(taskId)?.controller.signal.throwIfAborted();
   cache.set(taskId, product);
 
   return product;
@@ -1908,9 +2001,11 @@ async function exportTrack(
     attemptUrl: previous?.attemptUrl,
   };
 
+  const tsAttempt = tsExportAttempts.get(taskId);
   try {
     product = await mergedProduct(taskId, kind);
   } catch (error) {
+    closeTsExportCancellation(taskId, tsAttempt);
     const message = errorText(error);
 
     await setExportState(taskId, kind, {
@@ -1926,7 +2021,7 @@ async function exportTrack(
 
   const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
   return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
-    (state, fallback) => setExportState(taskId, kind, state, fallback));
+    (state, fallback) => setExportState(taskId, kind, state, fallback), tsAttempt);
 }
 
 /** 共用写入边界：保存意图先落库，派发后写入失败则保留对账所需信息。 */
@@ -1936,17 +2031,20 @@ async function saveMergedProduct(
   product: HlsMergeResult,
   filename: string,
   priorAttempt: Pick<HlsExportState, "filename" | "startedAt" | "attemptUrl">,
-  persist: (state: HlsExportState, publishOnWriteFailure?: boolean) => Promise<void>
+  persist: (state: HlsExportState, publishOnWriteFailure?: boolean) => Promise<void>,
+  tsAttempt?: TsExportAttempt,
 ): Promise<string | undefined> {
   let attempt: (typeof priorAttempt & ExportReceipt) | undefined;
   try {
     const integrity = await verifyMergedBlob(product.blob, product.format);
+    tsAttempt?.controller.signal.throwIfAborted();
     const objectUrl = URL.createObjectURL(product.blob);
     let outcome: ReturnType<typeof resolveSaveOutcome>;
 
     try {
       const startedAt = Date.now();
       const intent = { filename, startedAt, attemptUrl: objectUrl };
+      closeTsExportCancellation(taskId, tsAttempt);
       await persist({ ...intent, status: "saving", updatedAt: startedAt });
       attempt = intent;
 
@@ -1971,6 +2069,7 @@ async function saveMergedProduct(
     });
     return outcome.error;
   } catch (error) {
+    closeTsExportCancellation(taskId, tsAttempt);
     const message = errorText(error);
     // 保存意图写入失败未派发；派发后只能先回到待确认。兜底写也失败时，
     // 内存仍保留可信 ID，而已持久化的 saving 意图供下次恢复。
@@ -2041,9 +2140,12 @@ async function exportTask(taskId: string): Promise<{
   ok: boolean;
   error?: string;
 }> {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () =>
-    exportTaskCore(taskId)
-  );
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const task = tasks.get(taskId);
+    return runTsExportAttempt(taskId, "hls", task?.status === "completed" && task.outputFormat === "mp4" &&
+      task.export?.status !== "saved" && !blockedExportError(task.export, task.audioExport) && !merged.has(taskId),
+      () => exportTaskCore(taskId));
+  });
 }
 
 async function confirmTaskExports(taskId: string, engine: "hls" | "hls-live" | "dash") {
@@ -2912,7 +3014,7 @@ function updateLive(
   const next: LiveRecordingTask = {
     ...task,
     ...patch,
-    updatedAt: Date.now(),
+    updatedAt: Math.max(Date.now(), task.updatedAt + (task.tsExportAttempt || patch.tsExportAttempt ? 1 : 0)),
   };
 
   liveTasks.set(taskId, next);
@@ -3895,7 +3997,8 @@ async function setLiveExportState(
   state: HlsExportState,
   publishOnWriteFailure = false
 ): Promise<void> {
-  const patch = kind === "audio" ? { audioExport: state } : { export: state };
+  const merge = tsExportAttempts.get(taskId)?.merge;
+  const patch = { ...(merge ? { merge } : {}), ...(kind === "audio" ? { audioExport: state } : { export: state }) };
   try {
     await updateStoredLiveTask(taskId, patch);
   } catch (error) {
@@ -3922,10 +4025,10 @@ async function mergeLiveTaskCore(
     };
   }
 
-  await setLiveMergeState(taskId, {
-    status: "merging",
-    updatedAt: Date.now(),
-  });
+  const tsAttempt = tsExportAttempts.get(taskId);
+  const merging: HlsMergeState = { status: "merging", updatedAt: Date.now() };
+  if (tsAttempt) updateLive(taskId, { merge: merging });
+  else await setLiveMergeState(taskId, merging);
 
   liveMerged.delete(taskId);
   liveMergedAudio.delete(taskId);
@@ -3933,19 +4036,25 @@ async function mergeLiveTaskCore(
   try {
     const product = await mergedLiveVideoProduct(taskId, stored);
 
+    tsAttempt?.controller.signal.throwIfAborted();
     liveMerged.set(taskId, product);
 
-    await setLiveMergeState(taskId, {
+    const merge: HlsMergeState = {
       status: "merged",
       format: product.format,
       remuxed: product.remuxed,
       segmentCount: product.segmentCount,
       bytes: product.bytes,
       updatedAt: Date.now(),
-    });
+    };
+    if (tsAttempt) {
+      tsAttempt.merge = merge;
+      updateLive(taskId, { merge });
+    } else await setLiveMergeState(taskId, merge);
 
     return { ok: true };
   } catch (error) {
+    closeTsExportCancellation(taskId, tsAttempt);
     const message = errorText(error);
 
     await setLiveMergeState(taskId, {
@@ -3997,15 +4106,10 @@ async function mergeLiveTask(
         return { ok: false, error: errorText(error) };
       }
     }
-    const result = await mergeLiveTaskCore(taskId);
-    if (!result.ok) {
-      return result;
-    }
-    const exportResult = await exportLiveTaskCore(taskId);
-    if (!exportResult.ok) {
-      return exportResult;
-    }
-    return { ok: true };
+    return runTsExportAttempt(taskId, "live", liveTasks.get(taskId)?.outputFormat === "mp4", async () => {
+      const result = await mergeLiveTaskCore(taskId);
+      return result.ok ? exportLiveTaskCore(taskId) : result;
+    });
   });
 }
 
@@ -4029,6 +4133,7 @@ async function liveMergedProduct(
       ? await mergeLiveTrack(taskId, stored.audio as StoredLiveTrack)
       : await mergedLiveVideoProduct(taskId, stored);
 
+  tsExportAttempts.get(taskId)?.controller.signal.throwIfAborted();
   cache.set(taskId, product);
 
   return product;
@@ -4048,9 +4153,11 @@ async function exportLiveTrack(
     attemptUrl: previous?.attemptUrl,
   };
 
+  const tsAttempt = tsExportAttempts.get(taskId);
   try {
     product = await liveMergedProduct(taskId, kind, stored);
   } catch (error) {
+    closeTsExportCancellation(taskId, tsAttempt);
     const message = errorText(error);
     await setLiveExportState(taskId, kind, {
       status: "failed",
@@ -4064,7 +4171,7 @@ async function exportLiveTrack(
 
   const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
   return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
-    (state, fallback) => setLiveExportState(taskId, kind, state, fallback));
+    (state, fallback) => setLiveExportState(taskId, kind, state, fallback), tsAttempt);
 }
 
 async function exportLiveTaskCore(
@@ -4100,9 +4207,12 @@ async function exportLiveTaskCore(
 async function exportLiveTask(
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () =>
-    exportLiveTaskCore(taskId)
-  );
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const task = liveTasks.get(taskId);
+    return runTsExportAttempt(taskId, "live", task?.status === "stopped" && task.outputFormat === "mp4" &&
+      task.export?.status !== "saved" && !blockedExportError(task.export, task.audioExport) && !liveMerged.has(taskId),
+      () => exportLiveTaskCore(taskId));
+  });
 }
 
 
@@ -4636,6 +4746,14 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "OFFSCREEN_PING") {
       sendResponse({ ok: true });
 
+      return false;
+    }
+
+    if (message?.type === "OFFSCREEN_CANCEL_TS_EXPORT") {
+      const { taskId, attemptId, engine } = message;
+      sendResponse(typeof taskId === "string" && typeof attemptId === "string" && (engine === "hls" || engine === "live")
+        ? cancelTsExport(taskId, attemptId, engine)
+        : { ok: false, error: "无效的转封装取消请求" });
       return false;
     }
 
