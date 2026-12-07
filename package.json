@@ -21,6 +21,7 @@
     "e2e:v033:h3-restore": "node e2e/v033-h3-restore.mjs",
     "e2e:v034:worker-restart": "node e2e/v034-worker-restart.mjs",
     "e2e:v034:dispatch-recovery": "node e2e/v034-dispatch-recovery.mjs",
+    "e2e:v034:stream-ts": "node e2e/v033f2-export.mjs --stream-ts",
     "e2e:media:generate": "node e2e/media/generate.mjs",
     "e2e:media:verify": "node e2e/media/verify.mjs samples",
     "e2e:media": "node e2e/media/e2e.mjs",

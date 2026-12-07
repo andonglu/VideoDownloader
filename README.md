@@ -47,6 +47,12 @@
 
 如果流里带有独立音轨，下载时会一并获取。能够合成单一文件时，会复用为一个 MP4；否则音轨会另外保存。
 
+#### 流式保存原始 TS
+
+点播下载完成或直播录制结束后，可对符合条件的任务选择「流式保存原始 TS」：直接保存已下载的分片，不转封装，也不重新下载。仅支持分片齐全、时间线连续的单轨 MPEG-TS（同一轨可内含音视频）；不支持 fMP4、独立音轨、缺片或时间线断点。此限制只适用于流式保存，不改变普通导出支持的格式。
+
+若显示「保存结果待确认」，先点「确认保存结果」核对浏览器下载记录；待确认期间不会重新保存或自动回退。明确失败后，源分片仍保留，可手动重试流式保存，或在界面提供时改用普通「保存原格式」。MP4 转封装明确失败时，仍可选择「保存原始 TS（无需重新下载）」。
+
 ### DASH
 
 点击「下载」开始分片下载，状态栏会提示「已开始下载 DASH 分片…」。暂停、继续、取消与 HLS 类似。下载完成后会自动合并并保存。若合并失败，可点「重新合并」；保存失败可「重试保存」，保存成功后可「重新导出」。
@@ -139,6 +145,34 @@ Windows（build 26300）、Node.js 24.14.0、npm 11.9.0；Chrome 158.0.8127.38 �
 本地媒体回归在 Chrome / Edge 各通过 84 项断言：MP4/WebM 原生直链 13 项，HLS TS/fMP4、独立音轨和 AES-128 点播 31 项，HLS TS/fMP4 直播刷新及产物验证 25 项，DASH 普通分片、独立音视频、SIDX 严格 Range 及产物验证 15 项。直链验证了落盘字节；流媒体校验包括完整解码。直播夹具的首轮运行有浏览器通道配置问题，修正夹具后在系统 Chrome / Edge 重跑通过。未验证特定站点，也未在本轮复测 HLS BYTERANGE 或 SAMPLE-AES-CTR。复跑媒体用例时，将 `ffmpeg` / `ffprobe` 加入 `PATH`，以 `VD_BROWSER_CHANNEL` 选 `chrome` / `msedge`；普通文件测试使用 `E2E_CHANNEL`，可用 `VD_DIRECT_WEBM` 指向自备或生成的 WebM 样本。
 
 使用 FFmpeg / FFprobe 9.1（通过 `VD_TS_FFMPEG` / `VD_TS_FFPROBE` 指定）运行修复后的 `npm run verify`：43 个测试文件、745 项全通过，构建及权限清单检查通过。2023-02-13 版 FFprobe 在 `s4-audio` 导出首个音频包未报告时长，该环境的原断言仍失败。
+
+### V0.3.4 流式 TS 专项验收
+
+在要验收的工作树根目录准备依赖、夹具和构建。基础用例读取 `e2e/media/samples/s1-ts/index.m3u8` 及同目录 TS 分片；若缺少夹具，将 `ffmpeg` 和 `ffprobe` 加入 `PATH` 后运行 `npm run e2e:media:generate`。夹具已具备时，基础验收本身不需要 FFmpeg。
+
+在 PowerShell 中依次运行（需已安装 Chrome 和 Edge）：
+
+```powershell
+npm install
+# 缺少夹具时：npm run e2e:media:generate
+npm run build
+$env:E2E_CHANNEL = 'chrome'
+npm run e2e:v034:stream-ts
+$env:E2E_CHANNEL = 'msedge'
+npm run e2e:v034:stream-ts
+```
+
+基础用例覆盖点播、直播手动停止、保存回执丢失后对账，以及暂存中断后手动重试；检查只落盘一份 TS、字节与分片顺序一致，且保留源分片、不重新请求。
+
+可在执行双浏览器命令前按需设置以下 PowerShell 环境变量：
+
+| 变量 | 用途 |
+| --- | --- |
+| `VD_TS_LARGE_PLAYLIST` | 追加大文件点播用例，例如 `$env:VD_TS_LARGE_PLAYLIST = 'D:/fixtures/large-ts/index.m3u8'`。使用含 `#EXT-X-ENDLIST` 的连续 TS 媒体清单，至少两片，直接引用同目录的 `.ts` 文件名。 |
+| `VD_TS_LARGE_SEGMENTS` | 只取大清单开头的连续分片，例如 `$env:VD_TS_LARGE_SEGMENTS = '31'`；默认取全部，取值至少为 2 且不超过清单分片数。 |
+| `FFMPEG` | 可选，指定 `ffmpeg.exe` 的绝对路径；仅在追加大文件用例时用于对落盘 TS 进行完整解码检查，不是夹具生成器的配置。 |
+| `VD_E2E_PORT` | 本地夹具服务器端口，默认 `8097`；端口被占用时可另设。 |
+| `VD_RC_DIST` | 含 `manifest.json` 的已解压扩展绝对路径；未设置时使用当前工作树的 `dist`。 |
 
 ### TS 大文件验收与已知问题
 

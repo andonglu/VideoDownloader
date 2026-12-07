@@ -19,10 +19,14 @@
  * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
  * 也可用 VD_RC_DIST 指向已解压的候选扩展。
  * --stream-ts 独立验收流式保存，不需要 FFmpeg；VD_TS_LARGE_PLAYLIST 可追加大 VOD 用例。
+ * --stream-ts-capacity <MiB> 只跑单档容量，需 VD_TS_LARGE_PLAYLIST、FFMPEG；
+ * VD_TS_CAPACITY_ROOT 指定容量数据目录，E2E_CHANNEL=chrome/msedge 指定浏览器。
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import fs from "node:fs";
@@ -55,16 +59,29 @@ const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
 const mp4Only = process.env.VD_MP4_ONLY === "1";
 const workerOnly = process.env.VD_EXPORT_WORKER_ONLY === "1";
-const streamTsOnly = process.argv.includes("--stream-ts");
+const capacityArg = process.argv.indexOf("--stream-ts-capacity");
+const capacityMiB = capacityArg < 0 ? null : Number(process.argv[capacityArg + 1]);
+const streamTsOnly = capacityMiB !== null || process.argv.includes("--stream-ts");
 const largePlaylist = process.env.VD_TS_LARGE_PLAYLIST;
+const capacityRoot = process.env.VD_TS_CAPACITY_ROOT || os.tmpdir();
+if (capacityMiB !== null) {
+  assert.ok([100, 512, 2048, 5120].includes(capacityMiB), "容量须为 100/512/2048/5120 MiB");
+  assert.ok(largePlaylist && process.env.FFMPEG, "容量专跑需要 VD_TS_LARGE_PLAYLIST 和 FFMPEG");
+  assert.ok(["chrome", "msedge", "edge"].includes(selected), "容量专跑需要 Chrome 或 Edge");
+  const { bavail, bsize } = fs.statfsSync(capacityRoot, { bigint: true });
+  const free = bavail * bsize;
+  const required = BigInt(4 * capacityMiB + 2048) * 1048576n;
+  console.log(JSON.stringify({ capacityMiB, capacityRoot, freeBytes: String(free), requiredBytes: String(required) }));
+  assert.ok(free >= required, "容量目录磁盘余量不足（源缓存、OPFS、下载和临时写入）");
+}
 const focused = mp4Only || workerOnly || streamTsOnly || !!largePlaylist;
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
-  path.join(os.tmpdir(), "vd-e2e-f2-export-profile-")
+  path.join(capacityMiB === null ? os.tmpdir() : capacityRoot, "vd-e2e-f2-export-profile-")
 );
 const downloadsPath = fs.mkdtempSync(
-  path.join(os.tmpdir(), "vd-e2e-f2-export-downloads-")
+  path.join(capacityMiB === null ? os.tmpdir() : capacityRoot, "vd-e2e-f2-export-downloads-")
 );
 
 const { check, finish } = createChecker();
@@ -294,13 +311,60 @@ const recoveryRoutes = Object.fromEntries([...recoveryCases, workerCase, ...noAu
   }],
 ]));
 
-const streamCases = [
+const streamMatrix = [
+  { phase: "init-read", action: "cancel" },
+  { phase: "prepare", action: "cancel" },
+  { phase: "stage-directory", action: "cancel", live: true },
+  { phase: "stage-journal", action: "cancel", live: true },
+  { phase: "file-handle", action: "cancel" },
+  { phase: "writable", action: "cancel", live: true },
+  { phase: "segment-read", action: "cancel" },
+  { phase: "chunk-read", action: "cancel", live: true },
+  { phase: "write", action: "worker-cancel" },
+  { phase: "close", action: "cancel", live: true },
+  { phase: "file-read", action: "cancel" },
+  { phase: "intent-journal", action: "cancel", live: true },
+  { phase: "dispatch", action: "late-cancel", live: true },
+  { phase: "receipt", action: "late-cancel" },
+  { phase: "stage-journal", action: "abort-idb" },
+  { phase: "write", action: "quota", live: true },
+  { phase: "intent-journal", action: "abort-idb", live: true },
+  { phase: "terminal-journal", action: "abort-idb" },
+  { phase: "cleanup", action: "remove-failure", live: true },
+  { phase: "native", action: "interrupt" },
+  { phase: "intent-journal", action: "offscreen-exit" },
+  { phase: "writable", action: "browser-restart" },
+  { phase: "intent-journal", action: "browser-restart", live: true },
+].map((row) => ({ ...row,
+  id: `STREAM-TS-${row.action}-${row.phase}`.toUpperCase(),
+  filename: `stream-ts-${row.action}-${row.phase}.m3u8`, matrix: true,
+}));
+
+const capacityCase = { id: `STREAM-TS-CAPACITY-${capacityMiB}MIB`, filename: "stream-ts-large.m3u8", large: true };
+const streamCases = capacityMiB !== null ? [capacityCase] : [
   { id: "STREAM-TS-VOD", filename: "stream-ts-vod.m3u8" },
   { id: "STREAM-TS-LIVE-STOP", filename: "stream-ts-live-stop.m3u8", live: true },
   { id: "STREAM-TS-PENDING", filename: "stream-ts-pending.m3u8", live: true, fault: "receipt" },
   { id: "STREAM-TS-REBUILD", filename: "stream-ts-rebuild.m3u8", fault: "staging" },
+  ...streamMatrix,
   ...(largePlaylist ? [{ id: "STREAM-TS-LARGE", filename: "stream-ts-large.m3u8", large: true }] : []),
 ];
+function* nullPackets(bytes) {
+  // MPEG-TS PID 0x1fff stuffing; keep original A/V and timestamps intact.
+  const block = Buffer.alloc(188 * 256, 0xff);
+  for (let i = 0; i < block.length; i += 188) block.set([0x47, 0x1f, 0xff, 0x10], i);
+  while (bytes > 0) {
+    const count = Math.min(bytes, block.length);
+    yield block.subarray(0, count);
+    bytes -= count;
+  }
+}
+
+async function* fixtureChunks(file, padding = 0) {
+  yield* fs.createReadStream(file);
+  yield* nullPackets(padding);
+}
+
 const streamRoutes = {};
 const streamMedia = new Map();
 for (const { filename, live, large } of streamTsOnly ? streamCases : []) {
@@ -308,7 +372,20 @@ for (const { filename, live, large } of streamTsOnly ? streamCases : []) {
   const source = large ? fs.readFileSync(largePlaylist, "utf8") : tsPlaylist;
   const dir = large ? path.dirname(path.resolve(largePlaylist)) : path.join(ROOT, SAMPLE_DIR);
   const sourceParts = listFixtureSegments(source);
-  const limit = large ? Number(process.env.VD_TS_LARGE_SEGMENTS ?? sourceParts.length) : sourceParts.length;
+  const targetBytes = capacityMiB === null ? null : Math.ceil(capacityMiB * 1048576 / 188) * 188;
+  let sourceBytes = 0;
+  let capacityLimit = 0;
+  if (targetBytes !== null) {
+    for (const name of sourceParts) {
+      assert.match(name, /^[\w.-]+\.ts$/);
+      const bytes = fs.statSync(path.join(dir, name)).size;
+      if (sourceBytes + bytes > targetBytes) break;
+      sourceBytes += bytes;
+      capacityLimit++;
+    }
+    assert.ok(capacityLimit < sourceParts.length || sourceBytes === targetBytes, "真实媒体不足以覆盖容量档");
+  }
+  const limit = targetBytes !== null ? capacityLimit : large ? Number(process.env.VD_TS_LARGE_SEGMENTS ?? sourceParts.length) : sourceParts.length;
   assert.ok(Number.isSafeInteger(limit) && limit >= 2 && limit <= sourceParts.length, "TS 夹具分片数无效（至少两片）");
   const names = sourceParts.slice(0, limit);
   let entries = 0;
@@ -327,22 +404,26 @@ for (const { filename, live, large } of streamTsOnly ? streamCases : []) {
   streamRoutes[`${prefix}/${filename}`] = {
     headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" }, body: playlist,
   };
-  const parts = names.map((name) => {
+  const parts = names.map((name, index) => {
     assert.match(name, /^[\w.-]+\.ts$/, "测试清单应只使用本地 TS 文件名");
     const url = `${prefix}/${name}`;
     const file = path.join(dir, name);
-    const size = fs.statSync(file).size;
-    assert.ok(size > 0 && size % 188 === 0, `夹具分片未按 TS 包对齐：${file}`);
+    const fileBytes = fs.statSync(file).size;
+    assert.ok(fileBytes > 0 && fileBytes % 188 === 0, `夹具分片未按 TS 包对齐：${file}`);
+    // Put the final sub-segment of stuffing on the first part so the tail
+    // remains real A/V and the decoder must traverse the whole media timeline.
+    const padding = targetBytes !== null && index === 0 ? targetBytes - sourceBytes : 0;
+    const size = fileBytes + padding;
     streamRoutes[url] = {
       handler(_request, response) {
         response.writeHead(200, { "content-type": "video/mp2t", "cache-control": "no-store", "content-length": size });
-        const stream = fs.createReadStream(file);
+        const stream = padding ? Readable.from(fixtureChunks(file, padding)) : fs.createReadStream(file);
         response.on("close", () => stream.destroy());
         stream.on("error", (error) => response.destroy(error));
         stream.pipe(response);
       },
     };
-    return { url, file, size };
+    return { url, file, size, padding };
   });
   streamMedia.set(filename, parts);
 }
@@ -461,7 +542,7 @@ async function attachOffscreen(context, popup, documentUrl) {
     ({ sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: false }));
     let commandId = 0;
     return {
-      async evaluate(expression) {
+      async command(method, params = {}) {
         const id = ++commandId;
         let listener;
         let timer;
@@ -473,21 +554,24 @@ async function attachOffscreen(context, popup, documentUrl) {
               if (reply.id === id) resolve(reply);
             };
             cdp.on("Target.receivedMessageFromTarget", listener);
-            timer = setTimeout(() => reject(new Error("Offscreen Runtime.evaluate 超时")), 5000);
+            timer = setTimeout(() => reject(new Error(`Offscreen ${method} 超时`)), 5000);
           });
           const [, reply] = await Promise.all([
             cdp.send("Target.sendMessageToTarget", {
               sessionId,
-              message: JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true } }),
+              message: JSON.stringify({ id, method, params }),
             }),
             answer,
           ]);
           assert.ok(!reply.error && !reply.result?.exceptionDetails, JSON.stringify(reply));
-          return reply.result.result.value;
+          return reply.result;
         } finally {
           clearTimeout(timer);
           cdp.off("Target.receivedMessageFromTarget", listener);
         }
+      },
+      async evaluate(expression) {
+        return (await this.command("Runtime.evaluate", { expression, returnByValue: true })).result.value;
       },
       async close() {
         await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
@@ -967,8 +1051,9 @@ const offscreenContexts = (popup) => popup.evaluate(() => chrome.runtime.getCont
 async function fingerprintFiles(files) {
   const hash = createHash("sha256");
   let bytes = 0;
-  for (const file of files) {
-    for await (const chunk of fs.createReadStream(file)) {
+  for (const entry of files) {
+    const { file, padding } = typeof entry === "string" ? { file: entry } : entry;
+    for await (const chunk of fixtureChunks(file, padding)) {
       bytes += chunk.length;
       hash.update(chunk);
     }
@@ -999,11 +1084,249 @@ function listStreamStages(popup) {
   });
 }
 
+async function armStreamMatrixGate(context, popup, documentUrl, config) {
+  const target = await attachOffscreen(context, popup, documentUrl);
+  try {
+    await target.evaluate(`(${(({ taskId, phase, action, sizes, store }) => {
+      const gate = globalThis.__vdStreamMatrix = { sent: [], revoked: [], aborts: 0 };
+      const undo = [];
+      let resume;
+      const stageName = (name) => /^[a-f0-9-]{36}\.ts$/i.test(name);
+      const patch = (object, method, wrapper) => {
+        const original = object[method];
+        object[method] = wrapper(original);
+        undo.push(() => { object[method] = original; });
+      };
+      const enter = (detail = {}) => { gate.hit = { phase, ...detail }; };
+      const pause = (detail) => { enter(detail); return new Promise((resolve) => { resume = resolve; }); };
+      gate.release = () => { resume?.(); return true; };
+      gate.dispose = () => { while (undo.length) undo.pop()(); return gate.release(); };
+      patch(chrome.runtime, "sendMessage", (original) => function (message, ...args) {
+        if (message?.type !== "EXPORT_MERGED_BLOB" || message.taskId !== taskId) {
+          return original.call(this, message, ...args);
+        }
+        const dispatch = () => {
+          gate.sent.push({ url: message.url, filename: message.filename });
+          return original.call(this, message, ...args);
+        };
+        if (phase === "dispatch" && !gate.hit) return pause({ url: message.url }).then(dispatch);
+        const reply = dispatch();
+        if (phase !== "receipt" || gate.hit) return reply;
+        return Promise.resolve(reply).then(async (value) => { await pause({ reply: value }); return value; });
+      });
+      patch(URL, "revokeObjectURL", (original) => function (url) {
+        gate.revoked.push(url);
+        return original.call(this, url);
+      });
+      if (phase === "prepare") {
+        patch(StorageManager.prototype, "getDirectory", (original) => async function (...args) {
+          const root = await original.apply(this, args);
+          if (!gate.hit) await pause();
+          return root;
+        });
+      }
+      if (phase === "stage-directory") {
+        patch(FileSystemDirectoryHandle.prototype, "getDirectoryHandle", (original) => async function (name, ...args) {
+          const directory = await original.call(this, name, ...args);
+          if (name === "stream-ts" && !gate.hit) await pause();
+          return directory;
+        });
+      }
+      if (phase === "file-handle") {
+        patch(FileSystemDirectoryHandle.prototype, "getFileHandle", (original) => async function (name, ...args) {
+          const handle = await original.call(this, name, ...args);
+          if (this.name === "stream-ts" && stageName(name) && !gate.hit) await pause({ stage: name });
+          return handle;
+        });
+      }
+      patch(FileSystemFileHandle.prototype, "createWritable", (original) => async function (...args) {
+        const writable = await original.apply(this, args);
+        if (!stageName(this.name)) return writable;
+        const stage = this.name;
+        const abort = writable.abort.bind(writable);
+        const write = writable.write.bind(writable);
+        const close = writable.close.bind(writable);
+        writable.abort = (...params) => { gate.aborts++; return abort(...params); };
+        writable.write = async (chunk) => {
+          if (phase === "write" && !gate.hit && action === "quota") {
+            enter({ stage });
+            throw new DOMException("E2E: quota", "QuotaExceededError");
+          }
+          await write(chunk);
+          if (phase === "write" && !gate.hit) await pause({ stage, bytes: chunk.byteLength });
+        };
+        writable.close = async () => {
+          await close();
+          if (phase === "close" && !gate.hit) await pause({ stage });
+        };
+        if (phase === "writable" && !gate.hit) await pause({ stage });
+        return writable;
+      });
+      if (phase === "file-read") {
+        patch(FileSystemFileHandle.prototype, "getFile", (original) => async function (...args) {
+          const file = await original.apply(this, args);
+          if (stageName(this.name) && !gate.hit) await pause({ stage: this.name, bytes: file.size });
+          return file;
+        });
+      }
+      if (phase === "chunk-read") {
+        patch(Blob.prototype, "arrayBuffer", (original) => async function (...args) {
+          const buffer = await original.apply(this, args);
+          if (!gate.hit && sizes.includes(buffer.byteLength)) await pause({ bytes: buffer.byteLength });
+          return buffer;
+        });
+      }
+      // 只推迟真实 IDB 回调，不保持事务打开；其他连接仍可读取已提交的记录。
+      const deferCallback = (object, prototype, property, detail) => {
+        const { get, set } = Object.getOwnPropertyDescriptor(prototype, property);
+        Object.defineProperty(object, property, {
+          get() { return get.call(this); },
+          set(callback) {
+            set.call(this, function (event) { void pause(detail).then(() => callback.call(this, event)); });
+          },
+        });
+      };
+      if (phase === "segment-read" || phase === "init-read") {
+        patch(IDBObjectStore.prototype, "get", (original) => function (key) {
+          const request = original.call(this, key);
+          const type = phase === "init-read" ? "init" : "media";
+          if (this.name === "segments" && key?.[0] === taskId && key[1] === type && !gate.hit) {
+            deferCallback(request, IDBRequest.prototype, "onsuccess", { index: key[2] });
+          }
+          return request;
+        });
+      }
+      if (phase.endsWith("-journal")) {
+        patch(IDBObjectStore.prototype, "put", (original) => function (record, ...args) {
+          const request = original.call(this, record, ...args);
+          const state = record?.export;
+          if (gate.hit || this.name !== store || record?.taskId !== taskId || !state?.streamStage) return request;
+          const boundary = state.status === "saved" ? "terminal-journal" : state.status === "saving" ?
+            (state.attemptUrl ? "intent-journal" : "stage-journal") : null;
+          if (boundary !== phase) return request;
+          const detail = { stage: state.streamStage, url: state.attemptUrl };
+          if (action === "abort-idb") {
+            enter(detail);
+            this.transaction.abort();
+          } else {
+            deferCallback(this.transaction, IDBTransaction.prototype, "oncomplete", detail);
+          }
+          return request;
+        });
+      }
+      if (phase === "cleanup") {
+        patch(FileSystemDirectoryHandle.prototype, "removeEntry", (original) => function (name, ...args) {
+          if (this.name === "stream-ts" && stageName(name) && !gate.hit) {
+            enter({ stage: name });
+            return Promise.reject(new DOMException("E2E: removeEntry", "NoModificationAllowedError"));
+          }
+          return original.call(this, name, ...args);
+        });
+      }
+      return true;
+    }).toString()})(${JSON.stringify(config)})`);
+    return target;
+  } catch (error) {
+    await target.close();
+    throw error;
+  }
+}
+
+async function capacitySampler(context, popup) {
+  const query = promisify(execFile);
+  const browser = selected === "chrome" ? "chrome" : "msedge";
+  const cdp = await context.browser().newBrowserCDPSession();
+  let browserVersion, pid;
+  try {
+    browserVersion = (await cdp.send("Browser.getVersion")).product;
+    pid = (await cdp.send("SystemInfo.getProcessInfo")).processInfo.find(({ type }) => type === "browser")?.id;
+    assert.ok(pid, "CDP 未返回浏览器根 PID");
+  } finally { await cdp.detach(); }
+  const command = `
+    $ErrorActionPreference = 'Stop'
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name = '${browser}.exe' OR Name = 'crashpad_handler.exe'")
+    $ids = [System.Collections.Generic.HashSet[int]]::new()
+    [void]$ids.Add(${pid})
+    do {
+      $before = $ids.Count
+      foreach ($row in $rows) { if ($ids.Contains($row.ParentProcessId)) { [void]$ids.Add($row.ProcessId) } }
+    } until ($before -eq $ids.Count)
+    $processes = @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
+    if (${pid} -notin $processes.Id) { throw 'browser root not found' }
+    @{processes=$processes.Count; workingSetBytes=($processes.WorkingSet64 | Measure-Object -Sum).Sum; privateBytes=($processes.PrivateMemorySize64 | Measure-Object -Sum).Sum} | ConvertTo-Json -Compress
+  `;
+  const samples = path.join(userDataDir, "..", `${capacityMiB}-${selected}-${path.basename(userDataDir)}.ndjson`);
+  let phase = "baseline", target, pending, timer;
+  const peaks = {};
+  const log = (record) => fs.appendFileSync(samples, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
+  async function sample() {
+    const started = Date.now();
+    const label = phase;
+    const row = { phase: label, elapsedMs: started };
+    await Promise.all([
+      query("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command], { timeout: 10000, windowsHide: true })
+        .then(({ stdout }) => Object.assign(row, JSON.parse(stdout)))
+        .catch((error) => { row.processError = error.message; }),
+      (async () => {
+        try {
+          target ??= await attachOffscreen(context, popup, new URL("offscreen.html", popup.url()).href);
+          const heap = await target.command("Runtime.getHeapUsage");
+          row.offscreenHeapUsedBytes = heap.usedSize;
+          row.offscreenBackingStorageBytes = heap.backingStorageSize;
+        } catch (error) { row.heapUnavailable = error.message; }
+      })(),
+    ]);
+    row.elapsedMs = Date.now() - started;
+    const peak = peaks[label] ??= { samples: 0, processSamples: 0, heapSamples: 0 };
+    peak.samples++;
+    if (row.workingSetBytes !== undefined) peak.processSamples++;
+    if (row.offscreenHeapUsedBytes !== undefined) peak.heapSamples++;
+    for (const key of ["workingSetBytes", "privateBytes", "offscreenHeapUsedBytes", "offscreenBackingStorageBytes"]) {
+      if (row[key] !== undefined) peak[key] = Math.max(peak[key] ?? 0, row[key]);
+    }
+    log(row);
+  }
+  log({ browserVersion, pid });
+  await sample();
+  return {
+    peaks, samples, log,
+    async phase(value) {
+      clearInterval(timer);
+      await pending;
+      phase = value;
+      pending = sample();
+      timer = setInterval(() => { if (!pending) tick(); }, 1000);
+      function tick() { pending = sample().finally(() => { pending = undefined; }); }
+      pending = pending.finally(() => { pending = undefined; });
+    },
+    async watchStage() {
+      target ??= await attachOffscreen(context, popup, new URL("offscreen.html", popup.url()).href);
+      // Observe the actual OPFS File opened by production, without delaying export or reading its contents.
+      await target.evaluate(`(${(() => {
+        const original = FileSystemFileHandle.prototype.getFile;
+        FileSystemFileHandle.prototype.getFile = async function (...args) {
+          const file = await original.apply(this, args);
+          if (/^[a-f0-9-]{36}\.ts$/i.test(this.name)) globalThis.__vdCapacityStage = { name: this.name, bytes: file.size };
+          return file;
+        };
+      }).toString()})()`);
+    },
+    stage() { return target.evaluate("globalThis.__vdCapacityStage"); },
+    async stop() {
+      clearInterval(timer);
+      await pending;
+      await target?.close();
+      console.log(JSON.stringify({ browserVersion, pid, memory: peaks, samples }));
+    },
+  };
+}
+
 async function runStreamTsCase({ context, popup, scenario }) {
   const { id, filename, live, fault, large } = scenario;
-  const timeout = large ? 180000 : 30000;
+  const timeout = capacityMiB !== null ? 600000 : large ? 180000 : 30000;
   const parts = streamMedia.get(filename);
-  const expected = await fingerprintFiles(parts.map(({ file }) => file));
+  const expected = await fingerprintFiles(parts);
+  if (capacityMiB !== null) console.log(JSON.stringify({ expected, segments: parts.length, paddingBytes: parts[0].padding }));
   const requestCounts = () => parts.map(({ url }) => segmentRequests.get(url) ?? 0);
   const beforeDisk = await streamDiskSnapshot();
   const beforeNative = await nativeDownloads(popup);
@@ -1011,7 +1334,7 @@ async function runStreamTsCase({ context, popup, scenario }) {
   const previousIds = new Set(beforeNative.map(({ id }) => id));
   const newNative = async () => (await nativeDownloads(popup)).filter(({ id }) => !previousIds.has(id));
   const page = await context.newPage();
-  let hook;
+  let hook, sampler, stage, exportMs, decode, fetchStarted, exportStarted;
   try {
     await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
     await refreshFrom(popup, page);
@@ -1021,6 +1344,11 @@ async function runStreamTsCase({ context, popup, scenario }) {
     const exportNode = (state) => task.and(card.locator(live ? `[data-live-export="${state}"]` : `[data-export-status="${state}"]`));
     const stem = path.parse(filename).name;
     await card.getByLabel("文件名（不含扩展名）").fill(stem, { timeout });
+    if (capacityMiB !== null) {
+      sampler = await capacitySampler(context, popup);
+      await sampler.phase("fetch");
+      fetchStarted = Date.now();
+    }
     await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout });
     if (live) {
       await card.locator(`[data-live-segments="${parts.length}"]`).waitFor({ timeout });
@@ -1035,6 +1363,11 @@ async function runStreamTsCase({ context, popup, scenario }) {
       return record?.status === status && predicate(record.export) && record;
     }, timeout);
     await waitTask("任务终态已落库且未自动保存", (state) => state === undefined);
+    if (sampler) {
+      await sampler.phase("source-check");
+      const storage = await popup.evaluate(() => navigator.storage.estimate());
+      console.log(JSON.stringify({ phase: "fetch-complete", ms: Date.now() - fetchStarted, storage }));
+    }
     assert.deepEqual(await newNative(), []);
     assert.deepEqual(listDownloadedFiles(downloadsPath), Object.keys(beforeDisk));
     const fetched = requestCounts();
@@ -1147,11 +1480,23 @@ async function runStreamTsCase({ context, popup, scenario }) {
     } else if (!large) {
       await card.getByRole("button", { name: "流式保存原始 TS", exact: true }).click({ timeout });
     } else {
+      if (sampler) {
+        await sampler.watchStage();
+        await sampler.phase("export");
+        exportStarted = Date.now();
+      }
       const reply = await start();
       assert.equal(reply?.ok, true, JSON.stringify(reply));
     }
     native ??= await waitNative();
     const saved = await waitTask("已保存且暂存引用已清除", (state) => state?.status === "saved" && !state.streamStage);
+    if (sampler) {
+      exportMs = Date.now() - exportStarted;
+      stage = await sampler.stage();
+      await sampler.phase("verify");
+      assert.equal(stage?.bytes, expected.bytes, "实际 OPFS 暂存文件长度");
+      console.log(JSON.stringify({ phase: "export-complete", exportMs, stage, native }));
+    }
     assertIntent(saved.export, native);
     assert.equal(saved.export.chromeDownloadId, native.id);
     assert.match(saved.export.integrity ?? "", /TS 包同步与暂存字节数/);
@@ -1164,13 +1509,492 @@ async function runStreamTsCase({ context, popup, scenario }) {
     // 比较按清单顺序产生的完整 SHA-256 和字节数；同时断言隔离目录恰好多一个文件。
     const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
     if (large && process.env.FFMPEG) {
-      const progress = execFileSync(process.env.FFMPEG, ["-v", "error", "-progress", "pipe:1", "-i", native.filename, "-f", "null", "-"], { encoding: "utf8", timeout });
-      assert.match(progress, /progress=end/);
+      const args = ["-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-progress", "pipe:1", "-i", native.filename,
+        "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"];
+      const started = Date.now();
+      const { stdout } = await promisify(execFile)(process.env.FFMPEG, args, { encoding: "utf8", timeout });
+      assert.match(stdout, /^progress=end\s*$/m);
+      const frames = Number([...stdout.matchAll(/^frame=(\d+)/gm)].at(-1)?.[1]);
+      const durationUs = Number([...stdout.matchAll(/^out_time_us=(\d+)/gm)].at(-1)?.[1]);
+      assert.ok(frames > 0 && durationUs > 0);
+      decode = { frames, durationUs, ms: Date.now() - started };
     }
-    check(id, "原生只落盘一份 .ts，字节及顺序一致，保留源分片", true, JSON.stringify({ taskId, fault, nativeId: native.id, file, segmentRequests: fetched, ...(large && process.env.FFMPEG ? { decoded: true } : {}) }));
+    check(id, "原生只落盘一份 .ts，字节及顺序一致，保留源分片", true, JSON.stringify({ taskId, fault, nativeId: native.id, file, segmentRequests: fetched, decode, exportMs, stage }));
   } finally {
+    await sampler?.stop();
     await hook?.close();
     await page.close();
+  }
+}
+
+async function runStreamTsMatrixCase({ context, popup, scenario }) {
+  const { id, filename, phase, action, live } = scenario;
+  const engine = live ? "live" : "hls";
+  const timeout = 30000;
+  const parts = streamMedia.get(filename);
+  const expected = await fingerprintFiles(parts.map(({ file }) => file));
+  const requestCounts = () => parts.map(({ url }) => segmentRequests.get(url) ?? 0);
+  const beforeDisk = await streamDiskSnapshot();
+  const beforeStages = await listStreamStages(popup);
+  const previousIds = new Set((await nativeDownloads(popup)).map(({ id }) => id));
+  const newNative = async () => (await nativeDownloads(popup)).filter(({ id }) => !previousIds.has(id));
+  const page = await context.newPage();
+  let gate;
+  let pending;
+  const dispose = async () => {
+    if (!gate) return;
+    const current = gate;
+    gate = undefined;
+    try { await current.evaluate("globalThis.__vdStreamMatrix.dispose()"); }
+    finally { await current.close(); }
+  };
+  const inspect = () => gate.evaluate("(({ hit, sent, revoked, aborts }) => ({ hit, sent, revoked, aborts }))(globalThis.__vdStreamMatrix)");
+  try {
+    await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    await refreshFrom(popup, page);
+    const card = popup.locator(".video-card").filter({ hasText: filename });
+    const status = live ? "stopped" : "completed";
+    const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    const cancelButton = card.getByRole("button", { name: "取消流式保存", exact: true });
+    await card.getByLabel("文件名（不含扩展名）").fill(path.parse(filename).name, { timeout });
+    await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout });
+    if (live) {
+      await card.locator(`[data-live-segments="${parts.length}"]`).waitFor({ timeout });
+      await card.getByRole("button", { name: "停止录制", exact: true }).click({ timeout });
+    }
+    await task.waitFor({ timeout });
+    const taskId = await getTaskId(popup, filename);
+    assert.ok(taskId);
+    const readTask = () => persistedTask(popup, taskId, live);
+    const waitState = (label, predicate) => until(`${id} ${label}`, async () => {
+      const record = await readTask();
+      return record?.status === status && predicate(record.export) && record;
+    }, timeout);
+    await waitState("源任务已落库", (state) => state === undefined);
+    const fetched = requestCounts();
+    assert.ok(fetched.every((count) => count > 0));
+    const stored = await persistedParts(popup, taskId, "sequential");
+    assert.deepEqual(stored.map(({ size }) => size).sort((a, b) => a - b), parts.map(({ size }) => size).sort((a, b) => a - b));
+    const assertSource = async () => {
+      assert.equal((await readTask())?.status, status);
+      assert.deepEqual(await persistedParts(popup, taskId, "sequential"), stored);
+      assert.deepEqual(requestCounts(), fetched, "保存或恢复不得重拉分片");
+    };
+    const assertNoFile = async (records = []) => {
+      assert.deepEqual(await newNative(), records);
+      assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+    };
+    const send = (type, extra) => withinStreamTime(`${id} ${type}`, popup.evaluate(
+      (message) => chrome.runtime.sendMessage(message), { type, taskId, engine, ...extra },
+    ), timeout);
+    const start = () => send("STREAM_ORIGINAL_TS");
+    const expectOk = (reply) => assert.equal(reply?.ok, true, JSON.stringify(reply));
+    const expectRejected = (reply) => assert.equal(reply?.ok, false, JSON.stringify(reply));
+    const confirm = () => send(live ? "CONFIRM_LIVE_EXPORT" : "CONFIRM_HLS_EXPORT");
+    const readAttempt = () => popup.evaluate(async (id) => {
+      const reply = await chrome.runtime.sendMessage({ type: "GET_ALL_UNIFIED_TASKS" });
+      const item = reply?.tasks?.find(({ task }) => task?.id === id);
+      if (!item) throw new Error(`运行时缺少任务 ${id}`);
+      return item.task.tsExportAttempt ?? null;
+    }, taskId);
+    const [document] = await offscreenContexts(popup);
+    assert.ok(document?.documentId);
+    if (action === "interrupt") {
+      // 在原生决定文件名时取消，不替换 downloads API、文件名或 DownloadItem。
+      await popup.evaluate(() => {
+        let handled = false;
+        const listener = (item, suggest) => {
+          if (handled || item.byExtensionId !== chrome.runtime.id || !item.url.startsWith("blob:")) return;
+          handled = true;
+          globalThis.__vdStreamNativeCancel = chrome.downloads.cancel(item.id).then(
+            () => ({ id: item.id }), (error) => ({ id: item.id, error: String(error) }),
+          ).finally(() => suggest());
+          return true;
+        };
+        globalThis.__vdStreamRemoveListener = () => chrome.downloads.onDeterminingFilename.removeListener(listener);
+        chrome.downloads.onDeterminingFilename.addListener(listener);
+      });
+    }
+    const arm = (gatePhase, gateAction) => armStreamMatrixGate(context, page, document.documentUrl, {
+      taskId, phase: gatePhase, action: gateAction, store: live ? "liveTasks" : "tasks",
+      sizes: stored.map(({ size }) => Math.min(size, Math.floor(4 * 1024 * 1024 / 188) * 188)),
+    });
+    gate = await arm(phase, action);
+    console.log(`[INJECT] ${id} task=${taskId}: ${phase}/${action}；使用真实任务、IDB、OPFS 和 downloads（仅指定边界注入）`);
+    pending = start().then((reply) => ({ reply }), (error) => ({ error }));
+    const finish = async (allowDisconnect = false) => {
+      const { reply, error } = await pending;
+      if (error && !allowDisconnect) throw error;
+      return reply;
+    };
+    const waitGate = () => until(`${id} ${phase} 门闩`, async () => (await inspect()).hit, timeout);
+    const cancel = (attemptId, extras) => send("CANCEL_TS_EXPORT", { attemptId, ...extras });
+    const cancellable = action === "cancel" || action === "worker-cancel";
+    const beforeJournal = ["init-read", "prepare", "stage-directory"].includes(phase);
+    let interrupted = [];
+    let firstAttempt;
+    if (cancellable || action === "late-cancel" || action === "offscreen-exit") {
+      const hit = await waitGate();
+      const attempt = await until(`${id} 运行时尝试`, readAttempt, timeout);
+      firstAttempt = attempt;
+      assert.equal(attempt.mode, "stream");
+      assert.equal(attempt.cancellable, action !== "late-cancel");
+      const atGate = (await readTask())?.export;
+      assert.equal((await readTask()).tsExportAttempt, undefined);
+      if (beforeJournal) assert.equal(atGate, undefined);
+      else {
+        assert.equal(atGate?.status, "saving");
+        assert.equal(atGate.streamStage, `${attempt.id}.ts`);
+        if (hit.stage) assert.equal(atGate.streamStage, hit.stage);
+        assert.equal((await listStreamStages(popup)).includes(atGate.streamStage), phase !== "stage-journal");
+        if (["intent-journal", "dispatch", "receipt"].includes(phase)) {
+          assert.ok(atGate.attemptUrl?.startsWith("blob:"));
+          assert.equal(atGate.bytes, expected.bytes);
+        } else assert.equal(atGate.attemptUrl, undefined);
+      }
+      if (action === "late-cancel") {
+        if (phase === "dispatch") {
+          assert.equal(hit.url, atGate.attemptUrl);
+          await assertNoFile();
+        } else {
+          expectOk(hit.reply);
+          const [native] = await newNative();
+          assert.equal(native?.state, "complete");
+          assert.equal(native.url, atGate.attemptUrl);
+        }
+        assert.equal((await inspect()).sent.length, phase === "dispatch" ? 0 : 1);
+        assert.deepEqual((await inspect()).revoked, []);
+        await cancelButton.waitFor({ state: "hidden", timeout });
+        expectRejected(await cancel(attempt.id));
+        expectRejected(await start());
+      } else {
+        await assertNoFile();
+        assert.deepEqual((await inspect()).sent, []);
+        if (action === "offscreen-exit") {
+          // 已落库意图、尚未派发：销毁真实文档，不释放旧门闩。
+          await gate.close();
+          gate = undefined;
+          await context.serviceWorkers().at(-1).evaluate(async () => {
+            await chrome.offscreen.closeDocument();
+            if (!(await chrome.offscreen.hasDocument())) await chrome.offscreen.createDocument({
+              url: "offscreen.html", reasons: ["BLOBS"], justification: "E2E recovery after committed stream intent",
+            });
+          });
+          const [next] = await offscreenContexts(popup);
+          assert.ok(next?.documentId && next.documentId !== document.documentId);
+          assert.notEqual((await finish(true))?.ok, true);
+          const unknown = (await waitState("恢复为待确认", (state) => state?.status === "unknown")).export;
+          assert.equal(unknown.attemptUrl, atGate.attemptUrl);
+          assert.equal(unknown.streamStage, atGate.streamStage);
+          expectRejected(await cancel(attempt.id));
+          expectRejected(await start());
+          expectOk(await confirm());
+          assert.equal((await readTask()).export.status, "unknown", "没有精确原生记录时不可猜测终态");
+          assert.deepEqual(await listStreamStages(popup), [...beforeStages, unknown.streamStage].sort());
+          await assertSource();
+          await assertNoFile();
+          check(id, "重建后保留待确认意图，不重派或误删暂存", true, JSON.stringify({ taskId, stage: unknown.streamStage }));
+          return;
+        }
+        if (action === "worker-cancel") {
+          await restartTsWorker(context, popup, page);
+          assert.equal((await offscreenContexts(popup))[0]?.documentId, document.documentId);
+          assert.deepEqual(await readAttempt(), attempt);
+        }
+        await cancelButton.waitFor({ timeout });
+        expectRejected(await cancel(`${attempt.id}-stale`));
+        expectRejected(await cancel(attempt.id, { engine: live ? "hls" : "live" }));
+        expectRejected(await start());
+        if (action === "worker-cancel") {
+          // 此行走真实按钮；观察已接受的取消，再释放写入门闩。
+          await cancelButton.click({ timeout });
+          await until(`${id} 按钮取消已接受`, async () => (await readAttempt())?.cancellable === false, timeout);
+        } else expectOk(await cancel(attempt.id));
+        expectRejected(await cancel(attempt.id));
+      }
+      await gate.evaluate("globalThis.__vdStreamMatrix.release()");
+    }
+    const reply = await finish(action === "worker-cancel");
+    const result = await inspect();
+    if (action !== "interrupt") assert.equal(result.hit?.phase, phase);
+    if (cancellable) {
+      if (action !== "worker-cancel") expectOk(reply);
+      const done = (await waitState("取消已清理", (state) => !state?.streamStage && (
+        beforeJournal ? state === undefined : state?.status === "failed"
+      ))).export;
+      if (done) assert.match(done.error, /取消流式保存.*源分片已保留/);
+      assert.deepEqual(result.sent, []);
+      assert.equal(result.aborts, beforeJournal || ["stage-journal", "file-handle", "intent-journal"].includes(phase) ? 0 : 1);
+      if (phase === "intent-journal") assert.deepEqual(result.revoked, [result.hit.url]);
+    } else if (action === "abort-idb" && phase === "terminal-journal") {
+      expectRejected(reply);
+      const unknown = (await waitState("终态提交失败后待确认", (state) => state?.status === "unknown")).export;
+      const [native] = await newNative();
+      assert.equal(native?.state, "complete");
+      assert.equal(unknown.chromeDownloadId, native.id);
+      assert.equal(unknown.attemptUrl, native.url);
+      assert.equal(unknown.attemptUrl, result.sent[0]?.url);
+      assert.equal(unknown.streamStage, result.hit.stage);
+      assert.deepEqual(result.revoked, []);
+      assert.ok((await listStreamStages(popup)).includes(unknown.streamStage));
+      expectRejected(await start());
+      expectOk(await confirm());
+    } else if (action === "remove-failure") {
+      expectOk(reply);
+      const retained = (await waitState("删除失败仍保留引用", (state) => state?.status === "saved" && state.streamStage)).export;
+      assert.equal(retained.streamStage, result.hit.stage);
+      assert.ok((await listStreamStages(popup)).includes(retained.streamStage));
+      expectOk(await confirm());
+    } else if (action === "late-cancel") expectOk(reply);
+    else if (action === "interrupt") {
+      expectRejected(reply);
+      const cancelResult = await popup.evaluate(() => globalThis.__vdStreamNativeCancel);
+      assert.ok(cancelResult?.id !== undefined && !cancelResult.error, JSON.stringify(cancelResult));
+      interrupted = await newNative();
+      assert.equal(interrupted.length, 1);
+      assert.equal(interrupted[0].state, "interrupted");
+      assert.equal(interrupted[0].id, cancelResult.id);
+      assert.equal(interrupted[0].url, result.sent[0]?.url);
+      const failed = (await waitState("原生中断已落库", (state) => state?.status === "failed" && !state.streamStage)).export;
+      assert.equal(failed.chromeDownloadId, cancelResult.id);
+    } else {
+      expectRejected(reply);
+      assert.deepEqual(result.sent, []);
+      if (action === "quota") {
+        const failed = (await waitState("配额错误已清理", (state) => state?.status === "failed" && !state.streamStage)).export;
+        assert.match(failed.error, /空间不足.*源分片已保留/);
+        assert.equal(result.aborts, 1);
+      } else if (phase === "stage-journal") {
+        assert.equal((await readTask()).export, undefined);
+      } else {
+        await waitState("意图事务回滚后已清理", (state) => state?.status === "failed" && !state.streamStage);
+        assert.deepEqual(result.revoked, [result.hit.url]);
+      }
+    }
+    assert.deepEqual(await listStreamStages(popup), beforeStages);
+    await assertSource();
+    await until(`${id} 运行时尝试已清除`, async () => !(await readAttempt()), timeout);
+    const alreadySaved = ["late-cancel", "remove-failure"].includes(action) || phase === "terminal-journal";
+    if (!alreadySaved) {
+      await assertNoFile(interrupted);
+      if (action === "worker-cancel") {
+        await dispose();
+        gate = await arm("write", "cancel");
+        pending = start().then((reply) => ({ reply }), (error) => ({ error }));
+        await waitGate();
+        const retry = await until(`${id} 新尝试`, readAttempt, timeout);
+        assert.notEqual(retry.id, firstAttempt.id);
+        assert.equal(retry.cancellable, true);
+        expectRejected(await cancel(firstAttempt.id));
+        assert.deepEqual(await readAttempt(), retry);
+        await gate.evaluate("globalThis.__vdStreamMatrix.release()");
+        expectOk(await finish());
+      } else expectOk(await start());
+    }
+    const saved = (await waitState("成功保存且已清理", (state) => state?.status === "saved" && !state.streamStage)).export;
+    expectRejected(await start()); // saved 不可再次派发
+    const records = await newNative();
+    assert.equal(records.length, interrupted.length + 1);
+    assert.deepEqual(records.slice(0, interrupted.length), interrupted);
+    const native = records.at(-1);
+    assert.equal(native.state, "complete");
+    assert.equal(saved.chromeDownloadId, native.id);
+    assert.equal(saved.attemptUrl, native.url);
+    assert.equal(saved.bytes, expected.bytes);
+    assert.match(saved.integrity ?? "", /TS 包同步与暂存字节数/);
+    assert.deepEqual(await listStreamStages(popup), beforeStages);
+    await assertSource();
+    const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
+    const final = await inspect();
+    assert.equal(final.sent.length, interrupted.length + 1);
+    assert.ok(final.revoked.includes(native.url), "终态提交后必须撤销 Blob URL");
+    check(id, "门闩、状态/暂存、重复请求和实盘哈希符合预期", true, JSON.stringify({ taskId, phase, action, nativeId: native.id, file }));
+  } finally {
+    try { await dispose(); }
+    finally {
+      if (action === "interrupt") await popup.evaluate(() => globalThis.__vdStreamRemoveListener?.());
+      await page.close();
+    }
+  }
+}
+
+// 浏览器彻底退出（关闭整个持久化上下文）后用同一 userDataDir 重开：
+// IDB / OPFS 按扩展 ID 留在 profile 中，运行时尝试与 Blob URL 随进程消失。
+// replace() 立即把主循环切换到新会话，后续断言失败也不影响其余用例。
+async function runStreamTsBrowserRestartCase({ context, popup, scenario, replace }) {
+  const { id, filename, phase, live } = scenario;
+  const engine = live ? "live" : "hls";
+  const timeout = 30000;
+  const restartTimeout = 60000;
+  const parts = streamMedia.get(filename);
+  const expected = await fingerprintFiles(parts.map(({ file }) => file));
+  const requestCounts = () => parts.map(({ url }) => segmentRequests.get(url) ?? 0);
+  const beforeDisk = await streamDiskSnapshot();
+  const beforeStages = await listStreamStages(popup);
+  const previousIds = new Set((await nativeDownloads(popup)).map(({ id }) => id));
+  const extensionId = new URL(popup.url()).hostname;
+  const page = await context.newPage();
+  let gate;
+  let nextPage;
+  try {
+    await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    await refreshFrom(popup, page);
+    const card = popup.locator(".video-card").filter({ hasText: filename });
+    const status = live ? "stopped" : "completed";
+    const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    await card.getByLabel("文件名（不含扩展名）").fill(path.parse(filename).name, { timeout });
+    await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout });
+    if (live) {
+      await card.locator(`[data-live-segments="${parts.length}"]`).waitFor({ timeout });
+      await card.getByRole("button", { name: "停止录制", exact: true }).click({ timeout });
+    }
+    await task.waitFor({ timeout });
+    const taskId = await getTaskId(popup, filename);
+    assert.ok(taskId);
+    const readTask = () => persistedTask(popup, taskId, live);
+    await until(`${id} 源任务已落库`, async () => {
+      const record = await readTask();
+      return record?.status === status && record.export === undefined && record;
+    }, timeout);
+    const fetched = requestCounts();
+    assert.ok(fetched.every((count) => count > 0));
+    const stored = await persistedParts(popup, taskId, "sequential");
+    assert.deepEqual(stored.map(({ size }) => size).sort((a, b) => a - b), parts.map(({ size }) => size).sort((a, b) => a - b));
+    const send = (target, type, extra) => withinStreamTime(`${id} ${type}`, target.evaluate(
+      (message) => chrome.runtime.sendMessage(message), { type, taskId, engine, ...extra },
+    ), timeout);
+    const readAttempt = (target) => target.evaluate(async (task) => {
+      const reply = await chrome.runtime.sendMessage({ type: "GET_ALL_UNIFIED_TASKS" });
+      return reply?.tasks?.find(({ task: item }) => item?.id === task)?.task.tsExportAttempt ?? null;
+    }, taskId);
+    const readView = (target) => target.evaluate(async (task) => {
+      const reply = await chrome.runtime.sendMessage({ type: "GET_ALL_UNIFIED_TASKS" });
+      return reply?.tasks?.find(({ task: item }) => item?.id === task)?.task.export ?? null;
+    }, taskId);
+    const [document] = await offscreenContexts(popup);
+    assert.ok(document?.documentId);
+    gate = await armStreamMatrixGate(context, popup, document.documentUrl, {
+      taskId, phase, action: "cancel", store: live ? "liveTasks" : "tasks",
+      sizes: stored.map(({ size }) => Math.min(size, Math.floor(4 * 1024 * 1024 / 188) * 188)),
+    });
+    console.log(`[INJECT] ${id} task=${taskId}: ${phase}/browser-restart；门闩命中后彻底关闭浏览器并以同一 profile 重开`);
+    const pending = send(popup, "STREAM_ORIGINAL_TS").then((reply) => ({ reply }), (error) => ({ error }));
+    await until(`${id} ${phase} 门闩`, async () => (await gate.evaluate("(({ hit }) => ({ hit }))(globalThis.__vdStreamMatrix)")).hit, timeout);
+    const attempt = await until(`${id} 运行时尝试`, () => readAttempt(popup), timeout);
+    assert.equal(attempt.mode, "stream");
+    const atGate = (await readTask()).export;
+    assert.equal(atGate?.status, "saving");
+    assert.equal(atGate.streamStage, `${attempt.id}.ts`);
+    if (phase === "intent-journal") {
+      assert.ok(atGate.attemptUrl?.startsWith("blob:"));
+      assert.equal(atGate.bytes, expected.bytes);
+    } else assert.equal(atGate.attemptUrl, undefined);
+    assert.deepEqual((await nativeDownloads(popup)).filter(({ id }) => !previousIds.has(id)), []);
+    assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+    const stageName = atGate.streamStage;
+    const attemptUrl = atGate.attemptUrl;
+
+    // 彻底退出：整个浏览器进程树关闭，门闩与在途保存请求随进程消失。
+    await context.close();
+    gate = undefined;
+    await pending;
+    const relaunched = selected === "chrome" ? await launchChromeStable() : await launchExtension({
+      dist: DIST, browsersPath: path.join(ROOT, ".pw-browsers"), userDataDir, downloadsPath, channel: channels[selected],
+    });
+    assert.equal(relaunched.extensionId, extensionId, "同一 profile 重开后扩展 ID 必须一致");
+    const nextContext = relaunched.context;
+    const nextPopup = await openPopup(nextContext, relaunched.extensionId);
+    replace({ context: nextContext, popup: nextPopup });
+    const downloadCdp = await nextContext.newCDPSession(nextPopup);
+    try {
+      await downloadCdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloadsPath });
+    } finally { await downloadCdp.detach(); }
+    nextPage = await nextContext.newPage();
+    await nextPage.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    await refreshFrom(nextPopup, nextPage);
+    const readRestored = () => persistedTask(nextPopup, taskId, live);
+    const waitRestored = (label, predicate) => until(`${id} ${label}`, async () => {
+      const record = await readRestored();
+      return record?.status === status && predicate(record.export) && record.export;
+    }, restartTimeout);
+    const assertSource = async () => {
+      assert.equal((await readRestored())?.status, status);
+      assert.deepEqual(await persistedParts(nextPopup, taskId, "sequential"), stored);
+      assert.deepEqual(requestCounts(), fetched, "重启或恢复不得重拉分片");
+    };
+    assert.equal(await readAttempt(nextPopup), null, "重启后运行时尝试必须消失");
+    // 重启后 Offscreen 不会自动创建：统一视图按恢复规则显示「待确认」，
+    // 持久化记录仍保留 saving 与暂存引用，直到真实用户操作唤起引擎。
+    const view = await until(`${id} 重启后视图待确认`, async () => {
+      const state = await readView(nextPopup);
+      return state?.status === "unknown" && state;
+    }, restartTimeout);
+    assert.equal(view.streamStage, stageName);
+    assert.equal((await readRestored())?.export?.status, "saving");
+    // 真实用户路径：点「确认保存结果」创建 Offscreen 并触发暂存恢复。
+    const wake = await send(nextPopup, live ? "CONFIRM_LIVE_EXPORT" : "CONFIRM_HLS_EXPORT");
+    assert.equal(wake?.ok, true, JSON.stringify(wake));
+    if (phase === "writable") {
+      const failed = await waitRestored("重启后清理未完成暂存", (state) => state?.status === "failed" && !state.streamStage);
+      assert.match(failed.error ?? "", /暂存未完成.*源分片已保留/);
+      assert.deepEqual(await listStreamStages(nextPopup), beforeStages);
+      await assertSource();
+      assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+      const basename = `${path.parse(filename).name}.ts`;
+      assert.ok(!(await nativeDownloads(nextPopup)).some(({ filename: name }) => name && path.basename(name) === basename), "重启不得补发下载");
+      const sessionIds = new Set((await nativeDownloads(nextPopup)).map(({ id }) => id));
+      const retry = await send(nextPopup, "STREAM_ORIGINAL_TS");
+      assert.equal(retry?.ok, true, JSON.stringify(retry));
+      const saved = await waitRestored("重启后重试已保存", (state) => state?.status === "saved" && !state.streamStage);
+      const records = (await nativeDownloads(nextPopup)).filter(({ id }) => !sessionIds.has(id));
+      assert.equal(records.length, 1);
+      const native = records[0];
+      assert.equal(native.state, "complete");
+      assert.equal(saved.chromeDownloadId, native.id);
+      assert.equal(saved.attemptUrl, native.url);
+      assert.equal(saved.bytes, expected.bytes);
+      assert.match(saved.integrity ?? "", /TS 包同步与暂存字节数/);
+      assert.deepEqual(await listStreamStages(nextPopup), beforeStages);
+      await assertSource();
+      const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
+      await nextPopup.reload({ waitUntil: "load" });
+      await refreshFrom(nextPopup, nextPage);
+      // 浏览器重启后 Tab ID 变化，恢复任务按设计保留原 tabId 并出现在
+      // 「下载任务（全部）」全局列表（见 v025d21），不绑定新标签页的检测卡片。
+      const savedInList = await nextPopup.waitForFunction(
+        (id) => {
+          const item = [...document.querySelectorAll(".download-task")]
+            .find((node) => node.dataset.taskId === id);
+          const el = item?.querySelector(".hls-download");
+          return el?.getAttribute("data-export-status") === "saved";
+        },
+        taskId,
+        { timeout },
+      ).then(() => true, () => false);
+      assert.ok(savedInList, "重启后全局任务列表应显示已保存");
+      check(id, "浏览器彻底重启后清理未完成暂存，重试仅落盘一份", true, JSON.stringify({ taskId, phase, nativeId: native.id, file }));
+    } else {
+      const unknown = await waitRestored("重启后保留待确认意图", (state) => state?.status === "unknown" && state.streamStage === stageName);
+      assert.equal(unknown.attemptUrl, attemptUrl);
+      assert.ok((await listStreamStages(nextPopup)).includes(stageName));
+      await assertSource();
+      assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+      assert.ok(!(await nativeDownloads(nextPopup)).some(({ url }) => url === attemptUrl), "重启后不得自动重派");
+      const confirm = await send(nextPopup, live ? "CONFIRM_LIVE_EXPORT" : "CONFIRM_HLS_EXPORT");
+      assert.equal(confirm?.ok, true, JSON.stringify(confirm));
+      assert.equal((await readRestored()).export.status, "unknown", "没有精确原生记录时不可猜测终态");
+      assert.equal((await send(nextPopup, "STREAM_ORIGINAL_TS"))?.ok, false);
+      assert.equal((await send(nextPopup, "CANCEL_TS_EXPORT", { attemptId: attempt.id }))?.ok, false);
+      assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+      check(id, "浏览器彻底重启后保留待确认意图与暂存，不重派或误删", true, JSON.stringify({ taskId, phase, stage: stageName }));
+    }
+  } finally {
+    if (gate) {
+      await gate.evaluate("globalThis.__vdStreamMatrix.dispose()").catch(() => {});
+      await gate.close().catch(() => {});
+    }
+    await page.close().catch(() => {});
+    await nextPage?.close().catch(() => {});
   }
 }
 
@@ -1490,7 +2314,7 @@ try {
   console.log(`channel=${selected}; dist=${DIST}; downloads=${downloadsPath}; artifacts=${ARTIFACTS}`);
   console.log("extension id:", session.extensionId);
 
-  const popup = await openPopup(session.context, session.extensionId);
+  let popup = await openPopup(session.context, session.extensionId);
   let expected;
   if (!focused) {
   const testPage = await session.context.newPage();
@@ -1594,7 +2418,8 @@ try {
   });
   for (const scenario of streamTsOnly ? streamCases : []) {
     try {
-      await runStreamTsCase({ context: session.context, popup, scenario });
+      const run = scenario.matrix ? scenario.action === "browser-restart" ? runStreamTsBrowserRestartCase : runStreamTsMatrixCase : runStreamTsCase;
+      await run({ context: session.context, popup, scenario, replace: (next) => { session.context = next.context; popup = next.popup; } });
     } catch (error) {
       check(scenario.id, "流式保存原始 TS E2E", false, error.stack ?? String(error));
     }
