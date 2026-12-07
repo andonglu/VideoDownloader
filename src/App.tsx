@@ -12,6 +12,8 @@ import {
   HlsDownloadStatus,
   LiveRecordingStatus,
   PendingTsExportCancels,
+  StreamOriginalTs,
+  canStreamOriginalTs,
   type DirectDownloadAction,
 } from "./components/VideoCard";
 import {
@@ -254,11 +256,14 @@ export default function App() {
   const pendingTsCancelsRef = useRef(new Map<string, string>());
   const [pendingTsCancels, setPendingTsCancels] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [tsCancelError, setTsCancelError] = useState<string | null>(null);
+  const pendingStreamRequests = useRef(new Set<string>());
+  const [pendingStreams, setPendingStreams] = useState<ReadonlySet<string>>(() => new Set());
 
   const clearPendingTsCancel = useCallback((key: string, attemptId: string) => {
-    if (pendingTsCancelsRef.current.get(key) !== attemptId) return;
+    if (pendingTsCancelsRef.current.get(key) !== attemptId) return false;
     pendingTsCancelsRef.current.delete(key);
     setPendingTsCancels(new Map(pendingTsCancelsRef.current));
+    return true;
   }, []);
 
   const syncPendingTsCancel = useCallback((engine: CancelTsExportMessage["engine"], task: HlsDownloadTask | LiveRecordingTask) => {
@@ -1025,6 +1030,30 @@ export default function App() {
     [currentTabId]
   );
 
+  const streamOriginalTs = useCallback(async (
+    engine: CancelTsExportMessage["engine"],
+    task: HlsDownloadTask | LiveRecordingTask
+  ) => {
+    const key = `${engine}:${task.id}`;
+    if (!canStreamOriginalTs(task) || pendingStreamRequests.current.has(key)) return;
+
+    pendingStreamRequests.current.add(key);
+    setPendingStreams(new Set(pendingStreamRequests.current));
+    setStatus(null);
+    setTsCancelError(null);
+    try {
+      const result = await chrome.runtime.sendMessage({
+        type: "STREAM_ORIGINAL_TS", taskId: task.id, engine,
+      }) as { ok?: boolean; error?: string } | undefined;
+      if (!result?.ok) setStatus(result?.error || "流式保存原始 TS 失败，请重试。");
+    } catch (err) {
+      setStatus(`流式保存原始 TS 失败：${String(err)}`);
+    } finally {
+      pendingStreamRequests.current.delete(key);
+      setPendingStreams(new Set(pendingStreamRequests.current));
+    }
+  }, []);
+
   const cancelTsExport = useCallback(async (
     engine: CancelTsExportMessage["engine"],
     task: HlsDownloadTask | LiveRecordingTask
@@ -1033,6 +1062,7 @@ export default function App() {
     const key = `${engine}:${task.id}`;
     if (!attempt?.cancellable || pendingTsCancelsRef.current.has(key)) return;
 
+    const operation = attempt.mode === "stream" ? "流式保存" : "转封装";
     pendingTsCancelsRef.current.set(key, attempt.id);
     setPendingTsCancels(new Map(pendingTsCancelsRef.current));
     setTsCancelError(null);
@@ -1041,14 +1071,14 @@ export default function App() {
         type: "CANCEL_TS_EXPORT", taskId: task.id, attemptId: attempt.id, engine,
       };
       const result = await chrome.runtime.sendMessage(message) as { ok?: boolean; error?: string } | undefined;
-      if (!result?.ok) {
-        clearPendingTsCancel(key, attempt.id);
-        setTsCancelError(result?.error || "取消转封装失败，请重试。");
+      if (!result?.ok && clearPendingTsCancel(key, attempt.id)) {
+        setTsCancelError(result?.error || `取消${operation}失败，请重试。`);
       }
       // 成功仅表示接受取消；以任务更新为准，避免清理尚未完成时重复操作。
     } catch (err) {
-      clearPendingTsCancel(key, attempt.id);
-      setTsCancelError(`取消转封装失败：${String(err)}`);
+      if (clearPendingTsCancel(key, attempt.id)) {
+        setTsCancelError(`取消${operation}失败：${String(err)}`);
+      }
     }
   }, [clearPendingTsCancel]);
 
@@ -1060,7 +1090,8 @@ export default function App() {
       outputFormat?: HlsOutputFormat
     ) => {
       if (action === "cancel-ts-export") return cancelTsExport("live", task);
-      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(`live:${task.id}`)) return;
+      const key = `live:${task.id}`;
+      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(key) || pendingStreamRequests.current.has(key)) return;
 
       const type = action === "save-original-ts"
         ? "SAVE_LIVE_ORIGINAL_TS"
@@ -1108,7 +1139,8 @@ export default function App() {
       outputFormat?: HlsOutputFormat
     ) => {
       if (action === "cancel-ts-export") return cancelTsExport("hls", task);
-      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(`hls:${task.id}`)) return;
+      const key = `hls:${task.id}`;
+      if (task.tsExportAttempt || pendingTsCancelsRef.current.has(key) || pendingStreamRequests.current.has(key)) return;
 
       const type = action === "save-original-ts"
         ? "SAVE_HLS_ORIGINAL_TS"
@@ -1210,9 +1242,11 @@ export default function App() {
   );
 
   const visibleTasks = filterTaskManagementTasks(globalTasks, taskFilter);
-  const tsExportBusy = (item: UnifiedDownloadTask) =>
-    (item.kind === "hls" || item.kind === "hls-live") &&
-    (!!item.task.tsExportAttempt || pendingTsCancelsRef.current.has(`${item.kind === "hls" ? "hls" : "live"}:${item.task.id}`));
+  const tsExportBusy = (item: UnifiedDownloadTask) => {
+    if (item.kind !== "hls" && item.kind !== "hls-live") return false;
+    const key = `${item.kind === "hls" ? "hls" : "live"}:${item.task.id}`;
+    return !!item.task.tsExportAttempt || pendingTsCancelsRef.current.has(key) || pendingStreamRequests.current.has(key);
+  };
   const clearableTasks = visibleTasks.filter((item) => !tsExportBusy(item) && canBulkClearUnifiedTask(item));
 
   const openBulkClearConfirmation = () => {
@@ -1231,7 +1265,7 @@ export default function App() {
     const tasks = bulkClearConfirmation.tasks.filter(({ kind, taskId }) => !blocked.has(`${kind}:${taskId}`));
     setBulkClearConfirmation(null);
     if (!tasks.length) {
-      setBulkClearMessage("所选任务正在转封装或收尾，请稍后再试。");
+      setBulkClearMessage("所选任务正在流式保存、转封装或收尾，请稍后再试。");
       return;
     }
     setIsBulkClearing(true);
@@ -1316,6 +1350,7 @@ export default function App() {
       )}
       {tsCancelError && <p className="status" role="alert">{tsCancelError}</p>}
 
+      <StreamOriginalTs.Provider value={{ onStart: streamOriginalTs, pending: pendingStreams }}>
       <PendingTsExportCancels.Provider value={pendingTsCancels}>
       <VideoList
         videos={videos}
@@ -1445,6 +1480,7 @@ export default function App() {
           </div>
       </section>
       </PendingTsExportCancels.Provider>
+      </StreamOriginalTs.Provider>
 
       <footer className="app-footer">
         {APP_BUILD_LABEL} · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测

@@ -978,6 +978,38 @@ function HlsOutputSave({
   );
 }
 
+type StreamTsTask = HlsDownloadTask | LiveRecordingTask;
+type StreamTsEngine = "hls" | "live";
+
+export const StreamOriginalTs = createContext<{
+  onStart: (engine: StreamTsEngine, task: StreamTsTask) => void;
+  pending: ReadonlySet<string>;
+} | null>(null);
+
+// 仅预筛任务快照；分片和导出资格由运行时校验。
+export function canStreamOriginalTs(task: StreamTsTask): boolean {
+  const ready = "hasAudio" in task
+    ? task.status === "stopped" && task.segments > 0 && !task.hasAudio && task.audioSegments === 0
+    : task.status === "completed" && task.completed > 0 && !task.audio;
+  return ready && task.bytes > 0 && task.sourceFormat === "ts" &&
+    !task.audioExport && !task.tsExportAttempt && task.merge?.status !== "merging" &&
+    (task.export === undefined || task.export.status === "failed");
+}
+
+function useStreamTsControls(engine: StreamTsEngine, task: StreamTsTask) {
+  const stream = useContext(StreamOriginalTs);
+  const pending = stream?.pending.has(`${engine}:${task.id}`) ?? false;
+  const streaming = task.tsExportAttempt?.mode === "stream";
+  const progress = streaming
+    ? task.tsExportAttempt?.cancellable ? "正在流式保存原始 TS…" : "流式保存正在收尾…"
+    : pending ? "正在处理流式保存请求…" : null;
+  return {
+    pending,
+    progress,
+    start: stream && !pending && canStreamOriginalTs(task) ? () => stream.onStart(engine, task) : null,
+  };
+}
+
 // 两处任务卡片共用 Popup 的请求状态；取消成功后仍等待运行时结束该尝试。
 export const PendingTsExportCancels = createContext<ReadonlyMap<string, string>>(new Map());
 
@@ -990,6 +1022,7 @@ function CancelTsExportButton({ task, engine, onCancel }: {
   const attempt = task.tsExportAttempt;
   if (!attempt?.cancellable) return null;
   const cancelling = pending.get(`${engine}:${task.id}`) === attempt.id;
+  const operation = attempt.mode === "stream" ? "流式保存" : "转封装";
   return (
     <button
       type="button"
@@ -997,7 +1030,7 @@ function CancelTsExportButton({ task, engine, onCancel }: {
       disabled={cancelling}
       onClick={onCancel}
     >
-      {cancelling ? "正在取消转封装…" : "取消转封装"}
+      {cancelling ? `正在取消${operation}…` : `取消${operation}`}
     </button>
   );
 }
@@ -1267,8 +1300,9 @@ export function HlsDownloadStatus({
       ? Math.round((task.completed / task.total) * 100)
       : 0;
 
-  const output = hlsOutputAction(task);
-  const actions = actionsFor(task, output !== null);
+  const stream = useStreamTsControls("hls", task);
+  const output = stream.pending ? null : hlsOutputAction(task);
+  const actions = stream.pending ? [] : actionsFor(task, output !== null);
 
   return (
     <div
@@ -1312,7 +1346,8 @@ export function HlsDownloadStatus({
         </div>
       )}
 
-      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable) && (
+      {stream.progress && <div role="status">{stream.progress}</div>}
+      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
         <div className="hls-download-actions">
           <CancelTsExportButton task={task} engine="hls" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
@@ -1322,6 +1357,11 @@ export function HlsDownloadStatus({
               onSave={(format) => onAction(task, "merge", format)}
               onSaveOriginalTs={() => onAction(task, "save-original-ts")}
             />
+          )}
+          {stream.start && (
+            <button type="button" className="hls-download-action hls-download-stream-original-ts" onClick={stream.start}>
+              流式保存原始 TS
+            </button>
           )}
           {actions.map((action) => (
             <button
@@ -1511,21 +1551,23 @@ export function LiveRecordingStatus({
     }
   })();
 
-  const output = hlsOutputAction(task);
+  const stream = useStreamTsControls("live", task);
+  const output = stream.pending ? null : hlsOutputAction(task);
+  const showActions = !stream.pending && !task.tsExportAttempt;
   type RecordingAction = Exclude<LiveRecordingAction, "merge" | "save-original-ts" | "cancel-ts-export">;
   const actions: RecordingAction[] = [];
 
-  if (!task.tsExportAttempt && task.status === "queued") {
+  if (showActions && task.status === "queued") {
     actions.push("stop");
-  } else if (!task.tsExportAttempt && task.status === "paused") {
+  } else if (showActions && task.status === "paused") {
     actions.push("resume", "stop");
-  } else if (!task.tsExportAttempt && (
+  } else if (showActions && (
     task.status === "starting" ||
     task.status === "observing" ||
     task.status === "recording"
   )) {
     actions.push("pause", "stop");
-  } else if (!task.tsExportAttempt && (task.status === "stopped" || task.status === "failed")) {
+  } else if (showActions && (task.status === "stopped" || task.status === "failed")) {
     const item = wrapLiveTask(task);
     const reexport = output ? null : reexportActionLabel(item);
     if (canConfirmUnifiedTask(item)) actions.push("confirm-save");
@@ -1567,7 +1609,8 @@ export function LiveRecordingStatus({
           <SaveProductRow track="audio" product={task.audioExport} summary="独立音轨" />
         </div>
       )}
-      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable) && (
+      {stream.progress && <div role="status">{stream.progress}</div>}
+      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
         <div className="hls-download-actions">
           <CancelTsExportButton task={task} engine="live" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
@@ -1577,6 +1620,11 @@ export function LiveRecordingStatus({
               onSave={(format) => onAction(task, "merge", format)}
               onSaveOriginalTs={() => onAction(task, "save-original-ts")}
             />
+          )}
+          {stream.start && (
+            <button type="button" className="hls-download-action hls-download-stream-original-ts" onClick={stream.start}>
+              流式保存原始 TS
+            </button>
           )}
           {actions.map((action) => (
             <button
@@ -1907,11 +1955,14 @@ export function VideoCard({
     liveTask?.status === "recording" ||
     liveTask?.status === "paused";
 
+  const pendingStreams = useContext(StreamOriginalTs)?.pending;
+  const downloadStreamPending = !!downloadTask && pendingStreams?.has(`hls:${downloadTask.id}`);
+  const liveStreamPending = !!liveTask && pendingStreams?.has(`live:${liveTask.id}`);
   const canRecord =
     video.kind === "hls" &&
     !!liveKind &&
     liveKind !== "vod" &&
-    !liveActive && !liveTask?.tsExportAttempt;
+    !liveActive && !liveTask?.tsExportAttempt && !liveStreamPending;
 
   const suggestedStem = suggestedFilenameStem(video);
   const filenameStem = filenameDraft?.trim() || suggestedStem;
@@ -1993,7 +2044,7 @@ export function VideoCard({
 
       <button
         className="download-btn"
-        disabled={downloading || !supported || taskActive || !!downloadTask?.tsExportAttempt || dashActive}
+        disabled={downloading || !supported || taskActive || !!downloadTask?.tsExportAttempt || downloadStreamPending || dashActive}
         onClick={() => onDownload(video, filenameStem)}
       >
         {!supported

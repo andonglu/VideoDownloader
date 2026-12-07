@@ -18,6 +18,7 @@
  * MP4 需要 PATH 中的 ffmpeg/ffprobe，或通过 FFMPEG/FFPROBE 指定绝对路径。
  * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
  * 也可用 VD_RC_DIST 指向已解压的候选扩展。
+ * --stream-ts 独立验收流式保存，不需要 FFmpeg；VD_TS_LARGE_PLAYLIST 可追加大 VOD 用例。
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -54,9 +55,9 @@ const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
 const mp4Only = process.env.VD_MP4_ONLY === "1";
 const workerOnly = process.env.VD_EXPORT_WORKER_ONLY === "1";
-const tsBudgetOnly = process.env.VD_TS_BUDGET_CANCEL_ONLY === "1";
+const streamTsOnly = process.argv.includes("--stream-ts");
 const largePlaylist = process.env.VD_TS_LARGE_PLAYLIST;
-const focused = mp4Only || workerOnly || tsBudgetOnly || !!largePlaylist;
+const focused = mp4Only || workerOnly || streamTsOnly || !!largePlaylist;
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
@@ -293,6 +294,59 @@ const recoveryRoutes = Object.fromEntries([...recoveryCases, workerCase, ...noAu
   }],
 ]));
 
+const streamCases = [
+  { id: "STREAM-TS-VOD", filename: "stream-ts-vod.m3u8" },
+  { id: "STREAM-TS-LIVE-STOP", filename: "stream-ts-live-stop.m3u8", live: true },
+  { id: "STREAM-TS-PENDING", filename: "stream-ts-pending.m3u8", live: true, fault: "receipt" },
+  { id: "STREAM-TS-REBUILD", filename: "stream-ts-rebuild.m3u8", fault: "staging" },
+  ...(largePlaylist ? [{ id: "STREAM-TS-LARGE", filename: "stream-ts-large.m3u8", large: true }] : []),
+];
+const streamRoutes = {};
+const streamMedia = new Map();
+for (const { filename, live, large } of streamTsOnly ? streamCases : []) {
+  const prefix = `/e2e/stream-ts/${path.parse(filename).name}`;
+  const source = large ? fs.readFileSync(largePlaylist, "utf8") : tsPlaylist;
+  const dir = large ? path.dirname(path.resolve(largePlaylist)) : path.join(ROOT, SAMPLE_DIR);
+  const sourceParts = listFixtureSegments(source);
+  const limit = large ? Number(process.env.VD_TS_LARGE_SEGMENTS ?? sourceParts.length) : sourceParts.length;
+  assert.ok(Number.isSafeInteger(limit) && limit >= 2 && limit <= sourceParts.length, "TS 夹具分片数无效（至少两片）");
+  const names = sourceParts.slice(0, limit);
+  let entries = 0;
+  let playlist = source.replace(/^#EXTINF:[^\r\n]*\r?\n([^\r\n#]+)(?:\r?\n|$)/gm,
+    (entry, name) => {
+      assert.equal(name.trim(), sourceParts[entries], "TS 夹具必须是直接引用本地 .ts 的媒体清单");
+      return ++entries <= limit ? entry : "";
+    });
+  assert.equal(entries, sourceParts.length);
+  if (live) playlist = playlist.replace(/^#EXT-X-(?:PLAYLIST-TYPE:VOD|ENDLIST)\r?\n?/gm, "");
+  else assert.match(playlist, /^#EXT-X-ENDLIST\s*$/m, "VOD 夹具必须有 ENDLIST");
+  streamRoutes[`/e2e/${filename}.html`] = {
+    headers: { "content-type": "text/html; charset=utf-8" },
+    body: `<!doctype html><script>fetch('${prefix}/${filename}').then(r => r.text())</script>`,
+  };
+  streamRoutes[`${prefix}/${filename}`] = {
+    headers: { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" }, body: playlist,
+  };
+  const parts = names.map((name) => {
+    assert.match(name, /^[\w.-]+\.ts$/, "测试清单应只使用本地 TS 文件名");
+    const url = `${prefix}/${name}`;
+    const file = path.join(dir, name);
+    const size = fs.statSync(file).size;
+    assert.ok(size > 0 && size % 188 === 0, `夹具分片未按 TS 包对齐：${file}`);
+    streamRoutes[url] = {
+      handler(_request, response) {
+        response.writeHead(200, { "content-type": "video/mp2t", "cache-control": "no-store", "content-length": size });
+        const stream = fs.createReadStream(file);
+        response.on("close", () => stream.destroy());
+        stream.on("error", (error) => response.destroy(error));
+        stream.pipe(response);
+      },
+    };
+    return { url, file, size };
+  });
+  streamMedia.set(filename, parts);
+}
+
 const budgetCases = [
   { id: "TS-BUDGET-VOD", filename: "ts-budget-vod.m3u8" },
   { id: "TS-BUDGET-LIVE", filename: "ts-budget-live.m3u8", live: "stop" },
@@ -302,7 +356,7 @@ const budgetCases = [
 const largeCase = { id: "TS-BUDGET-480", filename: "ts-budget-480.m3u8" };
 const budgetRoutes = {};
 const budgetMedia = new Map();
-for (const scenario of largePlaylist ? [largeCase] : budgetCases) {
+for (const scenario of streamTsOnly ? [] : largePlaylist ? [largeCase] : mp4Only || workerOnly ? [] : budgetCases) {
   const { filename, live } = scenario;
   const prefix = `/e2e/ts-budget/${path.parse(filename).name}`;
   const source = largePlaylist ? fs.readFileSync(largePlaylist, "utf8") : tsPlaylist;
@@ -446,9 +500,9 @@ async function attachOffscreen(context, popup, documentUrl) {
   }
 }
 
-async function holdExportReceipt(context, popup, documentUrl, taskId) {
+async function holdExportReceipt(context, popup, documentUrl, taskId, drop = false) {
   const target = await attachOffscreen(context, popup, documentUrl);
-  return { ...target, expression: `(${((id) => {
+  return { ...target, expression: `(${((id, drop) => {
     const original = chrome.runtime.sendMessage;
     chrome.runtime.sendMessage = function (message, ...rest) {
       const response = original.call(this, message, ...rest);
@@ -460,9 +514,10 @@ async function holdExportReceipt(context, popup, documentUrl, taskId) {
         () => { globalThis.__vdHeldExportReceipt.settled = true; }
       );
       // 只让这一条真实回执无法交付给业务代码。
-      return new Promise(() => {});
+      return drop ? Promise.resolve(response).then(() => { throw new Error("E2E: native receipt lost"); })
+        : new Promise(() => {});
     };
-  }).toString()})(${JSON.stringify(taskId)})` };
+  }).toString()})(${JSON.stringify(taskId)}, ${drop})` };
 }
 
 function probeMedia(file) {
@@ -891,17 +946,244 @@ function persistedParts(popup, taskId, hash) {
       tx.onabort = () => { db.close(); reject(tx.error); };
       tx.oncomplete = () => {
         db.close();
-        resolve(Promise.all(read.result.map(async ({ type, index, blob }) => ({
+        const describe = async ({ type, index, blob }) => ({
           type, index, size: blob.size,
           sha256: hash ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())))
             .map((byte) => byte.toString(16).padStart(2, "0")).join("") : undefined,
-        }))));
+        });
+        const sequential = async () => {
+          const parts = [];
+          for (const part of read.result) parts.push(await describe(part));
+          return parts;
+        };
+        (hash === "sequential" ? sequential() : Promise.all(read.result.map(describe))).then(resolve, reject);
       };
     };
   }), { taskId, hash });
 }
 
 const offscreenContexts = (popup) => popup.evaluate(() => chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] }));
+
+async function fingerprintFiles(files) {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for (const file of files) {
+    for await (const chunk of fs.createReadStream(file)) {
+      bytes += chunk.length;
+      hash.update(chunk);
+    }
+  }
+  return { bytes, sha256: hash.digest("hex") };
+}
+
+async function streamDiskSnapshot() {
+  const files = {};
+  for (const name of listDownloadedFiles(downloadsPath)) {
+    files[name] = await fingerprintFiles([path.join(downloadsPath, name)]);
+  }
+  return files;
+}
+
+function listStreamStages(popup) {
+  return popup.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    try {
+      const dir = await root.getDirectoryHandle("stream-ts");
+      const names = [];
+      for await (const name of dir.keys()) names.push(name);
+      return names.sort();
+    } catch (error) {
+      if (error.name === "NotFoundError") return [];
+      throw error;
+    }
+  });
+}
+
+async function runStreamTsCase({ context, popup, scenario }) {
+  const { id, filename, live, fault, large } = scenario;
+  const timeout = large ? 180000 : 30000;
+  const parts = streamMedia.get(filename);
+  const expected = await fingerprintFiles(parts.map(({ file }) => file));
+  const requestCounts = () => parts.map(({ url }) => segmentRequests.get(url) ?? 0);
+  const beforeDisk = await streamDiskSnapshot();
+  const beforeNative = await nativeDownloads(popup);
+  const beforeStages = await listStreamStages(popup);
+  const previousIds = new Set(beforeNative.map(({ id }) => id));
+  const newNative = async () => (await nativeDownloads(popup)).filter(({ id }) => !previousIds.has(id));
+  const page = await context.newPage();
+  let hook;
+  try {
+    await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    await refreshFrom(popup, page);
+    const card = popup.locator(".video-card").filter({ hasText: filename });
+    const status = live ? "stopped" : "completed";
+    const task = card.locator(live ? '[data-live-status="stopped"]' : '[data-task-status="completed"]');
+    const exportNode = (state) => task.and(card.locator(live ? `[data-live-export="${state}"]` : `[data-export-status="${state}"]`));
+    const stem = path.parse(filename).name;
+    await card.getByLabel("文件名（不含扩展名）").fill(stem, { timeout });
+    await card.locator(live ? ".live-record-btn" : ".download-btn:not(.live-record-btn)").click({ timeout });
+    if (live) {
+      await card.locator(`[data-live-segments="${parts.length}"]`).waitFor({ timeout });
+      await card.getByRole("button", { name: "停止录制", exact: true }).click({ timeout });
+    }
+    await task.waitFor({ timeout });
+    const taskId = await getTaskId(popup, filename);
+    assert.ok(taskId, `${id} 缺少任务 ID`);
+    const readTask = () => persistedTask(popup, taskId, live);
+    const waitTask = (label, predicate) => until(`${id} ${label}`, async () => {
+      const record = await readTask();
+      return record?.status === status && predicate(record.export) && record;
+    }, timeout);
+    await waitTask("任务终态已落库且未自动保存", (state) => state === undefined);
+    assert.deepEqual(await newNative(), []);
+    assert.deepEqual(listDownloadedFiles(downloadsPath), Object.keys(beforeDisk));
+    const fetched = requestCounts();
+    assert.ok(fetched.every((count) => count > 0), "应实际请求每个源分片");
+    // 大夹具也逐片校验哈希，避免同时把所有 IDB Blob 读入内存。
+    const readParts = () => persistedParts(popup, taskId, "sequential");
+    const stored = await readParts();
+    assert.deepEqual(stored.map(({ size }) => size).sort((a, b) => a - b), parts.map(({ size }) => size).sort((a, b) => a - b));
+    const assertSourceRetained = async () => {
+      assert.equal(await getTaskId(popup, filename), taskId);
+      assert.equal((await readTask())?.status, status);
+      assert.deepEqual(await readParts(), stored, "保存/恢复不得改变 IDB 中的源分片");
+      assert.deepEqual(requestCounts(), fetched, "保存/恢复不得重拉源分片");
+    };
+    const send = () => popup.evaluate((message) => chrome.runtime.sendMessage(message), {
+      type: "STREAM_ORIGINAL_TS", taskId, engine: live ? "live" : "hls",
+    });
+    const start = () => withinStreamTime(`${id} 流式保存回执`, send(), timeout);
+    const waitNative = () => until(`${id} 原生下载完成`, async () => {
+      const records = await newNative();
+      assert.ok(records.length <= 1, JSON.stringify(records));
+      assert.notEqual(records[0]?.state, "interrupted", JSON.stringify(records));
+      return records[0]?.state === "complete" && records[0];
+    }, timeout);
+    const assertIntent = (intent, native) => {
+      assert.ok(native.url.startsWith(`blob:${popup.url().split("/index.html")[0]}/`));
+      assert.equal(intent.attemptUrl, native.url);
+      assert.equal(intent.bytes, expected.bytes);
+      assert.ok(Number.isFinite(intent.startedAt) && Date.parse(native.startTime) >= intent.startedAt);
+      assert.equal(path.basename(intent.filename), `${stem}.ts`);
+      assert.equal(path.relative(downloadsPath, native.filename), path.normalize(intent.filename));
+    };
+
+    let native;
+    if (fault) {
+      const [oldDocument] = await offscreenContexts(popup);
+      assert.ok(oldDocument?.documentId);
+      const recreate = async () => {
+        const worker = context.serviceWorkers().at(-1);
+        assert.ok(worker, "Offscreen 重建需要扩展 Service Worker");
+        await worker.evaluate(async () => {
+          await chrome.offscreen.closeDocument();
+          if (!(await chrome.offscreen.hasDocument())) await chrome.offscreen.createDocument({
+            url: "offscreen.html", reasons: ["BLOBS"], justification: "E2E stream TS recovery",
+          });
+        });
+        const [next] = await offscreenContexts(popup);
+        assert.ok(next?.documentId && next.documentId !== oldDocument.documentId);
+      };
+      if (fault === "receipt") {
+        // 丢弃这一条真实原生回执，保留实际落盘、原生记录和所有对账 API。
+        hook = await holdExportReceipt(context, popup, oldDocument.documentUrl, taskId, true);
+        await hook.evaluate(hook.expression);
+        const reply = await start();
+        assert.equal(reply?.ok, false, JSON.stringify(reply));
+        assert.match(reply?.error ?? "", /待确认/);
+        assert.equal(await hook.evaluate("globalThis.__vdHeldExportReceipt?.settled"), true);
+        await hook.close();
+        hook = undefined;
+        const pending = (await waitTask("原生结果待确认已落库", (state) => state?.status === "unknown")).export;
+        await exportNode("unknown").waitFor({ timeout });
+        native = await waitNative();
+        assertIntent(pending, native);
+        assert.match(pending.streamStage ?? "", /\.ts$/);
+        assert.ok((await listStreamStages(popup)).includes(pending.streamStage));
+        const pendingDisk = await streamDiskSnapshot();
+        verifyNewFile(beforeDisk, pendingDisk, native, expected);
+        const retry = await start();
+        assert.equal(retry?.ok, false, "待确认阶段不得再次保存");
+        assert.match(retry?.error ?? "", /确认/);
+        await assertSourceRetained();
+        await recreate();
+        await waitTask("Offscreen 重建后原生对账并清除暂存引用", (state) => state?.status === "saved" && !state.streamStage);
+        assert.deepEqual(await streamDiskSnapshot(), pendingDisk, "对账不得重写或新增文件");
+      } else {
+        // OPFS 文件句柄已创建；在获取写入锁及发起任何原生下载前销毁文档。
+        hook = await attachOffscreen(context, popup, oldDocument.documentUrl);
+        await hook.evaluate(`(${(() => {
+          const original = FileSystemFileHandle.prototype.createWritable;
+          FileSystemFileHandle.prototype.createWritable = function (...args) {
+            if (!/^[a-f0-9-]{36}\.ts$/i.test(this.name)) return original.apply(this, args);
+            FileSystemFileHandle.prototype.createWritable = original;
+            globalThis.__vdPausedStreamStage = this.name;
+            return new Promise(() => {});
+          };
+        }).toString()})()`);
+        const interrupted = send().catch((error) => ({ error: String(error) }));
+        const stage = await until(`${id} 真实 OPFS 暂存文件已创建`, () => hook.evaluate("globalThis.__vdPausedStreamStage"), timeout);
+        const writing = (await waitTask("暂存中已落库", (state) => state?.status === "saving")).export;
+        assert.equal(writing.streamStage, stage);
+        assert.equal(writing.attemptUrl, undefined);
+        assert.ok((await listStreamStages(popup)).includes(stage));
+        assert.deepEqual(await newNative(), []);
+        assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+        await hook.close();
+        hook = undefined;
+        await recreate();
+        const reply = await withinStreamTime(`${id} 被中断的保存请求结束`, interrupted, timeout);
+        assert.notEqual(reply?.ok, true);
+        const failed = await waitTask("重建后清理未完成暂存", (state) => state?.status === "failed" && !state.streamStage);
+        assert.match(failed.export.error ?? "", /暂存未完成.*源分片已保留/);
+        assert.deepEqual(await newNative(), []);
+        assert.deepEqual(await streamDiskSnapshot(), beforeDisk);
+        assert.ok(!(await listStreamStages(popup)).includes(stage));
+        await assertSourceRetained();
+        // 恢复不自动重试；仅显式发起同任务的流式保存。
+        const retried = await start();
+        assert.equal(retried?.ok, true, JSON.stringify(retried));
+      }
+    } else if (!large) {
+      await card.getByRole("button", { name: "流式保存原始 TS", exact: true }).click({ timeout });
+    } else {
+      const reply = await start();
+      assert.equal(reply?.ok, true, JSON.stringify(reply));
+    }
+    native ??= await waitNative();
+    const saved = await waitTask("已保存且暂存引用已清除", (state) => state?.status === "saved" && !state.streamStage);
+    assertIntent(saved.export, native);
+    assert.equal(saved.export.chromeDownloadId, native.id);
+    assert.match(saved.export.integrity ?? "", /TS 包同步与暂存字节数/);
+    await popup.reload({ waitUntil: "load" });
+    await refreshFrom(popup, page);
+    await exportNode("saved").waitFor({ timeout });
+    await assertSourceRetained();
+    assert.deepEqual(await newNative(), [native]);
+    assert.ok((await listStreamStages(popup)).every((name) => beforeStages.includes(name)));
+    // 比较按清单顺序产生的完整 SHA-256 和字节数；同时断言隔离目录恰好多一个文件。
+    const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
+    if (large && process.env.FFMPEG) {
+      const progress = execFileSync(process.env.FFMPEG, ["-v", "error", "-progress", "pipe:1", "-i", native.filename, "-f", "null", "-"], { encoding: "utf8", timeout });
+      assert.match(progress, /progress=end/);
+    }
+    check(id, "原生只落盘一份 .ts，字节及顺序一致，保留源分片", true, JSON.stringify({ taskId, fault, nativeId: native.id, file, segmentRequests: fetched, ...(large && process.env.FFMPEG ? { decoded: true } : {}) }));
+  } finally {
+    await hook?.close();
+    await page.close();
+  }
+}
+
+async function withinStreamTime(label, promise, timeout) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`超时：${label}`)), timeout);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function pauseTsRead(context, popup, documentUrl, sizes) {
   const target = await attachOffscreen(context, popup, documentUrl);
@@ -1180,9 +1462,10 @@ async function launchChromeStable() {
 const staticServer = await startStaticServer({
   root: ROOT,
   port: PORT,
-  routes: { ...recoveryRoutes, ...budgetRoutes },
+  routes: streamTsOnly ? streamRoutes : { ...recoveryRoutes, ...budgetRoutes },
   onRequest(_request, pathname) {
-    if ((pathname.startsWith(`${NO_AUD_DIR}/`) || pathname.startsWith("/e2e/ts-budget/")) && pathname.endsWith(".ts")) {
+    if ((pathname.startsWith(`${NO_AUD_DIR}/`) || pathname.startsWith("/e2e/ts-budget/") ||
+        pathname.startsWith("/e2e/stream-ts/")) && pathname.endsWith(".ts")) {
       segmentRequests.set(pathname, (segmentRequests.get(pathname) ?? 0) + 1);
     }
   },
@@ -1309,21 +1592,28 @@ try {
     chrome.downloads.download = globalThis.__vdOrigDownload;
     globalThis.__vdDownloadHookInstalled = false;
   });
-  for (const scenario of largePlaylist || tsBudgetOnly ? [] : workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
+  for (const scenario of streamTsOnly ? streamCases : []) {
+    try {
+      await runStreamTsCase({ context: session.context, popup, scenario });
+    } catch (error) {
+      check(scenario.id, "流式保存原始 TS E2E", false, error.stack ?? String(error));
+    }
+  }
+  for (const scenario of streamTsOnly || largePlaylist ? [] : workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
     try {
       await runRecoveryCase({ context: session.context, popup, worker, expected, scenario });
     } catch (error) {
       check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
     }
   }
-  for (const scenario of workerOnly || tsBudgetOnly || largePlaylist ? [] : noAudCases) {
+  for (const scenario of streamTsOnly || workerOnly || largePlaylist ? [] : noAudCases) {
     try {
       await runNoAudCase({ context: session.context, popup, scenario });
     } catch (error) {
       check(scenario.id, "MP4 失败并保存原始 TS", false, error.stack ?? String(error));
     }
   }
-  for (const scenario of largePlaylist ? [largeCase] : mp4Only || workerOnly ? [] : budgetCases) {
+  for (const scenario of streamTsOnly ? [] : largePlaylist ? [largeCase] : mp4Only || workerOnly ? [] : budgetCases) {
     try {
       await runTsBudgetCase({ context: session.context, popup, scenario });
     } catch (error) {

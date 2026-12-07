@@ -51,6 +51,7 @@ const env = vi.hoisted(() => {
   const gates = {
     exportResult: { ok: true } as import("./services/exportReconcile").ExportSaveResponse | undefined,
     exportDelayMs: 0,
+    beforeExport: undefined as ((message: unknown) => Promise<void>) | undefined,
     reconcileResult: undefined as import("./services/exportReconcile").ReconcileMergedExportResponse | undefined,
     budget: async (): Promise<unknown> => ({ ok: true }),
     mergeDelayMs: 0,
@@ -67,6 +68,7 @@ const env = vi.hoisted(() => {
     if (type === "RECONCILE_MERGED_EXPORT") return gates.reconcileResult;
     if (type === "GET_TS_EXPORT_BUDGET") return gates.budget();
     if (type === "EXPORT_MERGED_BLOB") {
+      if (gates.beforeExport) await gates.beforeExport(message);
       if (gates.exportDelayMs > 0) {
         await new Promise((resolve) =>
           setTimeout(resolve, gates.exportDelayMs)
@@ -170,6 +172,7 @@ function send(message: unknown): Promise<unknown> {
 function resetGates(): void {
   env.gates.exportResult = { ok: true };
   env.gates.exportDelayMs = 0;
+  env.gates.beforeExport = undefined;
   env.gates.budget = async () => ({ ok: true });
   env.gates.mergeDelayMs = 0;
   env.gates.deleteDelayMs = 0;
@@ -2264,5 +2267,292 @@ describe("Offscreen 删除前自检任务状态", () => {
       ok: false,
       error: "进行中的任务不能删除",
     });
+  });
+});
+
+describe("Offscreen 流式 TS 导出生命周期", () => {
+  const packetBytes = 188;
+  const attemptUrl = "blob:chrome-extension://offscreen-test/00000000-0000-4000-8000-000000000001";
+  const stream = (taskId: string, engine: "hls" | "live" = "hls") =>
+    send({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine });
+  const confirm = (taskId: string, engine: "hls" | "live" = "hls") => send({
+    type: engine === "hls" ? "OFFSCREEN_CONFIRM_EXPORT_TASK" : "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK", taskId,
+  });
+  const messages = (type: string) => env.sent.filter((message) => message.type === type);
+  const dispatches = () => messages("EXPORT_MERGED_BLOB");
+  const lookups = () => messages("RECONCILE_MERGED_EXPORT");
+  const restoreHls = () => send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
+  const readHls = (taskId: string) => async () => (await getTask(taskId))?.export;
+
+  async function seedStream(taskId: string, engine: "hls" | "live" = "hls") {
+    if (engine === "live") {
+      await seedLive(taskId, false);
+      const record = (await getLiveTask(taskId))!;
+      const bytes = 2 * packetBytes;
+      await putLiveTask({ ...record, bytes, video: { ...record.video, bytes } });
+      await saveSegments((await hlsStorage.getSegments(taskId)).map((part) => ({
+        ...part, size: packetBytes, blob: new Blob([tsBytes(packetBytes)]),
+      })));
+      await send({ type: "OFFSCREEN_GET_LIVE_TASKS" });
+    } else {
+      await putTask(hlsRecord(taskId, { totalBytes: packetBytes }));
+      await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`, packetBytes)]);
+      await restoreHls();
+    }
+    env.sent.length = 0;
+  }
+
+  function mockDisk(read: () => Promise<HlsExportState | undefined>) {
+    const files = new Set<string>();
+    const atCreate: (HlsExportState | undefined)[] = [];
+    const atRemove: (HlsExportState | undefined)[] = [];
+    const atRevoke: Promise<HlsExportState | undefined>[] = [];
+    const write = vi.fn(async (_chunk: ArrayBuffer) => {});
+    const close = vi.fn(async () => {});
+    const abort = vi.fn(async (_reason: unknown) => {});
+    const getFileHandle = vi.fn(async (name: string) => {
+      atCreate.push(await read());
+      files.add(name);
+      return {
+        createWritable: async () => ({ write, close, abort }),
+        getFile: async () => new File(write.mock.calls.map(([chunk]) => chunk), name),
+      };
+    });
+    const removeEntry = vi.fn(async (name: string) => {
+      atRemove.push(await read());
+      files.delete(name);
+    });
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => ({
+      getDirectoryHandle: async () => ({ getFileHandle, removeEntry }),
+    }) } });
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue(attemptUrl);
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => { atRevoke.push(read()); });
+    return { files, atCreate, atRemove, atRevoke, write, close, abort, getFileHandle, removeEntry, createUrl, revoke };
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["hls", "live"] as const)("%s 先落库暂存引用和派发意图；pending 只对账、不清理或重派", async (engine) => {
+    const taskId = `stream-order-${engine}`;
+    await seedStream(taskId, engine);
+    const read = async () => (await (engine === "hls" ? getTask(taskId) : getLiveTask(taskId)))?.export;
+    const disk = mockDisk(read);
+    const reply = gate();
+    const dispatched = gate();
+    let atDispatch: HlsExportState | undefined;
+    env.gates.exportResult = { ok: false, pending: true };
+    env.gates.beforeExport = async () => {
+      atDispatch = await read();
+      dispatched.open();
+      await reply.wait;
+    };
+    const saving = stream(taskId, engine);
+    try {
+      await Promise.race([dispatched.wait, saving]);
+      const stage = disk.getFileHandle.mock.calls[0]?.[0];
+      expect(stage).toEqual(expect.any(String));
+      expect(disk.atCreate).toEqual([expect.objectContaining({ status: "saving", streamStage: stage })]);
+      expect(disk.atCreate[0]?.attemptUrl).toBeUndefined();
+      expect(disk.close).toHaveBeenCalledTimes(1);
+      expect(atDispatch).toMatchObject({
+        status: "saving", streamStage: stage, attemptUrl, startedAt: expect.any(Number),
+        filename: expect.stringMatching(/\.ts$/), bytes: engine === "hls" ? packetBytes : 2 * packetBytes,
+      });
+      expect(dispatches()).toEqual([expect.objectContaining({ taskId, url: attemptUrl, filename: atDispatch?.filename })]);
+      const attempt = (engine === "hls" ? lastHls(taskId) : lastLive(taskId))?.tsExportAttempt;
+      expect(attempt).toMatchObject({ mode: "stream", cancellable: false });
+      expect(await send({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, engine, attemptId: attempt?.id }))
+        .toMatchObject({ ok: false });
+      expect(disk.revoke).not.toHaveBeenCalled();
+      expect(disk.removeEntry).not.toHaveBeenCalled();
+    } finally {
+      reply.open();
+      await saving;
+    }
+    expect(await saving).toMatchObject({ ok: false });
+    const pending = (await read())!;
+    expect(pending).toMatchObject({ status: "unknown", attemptUrl, streamStage: expect.any(String) });
+    expect(disk.files.has(pending.streamStage!)).toBe(true);
+    expect(await stream(taskId, engine)).toMatchObject({ ok: false });
+    expect(lookups()).toHaveLength(0);
+
+    // 没有可信 ID 的旧式回执，以及仍在进行的可信回执，都不能触发清理。
+    for (const response of [{ status: "saved" }, { status: "pending", chromeDownloadId: 73 }] as const) {
+      env.gates.reconcileResult = response;
+      expect(await confirm(taskId, engine)).toEqual({ ok: true });
+      expect(await read()).toMatchObject({ status: "unknown", streamStage: pending.streamStage });
+      expect(disk.revoke).not.toHaveBeenCalled();
+      expect(disk.removeEntry).not.toHaveBeenCalled();
+    }
+    const lookup = expect.objectContaining({ taskId, attemptUrl, filename: pending.filename, startedAt: pending.startedAt });
+    expect(lookups()).toEqual([lookup, lookup]);
+    env.gates.reconcileResult = { status: "saved", chromeDownloadId: 73, actualFilename: "clip (1).ts" };
+    expect(await confirm(taskId, engine)).toEqual({ ok: true });
+    const terminal = expect.objectContaining({ status: "saved", streamStage: pending.streamStage, chromeDownloadId: 73 });
+    expect(lookups()).toEqual([lookup, lookup, expect.objectContaining({ attemptUrl, chromeDownloadId: 73 })]);
+    expect(disk.atRemove).toEqual([terminal]);
+    expect(await Promise.all(disk.atRevoke)).toEqual([terminal]);
+    expect(disk.revoke.mock.calls).toEqual([[attemptUrl]]);
+    expect(disk.removeEntry.mock.calls).toEqual([[pending.streamStage]]);
+    expect(await read()).toMatchObject({ status: "saved", actualFilename: "clip (1).ts", integrity: expect.any(String) });
+    expect((await read())?.streamStage).toBeUndefined();
+    expect(dispatches()).toHaveLength(1);
+  });
+
+  it.each(["stage", "intent"] as const)("%s 写入失败时不越过对应的暂存/派发边界", async (boundary) => {
+    const taskId = `stream-journal-${boundary}`;
+    await seedStream(taskId);
+    const disk = mockDisk(readHls(taskId));
+    const put = hlsStorage.putTask;
+    vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.export?.status === "saving" &&
+          Boolean(record.export.attemptUrl) === (boundary === "intent")) throw new Error("流式日志写入失败");
+      await put(record);
+    });
+    expect(await stream(taskId)).toMatchObject({ ok: false, error: "流式日志写入失败" });
+    expect(dispatches()).toHaveLength(0);
+    if (boundary === "stage") {
+      expect(disk.getFileHandle).not.toHaveBeenCalled();
+      expect(disk.createUrl).not.toHaveBeenCalled();
+      expect(disk.removeEntry).not.toHaveBeenCalled();
+    } else {
+      expect(disk.atRemove).toEqual([expect.objectContaining({ status: "failed", streamStage: expect.any(String) })]);
+      expect(disk.revoke.mock.calls).toEqual([[attemptUrl]]);
+      await Promise.all(disk.atRevoke);
+    }
+    expect(disk.files.size).toBe(0);
+    expect(await hlsStorage.getSegments(taskId)).toHaveLength(1);
+  });
+
+  it("confirm 终态落库失败时保留待确认状态、URL 与暂存，允许再次确认", async () => {
+    const taskId = "stream-confirm-write-failure";
+    await seedStream(taskId);
+    const read = readHls(taskId);
+    const disk = mockDisk(read);
+    env.gates.exportResult = { pending: true };
+    expect(await stream(taskId)).toMatchObject({ ok: false });
+    const pending = await read();
+    const put = hlsStorage.putTask;
+    const writer = vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.export?.status === "failed") throw new Error("流式终态落库失败");
+      await put(record);
+    });
+    env.gates.reconcileResult = { status: "failed", chromeDownloadId: 74, error: "原生下载中断" };
+    expect(await confirm(taskId)).toMatchObject({ ok: false, error: expect.stringContaining("流式终态落库失败") });
+    expect(await read()).toEqual(pending);
+    expect(disk.revoke).not.toHaveBeenCalled();
+    expect(disk.removeEntry).not.toHaveBeenCalled();
+    expect(await stream(taskId)).toMatchObject({ ok: false });
+    expect(dispatches()).toHaveLength(1);
+
+    writer.mockRestore();
+    expect(await confirm(taskId)).toEqual({ ok: true });
+    const terminal = expect.objectContaining({ status: "failed", streamStage: pending?.streamStage });
+    expect(disk.atRemove).toEqual([terminal]);
+    expect(await Promise.all(disk.atRevoke)).toEqual([terminal]);
+    expect(await read()).toMatchObject({ status: "failed", error: "原生下载中断" });
+    expect((await read())?.streamStage).toBeUndefined();
+    expect(dispatches()).toHaveLength(1);
+  });
+
+  it.each(["stage-only", "pending", "saved"] as const)("冷恢复 %s：按已落库的精确 URL 对账，终态落库后才清理", async (outcome) => {
+    const taskId = `stream-cold-${outcome}`;
+    const stage = `${taskId}.ts`;
+    const startedAt = 1_000;
+    const intent = outcome === "stage-only" ? {} : { attemptUrl, filename: "VideoDownloader/cold.ts", startedAt };
+    const disk = mockDisk(readHls(taskId));
+    disk.files.add(stage);
+    // 使用尚未进入内存的任务，走与文档冷启动相同的 restoreTasks。
+    await putTask(hlsRecord(taskId, { export: { status: "saving", streamStage: stage, updatedAt: startedAt, ...intent } }));
+    await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`)]);
+    env.gates.reconcileResult = outcome === "saved" ? { status: "saved", chromeDownloadId: 75 } : { status: "pending" };
+    await restoreHls();
+    expect(lookups()).toEqual(outcome === "stage-only" ? [] : [expect.objectContaining({ taskId, ...intent })]);
+    const status = { "stage-only": "failed", pending: "unknown", saved: "saved" }[outcome];
+    expect((await getTask(taskId))?.export).toMatchObject({ status, ...intent });
+    expect(disk.atRemove).toEqual(outcome === "pending" ? [] : [expect.objectContaining({ status, streamStage: stage })]);
+    expect(disk.files.has(stage)).toBe(outcome === "pending");
+    expect((await getTask(taskId))?.export?.streamStage).toBe(outcome === "pending" ? stage : undefined);
+    expect(disk.revoke).not.toHaveBeenCalled(); // 新文档不拥有旧 Blob URL
+    expect(disk.getFileHandle).not.toHaveBeenCalled();
+    expect(dispatches()).toHaveLength(0);
+    expect(await hlsStorage.getSegments(taskId)).toHaveLength(1);
+  });
+
+  it("暂存写入中可取消：中止 writable，终态落库后清理且不派发", async () => {
+    const taskId = "stream-cancel-write";
+    await seedStream(taskId);
+    const disk = mockDisk(readHls(taskId));
+    const writing = gate();
+    const release = gate();
+    disk.write.mockImplementationOnce(async () => { writing.open(); await release.wait; });
+    const saving = stream(taskId);
+    try {
+      await Promise.race([writing.wait, saving]);
+      const attempt = lastHls(taskId)?.tsExportAttempt;
+      expect(attempt).toMatchObject({ mode: "stream", cancellable: true });
+      expect(await send({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, engine: "hls", attemptId: attempt?.id }))
+        .toEqual({ ok: true });
+    } finally {
+      release.open();
+      await saving;
+    }
+    expect(await saving).toEqual({ ok: true });
+    expect(disk.abort).toHaveBeenCalledTimes(1);
+    expect(disk.close).not.toHaveBeenCalled();
+    expect(disk.atRemove).toEqual([expect.objectContaining({ status: "failed", error: expect.stringContaining("已取消") })]);
+    expect(disk.files.size).toBe(0);
+    expect(disk.createUrl).not.toHaveBeenCalled();
+    expect(dispatches()).toHaveLength(0);
+    expect(await hlsStorage.getSegments(taskId)).toHaveLength(1);
+  });
+
+  it("派发意图正在落库时，已接受的取消不能再触发原生保存", async () => {
+    const taskId = "stream-cancel-intent";
+    await seedStream(taskId);
+    const disk = mockDisk(readHls(taskId));
+    const entered = gate();
+    const release = gate();
+    const put = hlsStorage.putTask;
+    vi.spyOn(hlsStorage, "putTask").mockImplementation(async (record) => {
+      if (record.taskId === taskId && record.export?.status === "saving" && record.export.attemptUrl) {
+        entered.open();
+        await release.wait;
+      }
+      await put(record);
+    });
+    const saving = stream(taskId);
+    let cancelled: unknown;
+    try {
+      await Promise.race([entered.wait, saving]);
+      const attempt = lastHls(taskId)?.tsExportAttempt;
+      cancelled = await send({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, engine: "hls", attemptId: attempt?.id });
+    } finally {
+      release.open();
+      await saving;
+      await Promise.all(disk.atRevoke);
+    }
+    expect(cancelled).toEqual({ ok: true });
+    expect(await saving).toEqual({ ok: true });
+    expect(dispatches()).toHaveLength(0);
+    expect(disk.revoke.mock.calls).toEqual([[attemptUrl]]);
+    expect(disk.files.size).toBe(0);
+    expect((await getTask(taskId))?.export).toMatchObject({ status: "failed", error: expect.stringContaining("已取消") });
+  });
+
+  it("流式保存入口不应在冷恢复对账为失败后，于同一次请求中重派", async () => {
+    const taskId = "stream-cold-retry";
+    const stage = `${taskId}.ts`;
+    const disk = mockDisk(readHls(taskId));
+    disk.files.add(stage);
+    const oldUrl = "blob:chrome-extension://offscreen-test/00000000-0000-4000-8000-000000000002";
+    await putTask(hlsRecord(taskId, { totalBytes: packetBytes, export: {
+      status: "saving", streamStage: stage, attemptUrl: oldUrl, filename: "VideoDownloader/old.ts", startedAt: 1, updatedAt: 1,
+    } }));
+    await saveSegments([hlsSegment(taskId, "media", 0, `${BASE}/s0.ts`, packetBytes)]);
+    env.gates.reconcileResult = { status: "failed", chromeDownloadId: 76, error: "旧保存已中断" };
+    await stream(taskId);
+    await Promise.all(disk.atRevoke);
+    expect(dispatches()).toHaveLength(0);
   });
 });

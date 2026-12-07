@@ -109,6 +109,7 @@ import {
   readLiveTsParts,
 } from "./services/liveMerge";
 import { tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
+import { prepareLiveTs, prepareVodTs, writeStreamTs } from "./services/streamFileWriter";
 import {
   buildExportFilename,
   verifyMergedBlob,
@@ -1433,7 +1434,13 @@ async function restoreTasks(deferReconcileTaskId?: string): Promise<void> {
         snapshot.export?.status === "unknown" ||
         snapshot.audioExport?.status === "unknown";
 
-      if (needsReconcile && record.taskId !== deferReconcileTaskId) {
+      if (snapshot.export?.streamStage && record.taskId !== deferReconcileTaskId) {
+        await restoreStreamStage(record.taskId, snapshot.export, async (next) => {
+          await persistHlsExportPatch(record.taskId, { export: next });
+          snapshot.export = next;
+          snapshot.updatedAt = Date.now();
+        }).catch((error) => console.warn("流式 TS 恢复失败：", error));
+      } else if (needsReconcile && record.taskId !== deferReconcileTaskId) {
         const previousExport = snapshot.export;
         const previousAudioExport = snapshot.audioExport;
         snapshot.export = await reconcileExportState(previousExport, record.taskId);
@@ -1765,6 +1772,10 @@ async function mergeTask(taskId: string, requested?: HlsOutputFormat, saveOrigin
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = tasks.get(taskId);
     if (!task || task.status !== "completed") return { ok: false, error: "任务尚未下载完成，无法合并" };
+    if (task.export?.streamStage) {
+      await clearStreamStage(task.export, (state) => setExportState(taskId, "video", state));
+      if ((await getTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
     if (saveOriginalTs) {
       if (!canSaveOriginalTs(task)) return { ok: false, error: "任务不符合保存原始 TS 的条件" };
       const stored = await getTask(taskId);
@@ -1832,6 +1843,7 @@ interface TsExportAttempt {
   engine: TsExportEngine;
   controller: AbortController;
   cancellable: boolean;
+  mode?: "stream";
   // 暂存此次合并摘要，到保存边界才与导出状态一起落库。
   merge?: HlsMergeState;
 }
@@ -1840,7 +1852,7 @@ const tsExportAttempts = new Map<string, TsExportAttempt>();
 function publishTsExportAttempt(taskId: string, engine: TsExportEngine, attempt?: TsExportAttempt) {
   const updateTask = engine === "hls" ? update : updateLive;
   const patch = {
-    tsExportAttempt: attempt && { id: attempt.id, cancellable: attempt.cancellable },
+    tsExportAttempt: attempt && { id: attempt.id, cancellable: attempt.cancellable, ...(attempt.mode ? { mode: attempt.mode } : {}) },
   };
   updateTask(taskId, patch);
 }
@@ -1877,7 +1889,7 @@ async function runTsExportAttempt(
 function cancelTsExport(taskId: string, attemptId: string, engine: TsExportEngine) {
   const attempt = tsExportAttempts.get(taskId);
   if (!attempt || attempt.id !== attemptId || attempt.engine !== engine || !attempt.cancellable) {
-    return { ok: false, error: "此转封装尝试已不可取消" };
+    return { ok: false, error: "本次尝试已不可取消" };
   }
   attempt.cancellable = false;
   attempt.controller.abort();
@@ -2024,6 +2036,125 @@ async function exportTrack(
     (state, fallback) => setExportState(taskId, kind, state, fallback), tsAttempt);
 }
 
+const STREAM_INTEGRITY = "TS 包同步与暂存字节数校验通过";
+const streamUrls = new Map<string, string>();
+
+async function streamStageRoot(): Promise<FileSystemDirectoryHandle> {
+  if (typeof navigator.storage?.getDirectory !== "function") throw new Error("当前浏览器不支持流式文件暂存");
+  return (await navigator.storage.getDirectory()).getDirectoryHandle("stream-ts", { create: true });
+}
+
+/** 只有持久化终态可以释放 URL 与暂存文件。 */
+async function clearStreamStage(state: HlsExportState, persist: (state: HlsExportState) => Promise<void>) {
+  const stage = state.streamStage;
+  if (!stage || (state.status !== "saved" && state.status !== "failed")) return;
+  const url = streamUrls.get(stage);
+  if (url) URL.revokeObjectURL(url);
+  streamUrls.delete(stage);
+  try {
+    await (await streamStageRoot()).removeEntry(stage).catch((error) => {
+      if (error?.name !== "NotFoundError") throw error;
+    });
+    await persist({ ...state, streamStage: undefined, updatedAt: Date.now() });
+  } catch (error) {
+    console.warn("流式 TS 暂存清理失败，将保留引用：", error);
+  }
+}
+
+async function restoreStreamStage(taskId: string, state: HlsExportState, persist: (next: HlsExportState) => Promise<void>) {
+  let next = state;
+  if (state.status === "saving" || state.status === "unknown") {
+    if (state.attemptUrl) {
+      const pending: HlsExportState = { ...state, status: "unknown" };
+      next = await reconcileExportState(pending, taskId) ?? pending;
+      if (next.status === "saved") next = { ...next, integrity: STREAM_INTEGRITY };
+    } else {
+      next = { ...state, status: "failed", error: "上次流式暂存未完成，源分片已保留", updatedAt: Date.now() };
+    }
+    await persist(next);
+  }
+  await clearStreamStage(next, persist);
+}
+
+async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const setState = engine === "hls" ? setExportState : setLiveExportState;
+    const persist = (state: HlsExportState) => setState(taskId, "video", state);
+    const readRecord = engine === "hls" ? getTask : getLiveTask;
+    const task = (engine === "hls" ? tasks : liveTasks).get(taskId);
+    if (!task || task.status !== (engine === "hls" ? "completed" : "stopped") || liveStopping.has(taskId)) {
+      return { ok: false, error: "请先完成下载或停止录制" };
+    }
+    const record = await readRecord(taskId);
+    if (!record) return { ok: false, error: "任务数据不存在" };
+    if ([record.export, record.audioExport, task.export, task.audioExport].some((state) => state && state.status !== "failed")) {
+      return { ok: false, error: "任务已有保存记录，请先确认保存结果" };
+    }
+    if (record.export?.streamStage) {
+      await clearStreamStage(record.export, persist);
+      if ((await readRecord(taskId))?.export?.streamStage) return { ok: false, error: "上次流式暂存无法清理" };
+    }
+
+    const attempt: TsExportAttempt = { id: crypto.randomUUID(), engine, mode: "stream", controller: new AbortController(), cancellable: true };
+    const signal = attempt.controller.signal;
+    const stage = `${attempt.id}.ts`;
+    tsExportAttempts.set(taskId, attempt);
+    publishTsExportAttempt(taskId, engine, attempt);
+    let journal: HlsExportState | undefined;
+    let dispatched = false;
+    try {
+      const source = "video" in record ? await prepareLiveTs(record) : await prepareVodTs(record);
+      const root = await streamStageRoot();
+      signal.throwIfAborted();
+      const staging: HlsExportState = {
+        status: "saving", streamStage: stage, updatedAt: Date.now(),
+        ...(record.export?.failureStage ? { failureStage: record.export.failureStage } : {}),
+      };
+      await persist(staging);
+      journal = staging;
+      const file = await writeStreamTs(root, stage, source, signal);
+      signal.throwIfAborted();
+      // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定 TS MIME，不读取媒体字节。
+      const url = URL.createObjectURL(file.slice(0, file.size, "video/mp2t"));
+      streamUrls.set(stage, url);
+      const filename = buildExportFilename(task.sourceUrl, "ts", engine === "hls" ? "download" : "live", "video", task.filenameStem);
+      const startedAt = Date.now();
+      const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
+      await persist(intent);
+      journal = intent;
+      closeTsExportCancellation(taskId, attempt);
+      signal.throwIfAborted();
+      dispatched = true;
+      const response = (await chrome.runtime.sendMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
+      const outcome = resolveSaveOutcome(response);
+      journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity: STREAM_INTEGRITY } : {}), updatedAt: Date.now() };
+      await persist(journal);
+      await clearStreamStage(journal, persist);
+      return outcome.status === "saved" ? { ok: true } : { ok: false, error: outcome.error };
+    } catch (error) {
+      const message = signal.aborted ? "已取消流式保存，源分片已保留" : (error as Error)?.name === "QuotaExceededError"
+        ? "流式暂存空间不足，源分片已保留" : errorText(error);
+      if (journal) {
+        const next: HlsExportState = dispatched
+          ? { ...journal, status: "unknown", error: "原生保存结果待确认", updatedAt: Date.now() }
+          : { status: "failed", streamStage: stage, failureStage: record.export?.failureStage, error: message, updatedAt: Date.now() };
+        try {
+          await persist(next);
+          await clearStreamStage(next, persist);
+        } catch (writeError) {
+          const updateTask = engine === "hls" ? update : updateLive;
+          updateTask(taskId, { export: { ...journal, status: "unknown", error: dispatched ? "原生保存结果待确认" : "暂存状态待确认" } });
+          console.warn("流式 TS 暂存状态持久化失败：", writeError);
+        }
+      }
+      return signal.aborted ? { ok: true } : { ok: false, error: dispatched ? "原生保存结果待确认" : message };
+    } finally {
+      tsExportAttempts.delete(taskId);
+      publishTsExportAttempt(taskId, engine);
+    }
+  });
+}
+
 /** 共用写入边界：保存意图先落库，派发后写入失败则保留对账所需信息。 */
 async function saveMergedProduct(
   taskId: string,
@@ -2142,6 +2273,10 @@ async function exportTask(taskId: string): Promise<{
 }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = tasks.get(taskId);
+    if (task?.export?.streamStage) {
+      await clearStreamStage(task.export, (state) => setExportState(taskId, "video", state));
+      if ((await getTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
     return runTsExportAttempt(taskId, "hls", task?.status === "completed" && task.outputFormat === "mp4" &&
       task.export?.status !== "saved" && !blockedExportError(task.export, task.audioExport) && !merged.has(taskId),
       () => exportTaskCore(taskId));
@@ -2158,7 +2293,11 @@ async function confirmTaskExports(taskId: string, engine: "hls" | "hls-live" | "
       const task = (engine === "hls" ? tasks : liveTasks).get(taskId);
       if (!task) return { ok: false, error: "任务不存在" };
       const persist = engine === "hls" ? setExportState : setLiveExportState;
-      await confirmExportTrack(taskId, task.export, (state) => persist(taskId, "video", state));
+      if (task.export?.streamStage) {
+        await restoreStreamStage(taskId, task.export, (state) => persist(taskId, "video", state));
+      } else {
+        await confirmExportTrack(taskId, task.export, (state) => persist(taskId, "video", state));
+      }
       await confirmExportTrack(taskId, task.audioExport, (state) => persist(taskId, "audio", state));
     }
     return { ok: true };
@@ -2949,6 +3088,7 @@ interface LiveTrackRuntime {
   initType: StoredHlsSegmentType;
   mediaType: StoredHlsSegmentType;
   index: HlsLiveSegmentIndex;
+  segmentConflict?: boolean;
 
   /** 点击录制那一刻就看到的、还没下载的分片 */
   pending: HlsLiveSegmentRecord[];
@@ -3032,6 +3172,7 @@ function storedLiveTrack(
     initType: track.initType,
     mediaType: track.mediaType,
     index: serializeHlsLiveSegmentIndex(track.index),
+    segmentConflict: track.segmentConflict,
     segments: track.segments,
     bytes: track.bytes,
   };
@@ -3227,11 +3368,12 @@ async function runLiveTrack(
 
   if (!alive()) return { failed: 0 };
 
-  const { added: refreshed } = ingestSnapshot(
+  const { added: refreshed, conflicts } = ingestSnapshot(
     track.index,
     playlist,
     Date.now()
   );
+  if (conflicts.length) track.segmentConflict = true;
 
   // 启动那一刻捕获的分片优先，随后才是本轮新滑入的分片
   const added = [...track.pending, ...refreshed];
@@ -3850,6 +3992,7 @@ async function restoreLiveTrack(
     initType: record.initType,
     mediaType: record.mediaType,
     index,
+    segmentConflict: record.segmentConflict,
     pending,
     init,
     initDone: Boolean(init),
@@ -3892,7 +4035,14 @@ function restoreLiveTasks(deferReconcileTaskId?: string): Promise<void> {
           snapshot.export?.status === "unknown" ||
           snapshot.audioExport?.status === "unknown";
 
-        if (needsReconcile && record.taskId !== deferReconcileTaskId) {
+        if (snapshot.export?.streamStage && record.taskId !== deferReconcileTaskId) {
+          await restoreStreamStage(record.taskId, snapshot.export, async (next) => {
+            await updateStoredLiveTask(record.taskId, { export: next });
+            snapshot.export = next;
+            snapshot.updatedAt = Date.now();
+          }).catch((error) => console.warn("直播流式 TS 恢复失败：", error));
+          if (!canRestore()) continue;
+        } else if (needsReconcile && record.taskId !== deferReconcileTaskId) {
           const previousExport = snapshot.export;
           const previousAudioExport = snapshot.audioExport;
           snapshot.export = await reconcileExportState(previousExport, record.taskId);
@@ -4076,6 +4226,10 @@ async function mergeLiveTask(
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = liveTasks.get(taskId);
     if (!task || task.status !== "stopped") return { ok: false, error: "请先停止录制再保存" };
+    if (task.export?.streamStage) {
+      await clearStreamStage(task.export, (state) => setLiveExportState(taskId, "video", state));
+      if ((await getLiveTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
     if (saveOriginalTs) {
       if (!canSaveOriginalTs(task)) return { ok: false, error: "任务不符合保存原始 TS 的条件" };
       const stored = await getLiveTask(taskId);
@@ -4209,6 +4363,10 @@ async function exportLiveTask(
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = liveTasks.get(taskId);
+    if (task?.export?.streamStage) {
+      await clearStreamStage(task.export, (state) => setLiveExportState(taskId, "video", state));
+      if ((await getLiveTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
     return runTsExportAttempt(taskId, "live", task?.status === "stopped" && task.outputFormat === "mp4" &&
       task.export?.status !== "saved" && !blockedExportError(task.export, task.audioExport) && !liveMerged.has(taskId),
       () => exportLiveTaskCore(taskId));
@@ -4546,6 +4704,12 @@ async function deleteHlsHistory(taskId: string, bulk = false): Promise<HistoryDe
     const blocked = offscreenHlsDeletable(taskId);
     if (!blocked.ok) return { ok: false, error: blocked.error ?? "任务不能删除" };
 
+    const streamExport = (await getTask(taskId))?.export;
+    if (streamExport?.streamStage) {
+      await clearStreamStage(streamExport, (state) => setExportState(taskId, "video", state));
+      if ((await getTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
+
     // 退出提交屏障：先阻断迟到写入，再等已开始的关键写入与落库事务结束，
     // 避免删除之后又被旧轮次写回任务记录或孤儿分片。
     const runtime = runtimes.get(taskId);
@@ -4618,6 +4782,11 @@ async function deleteLiveHistory(taskId: string, bulk = false): Promise<HistoryD
     const blocked = offscreenLiveDeletable(taskId);
     if (!blocked.ok) return { ok: false, error: blocked.error ?? "任务不能删除" };
 
+    const streamExport = (await getLiveTask(taskId))?.export;
+    if (streamExport?.streamStage) {
+      await clearStreamStage(streamExport, (state) => setLiveExportState(taskId, "video", state));
+      if ((await getLiveTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+    }
     try {
       await deleteLiveTask(taskId);
     } catch (error) {
@@ -4747,6 +4916,22 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: true });
 
       return false;
+    }
+
+    if (message?.type === "OFFSCREEN_STREAM_ORIGINAL_TS") {
+      const { taskId, engine } = message;
+      if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live")) {
+        sendResponse({ ok: false, error: "无效的流式保存请求" });
+        return false;
+      }
+      let wasPending = false;
+      return runAfterRestore(sendResponse, async () => {
+        const record = await (engine === "hls" ? getTask(taskId) : getLiveTask(taskId));
+        wasPending = record?.export?.status === "unknown" || record?.export?.status === "saving";
+        await (engine === "hls" ? restoreTasks() : restoreLiveTasks());
+      }, "任务恢复失败", () => wasPending
+        ? { ok: false, error: "请先确认上次保存结果，再手动重试" }
+        : streamOriginalTs(taskId, engine));
     }
 
     if (message?.type === "OFFSCREEN_CANCEL_TS_EXPORT") {

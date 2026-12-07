@@ -12,6 +12,7 @@ import {
   HlsDownloadStatus,
   LiveRecordingStatus,
   PendingTsExportCancels,
+  StreamOriginalTs,
   VideoCard,
   hlsOutputAction,
   showSavedDownload,
@@ -166,6 +167,81 @@ describe("HLS Popup 取消转封装", () => {
     expect(markup).toContain("合并失败：超出输出预算");
     expect(markup).toContain("保存原始 TS（无需重新下载）");
     expect(markup).not.toContain("取消转封装");
+  });
+});
+
+describe("流式保存原始 TS", () => {
+  const streamButton = 'hls-download-stream-original-ts">流式保存原始 TS</button>';
+  const rows = [
+    {
+      engine: "hls", id: vod.id,
+      render: (changes: Partial<HlsDownloadTask>) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop }),
+      ineligible: ([
+        { status: "downloading" }, { completed: 0 },
+        { audio: { groupId: "audio", name: "Audio", url: vod.url, status: "completed", total: 1, completed: 1, bytes: 10, updatedAt: 2 } },
+      ] satisfies Partial<HlsDownloadTask>[]).map((changes) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop })),
+    },
+    {
+      engine: "live", id: live.id,
+      render: (changes: Partial<LiveRecordingTask>) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop }),
+      ineligible: ([
+        { status: "recording" }, { segments: 0 }, { hasAudio: true },
+      ] satisfies Partial<LiveRecordingTask>[]).map((changes) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop })),
+    },
+  ];
+  const renderControls = (child: ReturnType<(typeof rows)[number]["render"]>, pending = new Set<string>(), cancels = new Map<string, string>()) =>
+    renderToStaticMarkup(createElement(StreamOriginalTs.Provider, { value: { onStart: noop, pending } },
+      createElement(PendingTsExportCancels.Provider, { value: cancels }, child)));
+
+  it.each(rows)("$engine 预筛任务并保留普通保存和转封装失败兜底", ({ render, ineligible }) => {
+    const ready = renderControls(render({}));
+    expect(ready).toContain(streamButton);
+    expect(ready).toContain("保存原格式");
+    const fallback = renderControls(render({
+      outputFormat: "mp4", merge: { status: "failed", failureStage: "transmux", updatedAt: 3 },
+    }));
+    expect(fallback).toContain(streamButton);
+    expect(fallback).toContain("保存原始 TS（无需重新下载）");
+    for (const child of [...ineligible, render({ sourceFormat: "fmp4" }), render({ sourceFormat: undefined }), render({ bytes: 0 })]) {
+      expect(renderControls(child)).not.toContain(streamButton);
+    }
+    expect(renderControls(render({ merge: { status: "merging", updatedAt: 3 } }))).not.toContain(streamButton);
+  });
+
+  it.each(rows)("$engine 复用保存结果，失败允许手动重试，未知保留确认入口", ({ render }) => {
+    for (const status of ["saving", "saved", "unknown", "failed"] as const) {
+      const markup = renderControls(render({ export: { status, startedAt: 3, filename: "original.ts", updatedAt: 4, error: "写入失败" } }));
+      expect(markup).toContain(`data-save-status="${status}"`);
+      if (status === "failed") {
+        expect(markup).toContain("保存失败：写入失败");
+        expect(markup).toContain(streamButton);
+      } else {
+        expect(markup).not.toContain(streamButton);
+      }
+      if (status === "unknown") expect(markup).toContain("确认保存结果");
+    }
+  });
+
+  it.each(rows)("$engine 等待和收尾不暴露旧操作，取消只针对当前流式尝试", ({ engine, id, render }) => {
+    const key = `${engine}:${id}`;
+    const pending = new Set([key]);
+    const waiting = renderControls(render({}), pending);
+    expect(waiting).toContain("正在处理流式保存请求");
+    expect(waiting).not.toContain("hls-download-actions");
+    expect(renderControls(render({}), new Set([`other:${id}`]))).toContain(streamButton);
+
+    const attempt = { id: "stream-attempt", mode: "stream", cancellable: true } as const;
+    const active = render({ tsExportAttempt: attempt });
+    const working = renderControls(active, pending);
+    expect(working).toContain("正在流式保存原始 TS");
+    expect(working).toContain('hls-download-cancel-ts-export">取消流式保存</button>');
+    expect(working).not.toMatch(/hls-download-(merge|delete|export|retry-save|save-original-ts|stream-original-ts)|取消转封装/);
+    expect(renderControls(active, pending, new Map([[key, attempt.id]])))
+      .toContain('hls-download-cancel-ts-export" disabled="">正在取消流式保存…</button>');
+
+    const closing = renderControls(render({ tsExportAttempt: { ...attempt, cancellable: false } }));
+    expect(closing).toContain("流式保存正在收尾");
+    expect(closing).not.toContain("hls-download-actions");
   });
 });
 

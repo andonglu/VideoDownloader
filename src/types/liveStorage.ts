@@ -31,6 +31,8 @@ export interface StoredLiveTrack {
   initType: StoredHlsSegmentType;
   mediaType: StoredHlsSegmentType;
   index: SerializedHlsLiveSegmentIndex;
+  /** 同一分片身份出现了冲突载荷，不能作为兼容 TS 导出。 */
+  segmentConflict?: boolean;
   segments: number;
   bytes: number;
 }

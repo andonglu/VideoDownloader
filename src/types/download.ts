@@ -34,6 +34,9 @@ export interface HlsExportState {
 
   failureStage?: "transmux";
 
+  /** OPFS 暂存引用；清理完成后才移除。 */
+  streamStage?: string;
+
   /** 请求保存的相对文件名，用于恢复对账 */
   filename?: string;
 
@@ -135,6 +138,7 @@ export type HlsOutputFormat = "original" | "mp4";
 export interface TsExportAttempt {
   id: string;
   cancellable: boolean;
+  mode?: "stream";
 }
 
 export interface CancelTsExportMessage {

@@ -4029,9 +4029,22 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    if (message?.type === "STREAM_ORIGINAL_TS") {
+      const { taskId, engine } = message;
+      void (async () => {
+        if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live")) {
+          return { ok: false, error: "无效的流式保存请求" };
+        }
+        await ensureOffscreenDocument();
+        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine })) ??
+          { ok: false, error: "保存结果暂未确认，请检查任务状态" };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "保存结果暂未确认，请检查任务状态" }));
+      return true;
+    }
+
     if (message?.type === "CANCEL_TS_EXPORT") {
       const { taskId, attemptId, engine } = message;
-      const ended = { ok: false, error: "本次转封装已结束或已进入保存阶段。" };
+      const ended = { ok: false, error: "本次操作已结束或已进入原生保存阶段。" };
       void (async () => {
         if (typeof taskId !== "string" || !taskId || typeof attemptId !== "string" || !attemptId ||
             (engine !== "hls" && engine !== "live") || !(await hasOffscreenDocument())) return ended;
