@@ -17,6 +17,10 @@
  * 设置 VD_EXPORT_WORKER_ONLY=1 仅验收原生保存已完成、Worker 回执丢失的场景。
  * MP4 需要 PATH 中的 ffmpeg/ffprobe，或通过 FFMPEG/FFPROBE 指定绝对路径。
  * 集成阶段可走生产消息、无需先打开 UI 门控：$env:VD_MP4_VIA_MESSAGE='1'。
+ * --ts-budget-cancel（或 VD_TS_BUDGET_CANCEL_ONLY=1）运行预算/取消专项；
+ * 默认用仓库样本和 FFmpeg 进程内存中的小夹具触发 1 MiB 输出上限，不需要外部媒体文件。
+ * VD_TS_LARGE_PLAYLIST 指定旧大夹具清单，单独复跑 480 MiB 输出上限
+ * （旧大夹具若用 vd-large-accept-20261206/media/all.m3u8，应设 VD_TS_LARGE_SEGMENTS=37；默认 31）。
  * 也可用 VD_RC_DIST 指向已解压的候选扩展。
  * --stream-ts 独立验收流式保存，不需要 FFmpeg；VD_TS_LARGE_PLAYLIST 可追加大 VOD 用例。
  */
@@ -55,9 +59,10 @@ const PAGE = "/e2e/v033f2-export-test.html";
 const FRAG = "s1-ts/index.m3u8";
 const mp4Only = process.env.VD_MP4_ONLY === "1";
 const workerOnly = process.env.VD_EXPORT_WORKER_ONLY === "1";
+const tsBudgetOnly = process.argv.includes("--ts-budget-cancel") || process.env.VD_TS_BUDGET_CANCEL_ONLY === "1";
 const streamTsOnly = process.argv.includes("--stream-ts");
 const largePlaylist = process.env.VD_TS_LARGE_PLAYLIST;
-const focused = mp4Only || workerOnly || streamTsOnly || !!largePlaylist;
+const focused = mp4Only || workerOnly || tsBudgetOnly || streamTsOnly || !!largePlaylist;
 const DOWNLOAD_DELAY_MS = 8000;
 
 const userDataDir = fs.mkdtempSync(
@@ -352,14 +357,30 @@ const budgetCases = [
   { id: "TS-BUDGET-LIVE", filename: "ts-budget-live.m3u8", live: "stop" },
   { id: "TS-CANCEL-WORKER", filename: "ts-cancel-vod.m3u8", restart: "worker" },
   { id: "TS-CANCEL-OFFSCREEN", filename: "ts-cancel-live.m3u8", live: "stop", restart: "offscreen" },
+  { id: "TS-CANCEL-VOD-ORIGINAL", filename: "ts-cancel-vod-original.m3u8", restart: "worker", saveOriginal: true },
+  { id: "TS-CANCEL-LIVE-ORIGINAL", filename: "ts-cancel-live-original.m3u8", live: "stop", restart: "offscreen", saveOriginal: true },
+  { id: "TS-BUDGET-OUTPUT", filename: "ts-budget-output.m3u8", outputLimit: 1 },
 ];
-const largeCase = { id: "TS-BUDGET-480", filename: "ts-budget-480.m3u8" };
+const largeCase = { id: "TS-BUDGET-480", filename: "ts-budget-480.m3u8", outputLimit: 480 };
 const budgetRoutes = {};
 const budgetMedia = new Map();
+const smallOutputSegment = "output.ts";
+let smallOutputTs;
+function outputFixture() {
+  // 单个 4 秒、无 B 帧的真实 H.264/AAC TS 分片。增大的是可转封装的媒体数据，不是 null packets。
+  return smallOutputTs ??= execFileSync(process.env.FFMPEG || "ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
+    "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000", "-t", "4",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-threads", "1", "-bf", "0",
+    "-x264-params", "aud=1", "-c:a", "aac", "-f", "mpegts", "pipe:1",
+  ], { maxBuffer: 16 * 1024 ** 2, timeout: 30000 });
+}
 for (const scenario of streamTsOnly ? [] : largePlaylist ? [largeCase] : mp4Only || workerOnly ? [] : budgetCases) {
   const { filename, live } = scenario;
   const prefix = `/e2e/ts-budget/${path.parse(filename).name}`;
-  const source = largePlaylist ? fs.readFileSync(largePlaylist, "utf8") : tsPlaylist;
+  const source = largePlaylist ? fs.readFileSync(largePlaylist, "utf8") : scenario.outputLimit
+    ? `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\n${smallOutputSegment}\n#EXT-X-ENDLIST\n`
+    : tsPlaylist;
   const segments = listFixtureSegments(source).slice(0, largePlaylist ? Number(process.env.VD_TS_LARGE_SEGMENTS || 31) : undefined);
   assert.ok(segments.length > 0);
   const remaining = new Set(segments);
@@ -386,6 +407,14 @@ for (const scenario of streamTsOnly ? [] : largePlaylist ? [largeCase] : mp4Only
           response.on("close", () => stream.destroy());
           stream.on("error", (error) => response.destroy(error));
           stream.pipe(response);
+        },
+      };
+    } else if (scenario.outputLimit) {
+      budgetRoutes[url] = {
+        handler(_request, response) {
+          const body = outputFixture();
+          response.writeHead(200, { "content-type": "video/mp2t", "cache-control": "no-store", "content-length": body.length });
+          response.end(body);
         },
       };
     } else {
@@ -532,11 +561,14 @@ function probeMedia(file) {
   return { audio, video, format: probe.format };
 }
 
-async function verifyMp4(context, file, sampleDir = SAMPLE_DIR) {
-  const sourceFile = path.join(ARTIFACTS, sampleDir === SAMPLE_DIR ? "source.ts" : `${path.basename(sampleDir)}.ts`);
+async function verifyMp4(context, file, sampleDir = SAMPLE_DIR, sourceBytes) {
+  const sourceFile = path.join(ARTIFACTS, sourceBytes ? "budget-output-source.ts" : sampleDir === SAMPLE_DIR ? "source.ts" : `${path.basename(sampleDir)}.ts`);
   if (!fs.existsSync(sourceFile)) {
-    const segments = sampleDir === SAMPLE_DIR ? tsFiles : listFixtureSegments(readFixturePlaylist(sampleDir));
-    fs.writeFileSync(sourceFile, concatenateFixture(sampleDir, segments));
+    if (sourceBytes) fs.writeFileSync(sourceFile, sourceBytes);
+    else {
+      const segments = sampleDir === SAMPLE_DIR ? tsFiles : listFixtureSegments(readFixturePlaylist(sampleDir));
+      fs.writeFileSync(sourceFile, concatenateFixture(sampleDir, segments));
+    }
   }
   const source = probeMedia(sourceFile);
   const output = probeMedia(file);
@@ -1246,18 +1278,19 @@ async function restartTsWorker(context, popup, page) {
 }
 
 async function runTsBudgetCase({ context, popup, scenario }) {
-  const { id, filename, live, restart } = scenario;
+  const { id, filename, live, restart, saveOriginal, outputLimit } = scenario;
   const isLarge = scenario === largeCase;
   const timeout = isLarge ? 180000 : 20000;
   const parts = budgetMedia.get(filename);
+  const outputSource = outputLimit && !isLarge ? outputFixture() : undefined;
   const requestCounts = () => parts.map((name) => segmentRequests.get(name) ?? 0);
   const beforeDisk = diskSnapshot();
   const beforeNative = await nativeDownloads(popup);
   const page = await context.newPage();
   let gate;
   try {
-    const field = isLarge ? "output" : "input";
-    await setTsBudget(popup, field, isLarge ? 480 : restart ? 512 : 1);
+    const field = outputLimit ? "output" : "input";
+    await setTsBudget(popup, field, outputLimit ?? (restart ? 512 : 1));
     await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
     await refreshFrom(popup, page);
     const card = popup.locator(".video-card").filter({ hasText: filename });
@@ -1296,17 +1329,21 @@ async function runTsBudgetCase({ context, popup, scenario }) {
     const stored = await persistedParts(popup, taskId, !isLarge);
     assert.equal(stored.length, parts.length);
     const inputBytes = stored.reduce((sum, part) => sum + part.size, 0);
-    assert.ok(inputBytes > (isLarge ? 480 : 1) * 1024 ** 2 && inputBytes <= 512 * 1024 ** 2);
-    const assertUnchanged = async () => {
+    assert.ok(inputBytes > (outputLimit ?? 1) * 1024 ** 2 && inputBytes <= 512 * 1024 ** 2);
+    const assertPartsAndRequestsUnchanged = async () => {
       assert.deepEqual(await persistedParts(popup, taskId, !isLarge), stored, "IDB 中的实际分片未变化");
       assert.deepEqual(requestCounts(), afterFetch, "不应重新请求分片");
+    };
+    const assertUnchanged = async () => {
+      await assertPartsAndRequestsUnchanged();
       assert.deepEqual(await nativeDownloads(popup), beforeNative, "不应新增原生下载");
       assert.deepEqual(diskSnapshot(), beforeDisk, "不应新增文件");
     };
 
+    let budgetError;
     if (!restart) {
       await clickMp4();
-      const error = isLarge ? /超过 MP4 输出字节上限/ : /超过累计 TS 输入字节上限/;
+      const error = outputLimit ? /超过 MP4 输出字节上限/ : /超过累计 TS 输入字节上限/;
       await task.locator(".hls-download-text").filter({ hasText: error }).waitFor({ timeout });
       await popup.locator(".status").filter({ hasText: error }).waitFor({ timeout });
       const failed = await readTask();
@@ -1319,7 +1356,8 @@ async function runTsBudgetCase({ context, popup, scenario }) {
         check(id, "480 MiB 输出预算拒绝旧 TS 夹具，未保存文件", true, JSON.stringify({ taskId, inputBytes, error: failed.merge.error }));
         return;
       }
-      await setTsBudget(popup, "input", 512);
+      budgetError = failed.merge.error;
+      await setTsBudget(popup, field, outputLimit ? 16 : 512);
       await refreshFrom(popup, page);
     } else {
       const [oldDocument] = await offscreenContexts(popup);
@@ -1400,23 +1438,47 @@ async function runTsBudgetCase({ context, popup, scenario }) {
       }
     }
 
-    await clickMp4();
+    let source;
+    if (saveOriginal) {
+      // 取消不是转封装失败：使用正常的格式选择器，而非失败专用的兜底入口。
+      assert.equal(await task.locator(".hls-download-save-original-ts").count(), 0);
+      source = Buffer.concat(parts.map((name) => budgetRoutes[name].body));
+      assert.equal(inputBytes, source.length);
+      await task.getByLabel("输出格式").selectOption("original", { timeout });
+      await merge.and(task.getByRole("button", { name: "保存原格式（TS）", exact: true })).click({ timeout });
+    } else {
+      await clickMp4();
+    }
     await task.and(card.locator(live ? '[data-live-export="saved"]' : '[data-export-status="saved"]')).waitFor({ timeout });
-    const native = await until(`${id} 原生 MP4 下载完成`, async () => {
+    const native = await until(`${id} 原生 ${saveOriginal ? "TS" : "MP4"} 下载完成`, async () => {
       const records = (await nativeDownloads(popup)).filter((item) => !beforeNative.some((old) => old.id === item.id));
       assert.ok(records.length <= 1, JSON.stringify(records));
       return records[0]?.state === "complete" && records[0];
     }, timeout);
-    assert.ok(native.url.startsWith("blob:") && native.filename.endsWith(".mp4") && native.totalBytes > 0);
+    assert.ok(native.url.startsWith("blob:") && native.filename.endsWith(saveOriginal ? ".ts" : ".mp4") && native.totalBytes > 0);
     const afterDisk = diskSnapshot();
-    const file = verifyNewFile(beforeDisk, afterDisk, native, afterDisk[path.relative(downloadsPath, native.filename)]);
-    await verifyMp4(context, native.filename);
-    assert.deepEqual(requestCounts(), afterFetch, "显式重试不应重新请求分片");
+    const expected = source
+      ? { bytes: source.length, sha256: createHash("sha256").update(source).digest("hex") }
+      : afterDisk[path.relative(downloadsPath, native.filename)];
+    const file = verifyNewFile(beforeDisk, afterDisk, native, expected);
+    if (source) {
+      assert.ok(fs.readFileSync(native.filename).equals(source), "保存的 TS 必须与清单顺序拼接的源分片逐字节相同");
+    } else {
+      if (outputLimit) assert.ok(file.bytes > outputLimit * 1024 ** 2, "提高预算后，产物必须确实超过原输出限额");
+      await verifyMp4(context, native.filename, SAMPLE_DIR, outputSource);
+    }
+    await assertPartsAndRequestsUnchanged();
     assert.equal(await getTaskId(popup, filename), taskId);
-    assert.equal((await readTask()).export?.status, "saved");
+    const saved = await readTask();
+    assert.equal(saved.export?.status, "saved");
+    assert.equal(saved.outputFormat, saveOriginal ? "original" : "mp4");
     assert.deepEqual(await nativeDownloads(popup), [...beforeNative, native]);
     assert.deepEqual(diskSnapshot(), afterDisk);
-    check(id, "真实 UI 导出、保留分片与显式重试仅保存一次", true, JSON.stringify({ taskId, inputBytes, file }));
+    const detail = saveOriginal ? "取消后零新增；显式保存原始 TS，仅一次原生下载且字节一致"
+      : outputLimit ? "1 MiB 输出限额拒绝 MP4；调高后用同一批分片仅保存一次"
+      : "真实 UI 导出、保留分片与显式重试仅保存一次";
+    check(id, detail, true, JSON.stringify({ taskId, inputBytes, outputLimit, budgetError,
+      segmentRequests: afterFetch, nativeId: native.id, file }));
   } finally {
     if (gate) {
       await gate.evaluate("globalThis.__vdTsRead.release()").catch(() => {});
@@ -1599,14 +1661,14 @@ try {
       check(scenario.id, "流式保存原始 TS E2E", false, error.stack ?? String(error));
     }
   }
-  for (const scenario of streamTsOnly || largePlaylist ? [] : workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
+  for (const scenario of streamTsOnly || largePlaylist || tsBudgetOnly ? [] : workerOnly ? [workerCase] : mp4Only ? mp4Cases : recoveryCases) {
     try {
       await runRecoveryCase({ context: session.context, popup, worker, expected, scenario });
     } catch (error) {
       check(scenario.id, "导出待确认 E2E", false, error.stack ?? String(error));
     }
   }
-  for (const scenario of streamTsOnly || workerOnly || largePlaylist ? [] : noAudCases) {
+  for (const scenario of streamTsOnly || workerOnly || tsBudgetOnly || largePlaylist ? [] : noAudCases) {
     try {
       await runNoAudCase({ context: session.context, popup, scenario });
     } catch (error) {

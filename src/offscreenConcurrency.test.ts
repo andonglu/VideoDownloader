@@ -1574,7 +1574,7 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     env.gates.budget = async () => {
       nextEntered.open();
       await nextBlocked.wait;
-      return { ok: false, error: "预算读取失败" };
+      throw new Error("第二次尝试的预算回包迟到");
     };
     const next = send(request);
     try {
@@ -1585,12 +1585,72 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
       blocked.open();
       expect(await send(cancel)).toMatchObject({ ok: false });
       expect(await current()).toEqual(active);
+      expect(await send({ ...cancel, attemptId: active!.id })).toEqual({ ok: true });
+      expect(await next).toEqual({ ok: true });
+      expect(await current()).toBeUndefined();
+      expect((await read())?.merge).toEqual(before?.merge);
+      expect((await read())?.export).toEqual(before?.export);
+      expect(await segments()).toEqual(beforeSegments);
+      env.gates.budget = async () => ({ ok: false, error: "预算读取失败" });
+      nextBlocked.open();
+      expect(await send(request)).toMatchObject({ ok: false, error: expect.stringContaining("预算读取失败") });
+      expect(await current()).toBeUndefined();
     } finally {
       blocked.open();
       nextBlocked.open();
-      expect(await next).toMatchObject({ ok: false, error: expect.stringContaining("预算读取失败") });
+      await next;
     }
     expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toHaveLength(0);
+  });
+
+  it.each(["hls", "live"] as const)("%s 最后一片已读时取消仍不派发，转封装退出后才允许重试", async (engine) => {
+    const taskId = `${engine}-cancel-after-last-part`;
+    await (engine === "hls" ? seedHls : seedLive)(taskId);
+    const read = () => engine === "hls" ? getTask(taskId) : getLiveTask(taskId);
+    const before = await read();
+    const beforeSegments = (await hlsStorage.getSegments(taskId)).map(({ index, size }) => ({ index, size }));
+    const current = () => engine === "hls" ? lastHls(taskId) : lastLive(taskId);
+    const request = { type: engine === "hls" ? "OFFSCREEN_MERGE_TASK" : "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "mp4" };
+    const entered = gate();
+    const blocked = gate();
+    const product = new Blob([concat([initSegment("v"), mediaSegment("v")])], { type: "video/mp4" });
+    let partsRead = 0;
+    let signal: AbortSignal | undefined;
+    const mux = vi.spyOn(tsTransmux, "transmuxTsToMp4").mockImplementationOnce(async (parts, options) => {
+      signal = options?.signal;
+      for await (const _ of parts) partsRead++;
+      entered.open();
+      await blocked.wait;
+      return product;
+    }).mockResolvedValue(product);
+    const dispatches = () => env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB");
+    const exporting = send(request);
+    try {
+      await entered.wait;
+      expect(partsRead).toBe(beforeSegments.length);
+      const cancel = { type: "OFFSCREEN_CANCEL_TS_EXPORT", engine, taskId, attemptId: current()?.tsExportAttempt?.id };
+      expect(await send(cancel)).toEqual({ ok: true });
+      expect(signal?.aborted).toBe(true);
+      expect(current()?.tsExportAttempt?.cancellable).toBe(false);
+      expect(await send(cancel)).toMatchObject({ ok: false });
+      expect(await send(request)).toMatchObject({ ok: false, error: "任务正在合并或导出" });
+      expect(await send({ type: engine === "hls" ? "OFFSCREEN_DELETE_TASK" : "OFFSCREEN_DELETE_LIVE_TASK", taskId }))
+        .toMatchObject({ ok: false, error: "任务正在保存或合并，不能删除" });
+      expect(dispatches()).toHaveLength(0);
+    } finally {
+      blocked.open();
+      expect(await exporting).toEqual({ ok: true });
+    }
+    expect(current()?.tsExportAttempt).toBeUndefined();
+    expect((await read())?.merge).toEqual(before?.merge);
+    expect((await read())?.export).toEqual(before?.export);
+    expect((await hlsStorage.getSegments(taskId)).map(({ index, size }) => ({ index, size }))).toEqual(beforeSegments);
+    expect(dispatches()).toHaveLength(0);
+    expect(await send(request)).toEqual({ ok: true });
+    expect(mux).toHaveBeenCalledTimes(2);
+    expect(dispatches()).toHaveLength(1);
+    expect(await send(request)).toMatchObject({ ok: false });
+    expect(dispatches()).toHaveLength(1);
   });
 
   it.each(["hls", "live"] as const)("%s 仅落库的重试先恢复任务，写入保存意图前关掉取消", async (engine) => {
@@ -1614,7 +1674,8 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
     if (engine === "hls") vi.spyOn(hlsStorage, "putTask").mockImplementation(async record => { await checkIntent(record); await putHls(record); });
     else vi.spyOn(hlsStorage, "putLiveTask").mockImplementation(async record => { await checkIntent(record); await putLive(record); });
     const dispatches = () => env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB");
-    const saving = send({ type: engine === "hls" ? "OFFSCREEN_EXPORT_TASK" : "OFFSCREEN_EXPORT_LIVE_TASK", taskId });
+    const request = { type: engine === "hls" ? "OFFSCREEN_EXPORT_TASK" : "OFFSCREEN_EXPORT_LIVE_TASK", taskId };
+    const saving = send(request);
     try {
       await entered.wait;
       await waitUntil(() => current()?.tsExportAttempt?.cancellable === false);
@@ -1622,6 +1683,8 @@ describe("V0.3.3-F3 Offscreen 真实入口并发与失败语义", () => {
       expect((await read(taskId))?.export?.status).not.toBe("saving");
       expect(dispatches()).toHaveLength(0);
       expect(await send({ type: "OFFSCREEN_CANCEL_TS_EXPORT", engine, taskId, attemptId: attempt.id })).toMatchObject({ ok: false });
+      expect(await send(request)).toMatchObject({ ok: false, error: "任务正在合并或导出" });
+      expect(dispatches()).toHaveLength(0);
       expect(env.sent).toContainEqual(expect.objectContaining({
         documentId: "offscreen-concurrency-test",
         task: expect.objectContaining({ id: taskId, tsExportAttempt: { id: attempt.id, cancellable: true } }),

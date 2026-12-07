@@ -157,6 +157,12 @@ describe("HLS Popup 取消转封装", () => {
       .toContain('hls-download-cancel-ts-export" disabled="">正在取消转封装…</button>');
     expect(render({ tsExportAttempt: { ...attempt, id: "attempt-2" } }, pending))
       .toContain('hls-download-cancel-ts-export">取消转封装</button>');
+    const other = new Map([[`${engine === "hls" ? "live" : "hls"}:${task.id}`, attempt.id], [`${engine}:other`, attempt.id]]);
+    expect(render({ tsExportAttempt: attempt }, other))
+      .toContain('hls-download-cancel-ts-export">取消转封装</button>');
+    expect(render({ tsExportAttempt: { ...attempt, cancellable: false } }, pending))
+      .not.toContain("hls-download-actions");
+    expect(render({ outputFormat: "mp4" }, pending)).toContain("保存 MP4");
   });
 
   it.each(rows)("$engine 明确的转封装失败仍显示错误和原始 TS 兜底", ({ render }) => {

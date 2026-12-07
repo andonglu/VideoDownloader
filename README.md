@@ -94,7 +94,8 @@
 - 「重新导出」和「重试保存」都不会重新下载分片。
 - 本扩展不会绕过 DRM 或网站的访问控制。扩展端媒体请求不替换 `Referer` / `Origin`；不依赖这些页源头且源站允许访问的跨域资源仍可使用。依赖特定页源头、登录态或已过期签名的资源可能无法下载。扩展端分片或媒体探测收到 `401` / `403` 时，不会为该拒绝自动重试，也不会把拒绝响应当作媒体。浏览器原生直链下载的状态由浏览器报告；`503` 等临时错误按相应分片请求的有限重试策略处理。
 - HLS 支持 MPEG-TS / fMP4，以及有权直接获取密钥的常见整段 AES-128 和 SAMPLE-AES-CTR（CENC）。Apple SAMPLE-AES（cbcs）暂不支持；直播刷新不能补回源站已移出窗口的分片。
-- 将 TS 转封装为 MP4（不转码）只适用于没有独立音轨、没有时间线断点且编码受支持的 TS。默认预算：单分片 64 MiB、累计输入 512 MiB、累计输出 1024 MiB。超限会终止转封装；遇到明确的转封装失败，可选择「保存原始 TS（无需重新下载）」。预算是数据量上限，不是浏览器总内存上限。
+- 将 TS 转封装为 MP4（不转码）只适用于没有独立音轨、没有时间线断点且编码受支持的 TS。高级设置可调整下次转封装的预算；默认单分片 64 MiB、累计输入 512 MiB、累计输出 1024 MiB。超限会终止转封装；预算是数据量上限，不是浏览器总内存上限。
+- 在开始提交保存前可点「取消转封装」。取消只停止本次 TS → MP4，不会清除分片或已有保存记录。等待取消完成后，可再次保存 MP4，或保存原始 TS；若转封装失败，可用「保存原始 TS（无需重新下载）」回退。开始提交保存后，转封装取消不再可用。
 
 ## 扩展权限与旧版迁移
 
@@ -104,7 +105,7 @@
 | `downloads` | 保存文件，接收浏览器下载状态并控制原生下载。 |
 | `offscreen`、`storage` | 后台处理媒体与导出，保存扩展设置。 |
 | HTTP / HTTPS 主机权限与内容脚本 | 检测页面媒体并向媒体源发起下载请求。 |
-| 可选 `webRequest` | 用户授权后补充观察网络媒体请求，不修改请求头。 |
+| 可选 `webRequest` | 点击「开启网络识别」并授权后，补充观察对应标签页的网络媒体请求，不修改请求头。关闭识别会停止该页监听，不会撤销浏览器已授予的权限。 |
 
 正式构建不含 `declarativeNetRequest` 权限。若未公开发布过含本项目旧 DNR 规则的版本，无须发布过渡包或增加用户升级步骤。仅在确认确有受影响用户时，才为同一扩展 ID 考虑先部署清理过渡包；本地重载验证不代表商店实际升级验证。
 
@@ -139,6 +140,33 @@ Windows（build 26300）、Node.js 24.14.0、npm 11.9.0；Chrome 158.0.8127.38 �
 本地媒体回归在 Chrome / Edge 各通过 84 项断言：MP4/WebM 原生直链 13 项，HLS TS/fMP4、独立音轨和 AES-128 点播 31 项，HLS TS/fMP4 直播刷新及产物验证 25 项，DASH 普通分片、独立音视频、SIDX 严格 Range 及产物验证 15 项。直链验证了落盘字节；流媒体校验包括完整解码。直播夹具的首轮运行有浏览器通道配置问题，修正夹具后在系统 Chrome / Edge 重跑通过。未验证特定站点，也未在本轮复测 HLS BYTERANGE 或 SAMPLE-AES-CTR。复跑媒体用例时，将 `ffmpeg` / `ffprobe` 加入 `PATH`，以 `VD_BROWSER_CHANNEL` 选 `chrome` / `msedge`；普通文件测试使用 `E2E_CHANNEL`，可用 `VD_DIRECT_WEBM` 指向自备或生成的 WebM 样本。
 
 使用 FFmpeg / FFprobe 9.1（通过 `VD_TS_FFMPEG` / `VD_TS_FFPROBE` 指定）运行修复后的 `npm run verify`：43 个测试文件、745 项全通过，构建及权限清单检查通过。2023-02-13 版 FFprobe 在 `s4-audio` 导出首个音频包未报告时长，该环境的原断言仍失败。
+
+### TS 预算与取消专项（Windows PowerShell）
+
+在仓库根目录运行。先安装系统版 Chrome 和 Edge，并把带 `libx264`、AAC 编码器的 `ffmpeg.exe` 和 `ffprobe.exe` 放入 `PATH`（本轮使用 9.1）；也可以用 `FFMPEG`、`FFPROBE` 分别指定可执行文件的绝对路径。脚本通过 Playwright 的 `chrome` / `msedge` 通道定位系统浏览器，无须另装 Playwright Chromium；也不使用自己的日常浏览器配置。
+
+```powershell
+# 清除可能从旧测试继承的产物与模式设置。
+'VD_RC_DIST', 'VD_TS_LARGE_PLAYLIST', 'VD_MP4_ONLY', 'VD_EXPORT_WORKER_ONLY', 'VD_MP4_VIA_MESSAGE' |
+  ForEach-Object { Remove-Item "Env:$_" -ErrorAction SilentlyContinue }
+
+npm ci
+npm run build
+
+$env:E2E_CHANNEL = 'chrome'
+$env:VD_E2E_PORT = '8097'
+npm run e2e:v031:ts-budget-cancel
+
+$env:E2E_CHANNEL = 'msedge'
+$env:VD_E2E_PORT = '8098'
+npm run e2e:v031:ts-budget-cancel
+```
+
+专项默认读取本次 `dist`；如果需要验证解压后的候选包，可设置 `VD_RC_DIST` 为含 `manifest.json` 的绝对路径。测试使用仓库中的 `e2e/media/samples/s1-ts` 夹具，并由 FFmpeg 在内存生成小型 TS 夹具来触发 1 MiB 输出限额。测试由本地 HTTP 服务提供媒体，写入独立临时下载目录，不需要网络账号或另外准备媒体。并行启动两端须使用不同端口。复测常规专项前，应清除旧会话中设置的 `VD_RC_DIST`、`VD_TS_LARGE_PLAYLIST`、`VD_MP4_ONLY`、`VD_EXPORT_WORKER_ONLY` 和 `VD_MP4_VIA_MESSAGE`，避免切换产物或测试范围。旧入口 `VD_TS_BUDGET_CANCEL_ONLY=1` 仍可用于直接执行同一脚本。
+
+`VD_TS_LARGE_PLAYLIST` 是额外的大文件模式，会替代常规专项；它需要外置的本地 M3U8 和与之同目录的相对 `.ts` 分片（默认读取首 31 片，可用 `VD_TS_LARGE_SEGMENTS` 指定）。夹具必须能产生超过 480 MiB 的 MP4，同时满足测试的 TS 输入和单片预算，否则不能用于验证 480 MiB 输出拒绝场景。
+
+基于 `f199085` 的最终 RC 工作区复测：Chrome 158.0.8127.38、Edge 158.0.4370.45 各通过 **7/7**。覆盖点播和直播的 1 MiB 输入限制、1 MiB 输出限制、取消后重导 MP4、点播和直播取消后保存原始 TS、Worker 重启后继续取消同一次尝试，以及 Offscreen 重建后的手动恢复。超限和取消不产生新文件；显式重试只触发一次原生保存，不重新请求分片。原始 TS 与源分片拼接逐字节一致；MP4 通过解码、播放和跳转检查。同一工作区干净安装后，完整 `npm run verify` 使用 FFmpeg / FFprobe 9.1，43 个测试文件、748 项通过，无跳过。正式构建不再包含源码映射，扩展版本仍为 `0.3.0`。
 
 ### TS 大文件验收与已知问题
 

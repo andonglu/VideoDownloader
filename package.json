@@ -14,6 +14,7 @@
     "check:dist-manifest": "node scripts/check-dist-manifest.mjs",
     "e2e:v031:concurrency": "node e2e/v031-defensive-concurrency.mjs --integrated-dist",
     "e2e:v031:dnr-transition": "node e2e/v031-dnr-transition.mjs",
+    "e2e:v031:ts-budget-cancel": "node e2e/v033f2-export.mjs --ts-budget-cancel",
     "e2e:v033f3:lock": "node e2e/v033f3-lock.mjs",
     "e2e:v033:direct": "node e2e/v033-direct.mjs",
     "e2e:v033:idb-delete": "node e2e/v033-idb-delete.mjs",

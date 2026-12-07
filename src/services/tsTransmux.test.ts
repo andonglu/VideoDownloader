@@ -237,6 +237,24 @@ describe("transmuxTsToMp4", () => {
     expect(next).toBe(false);
   });
 
+  it.skipIf(!hasSamples)("does not publish a complete MP4 when aborted as the last segment is processed", async () => {
+    const abort = new AbortController();
+    const reason = new DOMException("Cancelled after the last segment", "AbortError");
+    const [segment] = fixture("s1-ts");
+    let closed = false;
+    async function* source() {
+      try {
+        yield new Blob([segment]);
+        // The final next() reports done rather than delivering another Blob.
+        abort.abort(reason);
+      } finally {
+        closed = true;
+      }
+    }
+    await expect(transmuxTsToMp4(source(), { signal: abort.signal })).rejects.toBe(reason);
+    expect(closed).toBe(true);
+  });
+
   it.skipIf(!hasSamples)("propagates abort and source failures without producing partial output", async () => {
     const abort = new AbortController();
     const [segment] = fixture("s1-ts");
