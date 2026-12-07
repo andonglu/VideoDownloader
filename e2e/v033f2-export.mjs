@@ -69,6 +69,8 @@ const capacityMiB = capacityArg < 0 ? null : Number(process.argv[capacityArg + 1
 const streamTsOnly = capacityMiB !== null || process.argv.includes("--stream-ts");
 const largePlaylist = process.env.VD_TS_LARGE_PLAYLIST;
 const capacityRoot = process.env.VD_TS_CAPACITY_ROOT || os.tmpdir();
+const channel = selected === "chrome" ? "chrome" : selected === "chromium" ? "chromium" : "msedge";
+if (streamTsOnly) fs.mkdirSync(capacityRoot, { recursive: true });
 if (capacityMiB !== null) {
   assert.ok([100, 512, 2048, 5120].includes(capacityMiB), "容量须为 100/512/2048/5120 MiB");
   assert.ok(largePlaylist && process.env.FFMPEG, "容量专跑需要 VD_TS_LARGE_PLAYLIST 和 FFMPEG");
@@ -88,6 +90,16 @@ const userDataDir = fs.mkdtempSync(
 const downloadsPath = fs.mkdtempSync(
   path.join(capacityMiB === null ? os.tmpdir() : capacityRoot, "vd-e2e-f2-export-downloads-")
 );
+
+// 每次运行唯一标识（mkdtemp 后缀保证唯一），报告与采样文件均不覆盖历史记录。
+const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${path.basename(userDataDir)}`;
+
+function writeCapacityReport(report) {
+  const file = path.join(capacityRoot, `capacity-${capacityMiB}-${channel}-${runId}.json`);
+  assert.ok(!fs.existsSync(file), `容量报告已存在，不得覆盖：${file}`);
+  fs.writeFileSync(file, JSON.stringify(report, null, 2));
+  console.log(JSON.stringify({ capacityReport: file, verdict: report.verdict }));
+}
 
 const { check, finish } = createChecker();
 
@@ -1274,6 +1286,14 @@ async function capacitySampler(context, popup) {
     pid = (await cdp.send("SystemInfo.getProcessInfo")).processInfo.find(({ type }) => type === "browser")?.id;
     assert.ok(pid, "CDP 未返回浏览器根 PID");
   } finally { await cdp.detach(); }
+  // 基线阶段即确保 Offscreen 存在，避免 baseline 缺少 Heap 样本。
+  const worker = context.serviceWorkers()[0];
+  assert.ok(worker, "容量采样需要扩展 Service Worker");
+  await worker.evaluate(async () => {
+    if (!(await chrome.offscreen.hasDocument())) await chrome.offscreen.createDocument({
+      url: "offscreen.html", reasons: ["BLOBS"], justification: "E2E capacity measurement",
+    });
+  });
   const command = `
     $ErrorActionPreference = 'Stop'
     $rows = @(Get-CimInstance Win32_Process -Filter "Name = '${browser}.exe' OR Name = 'crashpad_handler.exe'")
@@ -1287,10 +1307,17 @@ async function capacitySampler(context, popup) {
     if (${pid} -notin $processes.Id) { throw 'browser root not found' }
     @{processes=$processes.Count; workingSetBytes=($processes.WorkingSet64 | Measure-Object -Sum).Sum; privateBytes=($processes.PrivateMemorySize64 | Measure-Object -Sum).Sum} | ConvertTo-Json -Compress
   `;
-  const samples = path.join(userDataDir, "..", `${capacityMiB}-${selected}-${path.basename(userDataDir)}.ndjson`);
-  let phase = "baseline", target, pending, timer;
+  const samples = path.join(capacityRoot, `samples-${capacityMiB}-${channel}-${runId}.ndjson`);
+  let phase = "baseline", target, attach, pending, timer, watching = false, stopped = false, measurement;
   const peaks = {};
+  const opfs = { peakUsageBytes: 0, last: undefined };
   const log = (record) => fs.appendFileSync(samples, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
+  // 共享 attach Promise，防止两个探针并发创建两个 CDP 会话。
+  function ensureTarget() {
+    attach ??= attachOffscreen(context, popup, new URL("offscreen.html", popup.url()).href)
+      .catch((error) => { attach = undefined; throw error; });
+    return attach.then((value) => (target = value));
+  }
   async function sample() {
     const started = Date.now();
     const label = phase;
@@ -1301,54 +1328,153 @@ async function capacitySampler(context, popup) {
         .catch((error) => { row.processError = error.message; }),
       (async () => {
         try {
-          target ??= await attachOffscreen(context, popup, new URL("offscreen.html", popup.url()).href);
-          const heap = await target.command("Runtime.getHeapUsage");
+          const heap = await (await ensureTarget()).command("Runtime.getHeapUsage");
           row.offscreenHeapUsedBytes = heap.usedSize;
           row.offscreenBackingStorageBytes = heap.backingStorageSize;
         } catch (error) { row.heapUnavailable = error.message; }
       })(),
+      (async () => {
+        if (!watching) return;
+        try {
+          const reply = await (await ensureTarget()).command("Runtime.evaluate", {
+            expression: "(async () => ({ progress: globalThis.__vdCapacityProgress ?? {}, estimate: await navigator.storage.estimate() }))()",
+            awaitPromise: true, returnByValue: true,
+          });
+          row.opfs = reply.result.value;
+        } catch (error) { row.opfsError = error.message; }
+      })(),
     ]);
     row.elapsedMs = Date.now() - started;
-    const peak = peaks[label] ??= { samples: 0, processSamples: 0, heapSamples: 0 };
+    const peak = peaks[label] ??= { samples: 0, processSamples: 0, heapSamples: 0, opfsAttempts: 0, opfsSamples: 0 };
     peak.samples++;
     if (row.workingSetBytes !== undefined) peak.processSamples++;
     if (row.offscreenHeapUsedBytes !== undefined) peak.heapSamples++;
     for (const key of ["workingSetBytes", "privateBytes", "offscreenHeapUsedBytes", "offscreenBackingStorageBytes"]) {
       if (row[key] !== undefined) peak[key] = Math.max(peak[key] ?? 0, row[key]);
     }
+    if (watching) {
+      peak.opfsAttempts++;
+      if (row.opfs) {
+        peak.opfsSamples++;
+        const usage = row.opfs.estimate?.usage;
+        if (usage !== undefined) {
+          peak.opfsUsageBytes = Math.max(peak.opfsUsageBytes ?? 0, usage);
+          opfs.peakUsageBytes = Math.max(opfs.peakUsageBytes, usage);
+        }
+        let stageBytes = 0;
+        for (const item of Object.values(row.opfs.progress ?? {})) {
+          stageBytes = Math.max(stageBytes, item.writtenBytes ?? 0, item.fileBytes ?? 0);
+        }
+        peak.opfsStageBytes = Math.max(peak.opfsStageBytes ?? 0, stageBytes);
+      }
+    }
+    if (row.opfs) opfs.last = row.opfs;
     log(row);
+  }
+  // 硬判据：每阶段必须有有效进程/Heap 样本，成功率≥95%；export 阶段另需 OPFS 样本。
+  function summarize() {
+    const errors = [];
+    const phases = {};
+    const rate = (ok, total) => (total ? ok / total : 0);
+    for (const [label, peak] of Object.entries(peaks)) {
+      const processRate = rate(peak.processSamples, peak.samples);
+      const heapRate = rate(peak.heapSamples, peak.samples);
+      const opfsRate = rate(peak.opfsSamples, peak.opfsAttempts);
+      phases[label] = { ...peak, processRate, heapRate, opfsRate };
+      if (peak.processSamples < 1) errors.push(`${label} 无有效浏览器进程样本`);
+      if (peak.heapSamples < 1) errors.push(`${label} 无有效 Offscreen Heap 样本`);
+      if (processRate < 0.95) errors.push(`${label} 浏览器进程采样率 ${(processRate * 100).toFixed(1)}% 低于 95%`);
+      if (heapRate < 0.95) errors.push(`${label} Offscreen Heap 采样率 ${(heapRate * 100).toFixed(1)}% 低于 95%`);
+      if (label === "export") {
+        if (peak.opfsSamples < 1) errors.push("export 无有效 OPFS 样本");
+        if (opfsRate < 0.95) errors.push(`export OPFS 采样率 ${(opfsRate * 100).toFixed(1)}% 低于 95%`);
+      }
+    }
+    return { verdict: errors.length ? "fail" : "pass", errors, phases, ndjson: samples };
   }
   log({ browserVersion, pid });
   await sample();
   return {
-    peaks, samples, log,
+    peaks, samples, log, opfs, browserVersion,
     async phase(value) {
       clearInterval(timer);
       await pending;
       phase = value;
-      pending = sample();
+      const tick = () => { pending = sample().finally(() => { pending = undefined; }); };
+      tick();
       timer = setInterval(() => { if (!pending) tick(); }, 1000);
-      function tick() { pending = sample().finally(() => { pending = undefined; }); }
-      pending = pending.finally(() => { pending = undefined; });
     },
     async watchStage() {
-      target ??= await attachOffscreen(context, popup, new URL("offscreen.html", popup.url()).href);
-      // Observe the actual OPFS File opened by production, without delaying export or reading its contents.
-      await target.evaluate(`(${(() => {
-        const original = FileSystemFileHandle.prototype.getFile;
+      const current = await ensureTarget();
+      // 纯观察补丁：记录暂存生命周期与写入量，不延迟导出、不绕过生产清理。
+      await current.evaluate(`(${(() => {
+        const progress = globalThis.__vdCapacityProgress ??= {};
+        const stageName = (name) => /^[a-f0-9-]{36}\.ts$/i.test(name);
+        const entry = (name) => (progress[name] ??= {});
+        const sizeOf = (data) => {
+          if (data == null) return 0;
+          if (typeof data === "string") return data.length;
+          if (data instanceof Blob) return data.size;
+          if (ArrayBuffer.isView(data)) return data.byteLength;
+          if (data instanceof ArrayBuffer) return data.byteLength;
+          if (typeof data === "object" && data.type === "write") return sizeOf(data.data);
+          return 0;
+        };
+        const origGetFileHandle = FileSystemDirectoryHandle.prototype.getFileHandle;
+        FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+          if (this.name === "stream-ts" && stageName(name) && options?.create) entry(name).createdAt = Date.now();
+          return origGetFileHandle.call(this, name, options);
+        };
+        const origGetFile = FileSystemFileHandle.prototype.getFile;
         FileSystemFileHandle.prototype.getFile = async function (...args) {
-          const file = await original.apply(this, args);
-          if (/^[a-f0-9-]{36}\.ts$/i.test(this.name)) globalThis.__vdCapacityStage = { name: this.name, bytes: file.size };
+          const file = await origGetFile.apply(this, args);
+          if (stageName(this.name)) {
+            globalThis.__vdCapacityStage = { name: this.name, bytes: file.size };
+            const item = entry(this.name);
+            item.openedAt = Date.now();
+            item.fileBytes = file.size;
+          }
           return file;
         };
+        const origCreateWritable = FileSystemFileHandle.prototype.createWritable;
+        FileSystemFileHandle.prototype.createWritable = async function (...args) {
+          const writable = await origCreateWritable.apply(this, args);
+          if (!stageName(this.name)) return writable;
+          const item = entry(this.name);
+          const origWrite = writable.write.bind(writable);
+          writable.write = async (data) => {
+            const result = await origWrite(data);
+            item.writtenBytes = (item.writtenBytes ?? 0) + sizeOf(data);
+            return result;
+          };
+          const origClose = writable.close.bind(writable);
+          writable.close = async () => {
+            const result = await origClose();
+            item.closedAt = Date.now();
+            return result;
+          };
+          return writable;
+        };
+        const origRemoveEntry = FileSystemDirectoryHandle.prototype.removeEntry;
+        FileSystemDirectoryHandle.prototype.removeEntry = async function (name, ...args) {
+          const result = await origRemoveEntry.call(this, name, ...args);
+          if (this.name === "stream-ts" && stageName(name)) entry(name).removedAt = Date.now();
+          return result;
+        };
       }).toString()})()`);
+      watching = true;
     },
-    stage() { return target.evaluate("globalThis.__vdCapacityStage"); },
+    async stage() { return (await ensureTarget()).evaluate("globalThis.__vdCapacityStage"); },
     async stop() {
+      if (stopped) return measurement;
+      stopped = true;
       clearInterval(timer);
       await pending;
       await target?.close();
-      console.log(JSON.stringify({ browserVersion, pid, memory: peaks, samples }));
+      measurement = summarize();
+      console.log(JSON.stringify({ browserVersion, pid, memory: peaks, opfs: { peakUsageBytes: opfs.peakUsageBytes }, measurement }));
+      if (measurement.verdict !== "pass") throw new Error(`容量测量不完整：${measurement.errors.join("；")}`);
+      return measurement;
     },
   };
 }
@@ -1366,7 +1492,7 @@ async function runStreamTsCase({ context, popup, scenario }) {
   const previousIds = new Set(beforeNative.map(({ id }) => id));
   const newNative = async () => (await nativeDownloads(popup)).filter(({ id }) => !previousIds.has(id));
   const page = await context.newPage();
-  let hook, sampler, stage, exportMs, decode, fetchStarted, exportStarted;
+  let hook, sampler, stage, exportMs, decode, fetchStarted, exportStarted, fetchMs, storageBefore, reportWritten, file, measurement;
   try {
     await page.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
     await refreshFrom(popup, page);
@@ -1397,8 +1523,9 @@ async function runStreamTsCase({ context, popup, scenario }) {
     await waitTask("任务终态已落库且未自动保存", (state) => state === undefined);
     if (sampler) {
       await sampler.phase("source-check");
-      const storage = await popup.evaluate(() => navigator.storage.estimate());
-      console.log(JSON.stringify({ phase: "fetch-complete", ms: Date.now() - fetchStarted, storage }));
+      fetchMs = Date.now() - fetchStarted;
+      storageBefore = await popup.evaluate(() => navigator.storage.estimate());
+      console.log(JSON.stringify({ phase: "fetch-complete", ms: fetchMs, storage: storageBefore }));
     }
     assert.deepEqual(await newNative(), []);
     assert.deepEqual(listDownloadedFiles(downloadsPath), Object.keys(beforeDisk));
@@ -1539,7 +1666,7 @@ async function runStreamTsCase({ context, popup, scenario }) {
     assert.deepEqual(await newNative(), [native]);
     assert.ok((await listStreamStages(popup)).every((name) => beforeStages.includes(name)));
     // 比较按清单顺序产生的完整 SHA-256 和字节数；同时断言隔离目录恰好多一个文件。
-    const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
+    file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
     if (large && process.env.FFMPEG) {
       const args = ["-nostdin", "-v", "error", "-xerror", "-err_detect", "explode", "-progress", "pipe:1", "-i", native.filename,
         "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"];
@@ -1551,7 +1678,58 @@ async function runStreamTsCase({ context, popup, scenario }) {
       assert.ok(frames > 0 && durationUs > 0);
       decode = { frames, durationUs, ms: Date.now() - started };
     }
+    // 测量硬判据先于用例判定：采样不完整时 stop() 抛错，用例不得静默通过。
+    if (capacityMiB !== null) measurement = await sampler.stop();
     check(id, "原生只落盘一份 .ts，字节及顺序一致，保留源分片", true, JSON.stringify({ taskId, fault, nativeId: native.id, file, segmentRequests: fetched, decode, exportMs, stage }));
+    if (capacityMiB !== null) {
+      const orphanStages = (await listStreamStages(popup)).filter((name) => !beforeStages.includes(name));
+      writeCapacityReport({
+        runId, at: new Date().toISOString(), channel, browserVersion: sampler.browserVersion,
+        capacityMiB, verdict: "pass",
+        inputBytes: expected.bytes, expectedSha256: expected.sha256,
+        outputBytes: file.bytes, outputSha256: file.sha256,
+        segments: parts.length, segmentRequests: fetched, fetchMs, exportMs, decode,
+        nativeDownloadCount: (await newNative()).length,
+        memory: measurement.phases,
+        measurement: { verdict: measurement.verdict, errors: measurement.errors, ndjson: measurement.ndjson },
+        opfs: {
+          beforeUsageBytes: storageBefore?.usage, quotaBytes: storageBefore?.quota,
+          peakUsageBytes: sampler.opfs.peakUsageBytes,
+          finalUsageBytes: sampler.opfs.last?.estimate?.usage,
+          finalQuotaBytes: sampler.opfs.last?.estimate?.quota,
+          stages: sampler.opfs.last?.progress ?? {},
+          orphanStages,
+        },
+      });
+      reportWritten = true;
+    }
+  } catch (error) {
+    // 失败也留下独立报告（含已采集的部分指标），不覆盖、不静默。
+    if (capacityMiB !== null && !reportWritten) {
+      try {
+        measurement = await sampler?.stop();
+      } catch (measureError) {
+        measurement = { verdict: "fail", errors: [String(measureError.message ?? measureError)], phases: {} };
+      }
+      writeCapacityReport({
+        runId, at: new Date().toISOString(), channel, browserVersion: sampler?.browserVersion,
+        capacityMiB, verdict: "fail", error: error.stack ?? String(error),
+        inputBytes: expected.bytes, expectedSha256: expected.sha256,
+        outputBytes: file?.bytes, outputSha256: file?.sha256,
+        segments: parts.length, fetchMs, exportMs, decode,
+        memory: measurement?.phases ?? {},
+        measurement: measurement && { verdict: measurement.verdict, errors: measurement.errors, ndjson: measurement.ndjson },
+        opfs: sampler && {
+          beforeUsageBytes: storageBefore?.usage, quotaBytes: storageBefore?.quota,
+          peakUsageBytes: sampler.opfs.peakUsageBytes,
+          finalUsageBytes: sampler.opfs.last?.estimate?.usage,
+          finalQuotaBytes: sampler.opfs.last?.estimate?.quota,
+          stages: sampler.opfs.last?.progress ?? {},
+        },
+      });
+      reportWritten = true;
+    }
+    throw error;
   } finally {
     await sampler?.stop();
     await hook?.close();
@@ -2512,6 +2690,9 @@ try {
 } finally {
   await session?.context.close().catch(() => {});
   await closeServer(staticServer);
-  const failed = finish();
+  const reportPath = streamTsOnly && capacityMiB === null
+    ? path.join(capacityRoot, `matrix-${channel}-${runId}.json`)
+    : undefined;
+  const failed = finish(reportPath);
   process.exit(failed ? 1 : 0);
 }

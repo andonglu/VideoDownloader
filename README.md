@@ -201,6 +201,52 @@ npm run e2e:v034:stream-ts
 | `VD_E2E_PORT` | 本地夹具服务器端口，默认 `8097`；端口被占用时可另设。 |
 | `VD_RC_DIST` | 含 `manifest.json` 的已解压扩展绝对路径；未设置时使用当前工作树的 `dist`。 |
 
+### V0.4.0 RC 容量验收流程（流式 TS）
+
+容量验收在基础异常矩阵之外，逐级验证 100 / 512 / 2048 / 5120 MiB 四档大文件在 Chrome 和 Edge 的真实保存。每档每次运行都会生成独立报告，不覆盖历史记录。
+
+1. 准备夹具：每档需要一个含 `#EXT-X-ENDLIST` 的本地 M3U8 和同目录连续 `.ts` 分片，总字节数达到对应档位（允许略大），且能被 FFmpeg 完整解码。可用 FFmpeg 生成大 TS 后切片，或复用既有大夹具并用 `VD_TS_LARGE_SEGMENTS` 截取。夹具与报告目录所在磁盘须有至少 `4×档位+2 GiB` 余量，脚本启动时会检查。
+2. 设置公共环境变量（PowerShell）：
+
+   ```powershell
+   $env:VD_TS_CAPACITY_ROOT = 'D:/vd-capacity-reports'   # 报告与采样数据目录，自行选择
+   $env:VD_TS_LARGE_PLAYLIST = 'D:/fixtures/large-ts/index.m3u8'
+   $env:FFMPEG = 'D:/tools/ffmpeg/bin/ffmpeg.exe'        # 用于落盘文件完整解码
+   ```
+
+3. 逐级运行（先 100，再 512、2048，最后 5120；每档都跑两端）：
+
+   ```powershell
+   $env:E2E_CHANNEL = 'chrome'
+   node e2e/v033f2-export.mjs --stream-ts-capacity 100
+   node e2e/v033f2-export.mjs --stream-ts-capacity 512
+   node e2e/v033f2-export.mjs --stream-ts-capacity 2048
+   node e2e/v033f2-export.mjs --stream-ts-capacity 5120
+   $env:E2E_CHANNEL = 'msedge'
+   node e2e/v033f2-export.mjs --stream-ts-capacity 100
+   node e2e/v033f2-export.mjs --stream-ts-capacity 512
+   node e2e/v033f2-export.mjs --stream-ts-capacity 2048
+   node e2e/v033f2-export.mjs --stream-ts-capacity 5120
+   ```
+
+   基础异常矩阵也写入同一目录：`$env:VD_TS_CAPACITY_ROOT` 设置后运行 `npm run e2e:v034:stream-ts`（两端各一次）。
+
+4. 汇总判定：
+
+   ```powershell
+   npm run e2e:v034:capacity-summary -- D:/vd-capacity-reports
+   ```
+
+   汇总脚本读取目录内最新的 `capacity-*.json` 与 `matrix-*.json`，输出双端汇总、四档对比、内存/OPFS 峰值对比和失败/缺失清单，并写入唯一的 `summary-*.json` / `summary-*.md`。任何关键指标缺失都会使汇总以退出码 1 结束。
+
+产物与判据：
+
+- 每档生成 `capacity-<档位>-<浏览器>-<运行ID>.json`（结果与全部关键指标）、`samples-*.ndjson`（逐秒采样明细）；矩阵生成 `matrix-<浏览器>-<运行ID>.json`。
+- 内存采样硬判据：每个阶段（baseline/fetch/source-check/export/verify）必须有有效浏览器进程样本和 Offscreen Heap 样本，成功率均不低于 95%；export 阶段另需有效 OPFS 样本。采样不完整时该档直接判为测量失败，不会静默通过。
+- 通过判据：输入/输出字节一致、SHA-256 与源分片拼接一致、FFmpeg 完整解码、只产生一次原生下载、源分片各只请求一次且保留、OPFS 峰值/最终占用与配额已记录、无孤立暂存文件、暂存创建/关闭/清理时间齐全。
+- Working Set / Private Bytes 是浏览器整个进程树峰值，不是扩展专属内存；Heap / Backing Storage 是 Offscreen 文档的 V8 指标；存储占用来自 `navigator.storage.estimate()`（含 IDB 源分片与 OPFS）。
+- 本机无法完成某一档（如 5 GiB）时，必须如实记录缺失，不得用较小档位推断通过。
+
 ### TS 大文件验收与已知问题
 
 - Chrome / Edge 均将 502.28 MiB TS 转封装为 491.36 MiB MP4；515.86 MiB 输入在第 38 片被拒绝，未落盘 MP4。回退保存 TS 时未重新请求分片，落盘哈希与源分片拼接一致。
