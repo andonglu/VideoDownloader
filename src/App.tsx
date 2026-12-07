@@ -117,7 +117,7 @@ function TsExportSettings() {
   );
 }
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.3.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.0";
 const APP_GIT_SHA = typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "";
 const APP_BUILD_LABEL = APP_GIT_SHA ? `${APP_VERSION} · ${APP_GIT_SHA}` : APP_VERSION;
 
