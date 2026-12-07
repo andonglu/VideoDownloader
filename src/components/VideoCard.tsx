@@ -1347,6 +1347,9 @@ export function HlsDownloadStatus({
       )}
 
       {stream.progress && <div role="status">{stream.progress}</div>}
+      {stream.start && (
+        <div className="hls-download-text">仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。</div>
+      )}
       {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
         <div className="hls-download-actions">
           <CancelTsExportButton task={task} engine="hls" onCancel={() => onAction(task, "cancel-ts-export")} />
@@ -1610,6 +1613,9 @@ export function LiveRecordingStatus({
         </div>
       )}
       {stream.progress && <div role="status">{stream.progress}</div>}
+      {stream.start && (
+        <div className="hls-download-text">仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。</div>
+      )}
       {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
         <div className="hls-download-actions">
           <CancelTsExportButton task={task} engine="live" onCancel={() => onAction(task, "cancel-ts-export")} />

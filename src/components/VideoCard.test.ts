@@ -202,6 +202,7 @@ describe("流式保存原始 TS", () => {
   it.each(rows)("$engine 预筛任务并保留普通保存和转封装失败兜底", ({ render, ineligible }) => {
     const ready = renderControls(render({}));
     expect(ready).toContain(streamButton);
+    expect(ready).toContain("仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。");
     expect(ready).toContain("保存原格式");
     const fallback = renderControls(render({
       outputFormat: "mp4", merge: { status: "failed", failureStage: "transmux", updatedAt: 3 },
