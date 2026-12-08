@@ -1,7 +1,7 @@
 {
   "name": "video-downloader",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
   "type": "module",
   "description": "Detect and download video resources from web pages (MV3, Chrome/Edge).",
   "scripts": {
@@ -24,6 +24,10 @@
     "e2e:v034:dispatch-recovery": "node e2e/v034-dispatch-recovery.mjs",
     "e2e:v034:stream-ts": "node e2e/v033f2-export.mjs --stream-ts",
     "e2e:v034:capacity-summary": "node e2e/v034-capacity-summary.mjs",
+    "e2e:v05:fmp4-fixtures": "node e2e/v05-fmp4-fixtures.mjs",
+    "e2e:v05:fmp4-baseline": "node e2e/v05-fmp4-baseline.mjs",
+    "e2e:v05:fmp4-stream": "node e2e/v05-fmp4-stream.mjs --matrix",
+    "e2e:v05:fmp4-capacity": "node e2e/v05-fmp4-stream.mjs --capacity",
     "e2e:media:generate": "node e2e/media/generate.mjs",
     "e2e:media:verify": "node e2e/media/verify.mjs samples",
     "e2e:media": "node e2e/media/e2e.mjs",

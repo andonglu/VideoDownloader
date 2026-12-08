@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const script = fileURLToPath(new URL("./check-dist-manifest.mjs", import.meta.url));
 const version = "0.3.0";
-const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
+const permissions = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
 
 function fixture() {
   return {
@@ -102,14 +102,23 @@ describe("check-dist-manifest CLI", () => {
     expect(result.stderr).toContain("dist/manifest.json 缺少权限： storage");
   });
 
+  it("缺少 declarativeNetRequest 时失败", () => {
+    const data = fixture();
+    data.dist.permissions = permissions.filter((permission) => permission !== "declarativeNetRequest");
+    const result = run(data);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("dist/manifest.json 缺少权限： declarativeNetRequest");
+  });
+
   it.each([
-    ["permissions", "declarativeNetRequest"],
-    ["optional_permissions", "declarativeNetRequestWithHostAccess"],
+    ["permissions", "declarativeNetRequestWithHostAccess"],
+    ["optional_permissions", "declarativeNetRequestFeedback"],
+    ["optional_permissions", "declarativeNetRequest"],
   ])("拒绝 %s 中的 %s", (field, permission) => {
     const data = fixture();
     data.dist[field] = [...data.dist[field], permission];
     const result = run(data);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("dist/manifest.json 不得声明 DNR 权限");
+    expect(result.stderr).toContain("dist/manifest.json 仅允许在 permissions 中声明 declarativeNetRequest");
   });
 });

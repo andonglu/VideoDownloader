@@ -10,7 +10,13 @@ import {
 
 import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
-import { registerNetworkMediaDetection } from "./services/networkMediaDetection";
+import {
+  registerNetworkMediaDetection,
+  type NetworkMediaCandidate,
+} from "./services/networkMediaDetection";
+import { MseProbeError, mseProbeErrorMessage, probeMseTrack, type MseProbeResult } from "./services/mseProbe";
+import { acquireMseHeaderRules, type ReleaseMseHeaderRules } from "./services/mseHeaders";
+import { buildMseManifest, MSE_REPRESENTATION_ID } from "./services/mseManifest";
 import { isMediaAccessDenied, sizeFromHeaders } from "./services/mediaRequest";
 import { TS_EXPORT_BUDGET_KEY } from "./services/tsTransmux";
 import {
@@ -68,7 +74,7 @@ import type {
   HlsFetchResult,
 } from "./types/hls";
 
-import type { DashFetchResult, DashDownloadTask } from "./types/dash";
+import type { DashFetchResult, DashDownloadTask, DashManifest } from "./types/dash";
 
 import type { HlsDownloadTask, HlsOutputFormat } from "./types/download";
 import type { LiveRecordingTask } from "./types/live";
@@ -1723,6 +1729,8 @@ function onEngineStatus(
 
   if (!free) return;
 
+  // MSE 任务的补头规则只在下载期间需要；暂停后继续时派发会重新安装
+  if (engine === "dash") releaseMseHeaderRules(taskId);
   if (engine !== "direct") {
     const attempt = offscreenDispatches.get(taskId);
     if (attempt?.uncertain) offscreenDispatches.delete(taskId);
@@ -2197,12 +2205,15 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
       });
     }
   } else if (item.engine === "dash") {
+    // MSE 任务的补头规则在派发前确保已安装；Service Worker 重启后内存引用会丢失，按需重新安装
+    await holdMseHeaderRules(item);
     if (item.mode === "resume") {
       await sendDispatchCommand(item, {
         type: "OFFSCREEN_RESUME_DASH_TASK",
         taskId: item.id,
       });
     } else {
+      const task = dashTasks.get(item.id);
       await sendDispatchCommand(item, {
         type: "OFFSCREEN_START_DASH_TASK",
         taskId: item.id,
@@ -2211,6 +2222,8 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         filenameStem: item.filenameStem,
         videoRepresentationId: item.videoRepresentationId ?? null,
         audioRepresentationId: item.audioRepresentationId ?? null,
+        manifestSnapshot: task?.manifestSnapshot,
+        pageOrigin: task?.pageOrigin,
       });
     }
   } else if (item.engine === "direct") {
@@ -2352,6 +2365,98 @@ function clearHlsForSource(tabId: number, sourceUrl: string): void {
   }
 }
 
+/** MSE 任务持有的补头规则引用；任务终态或删除时释放 */
+const mseHeaderHolders = new Map<string, ReleaseMseHeaderRules>();
+
+/** 正在探测的 MSE 轨道键（tabId:frameId:路径末段|总长），避免同一轨道重复探测与发卡 */
+const mseProbing = new Set<string>();
+
+function mseHeaderEntry(task: DashDownloadTask | undefined): { hostname: string; origin: string } | undefined {
+  if (!task?.manifestSnapshot || !task.pageOrigin) return undefined;
+  try {
+    return { hostname: new URL(task.sourceUrl).hostname, origin: task.pageOrigin };
+  } catch {
+    return undefined;
+  }
+}
+
+async function holdMseHeaderRules(item: TaskQueueItem): Promise<void> {
+  if (mseHeaderHolders.has(item.id)) return;
+  const entry = mseHeaderEntry(dashTasks.get(item.id));
+  if (!entry) return;
+  const release = await acquireMseHeaderRules([entry]);
+  mseHeaderHolders.set(item.id, release);
+}
+
+function releaseMseHeaderRules(taskId: string): void {
+  const release = mseHeaderHolders.get(taskId);
+  if (!release) return;
+  mseHeaderHolders.delete(taskId);
+  void release().catch(() => {});
+}
+
+/** MSE 轨道去重键：路径末段 + 总长（同一轨道的签名参数可能变化） */
+function mseTrackKey(url: string, sizeBytes: number): string {
+  try {
+    return `${new URL(url).pathname.split("/").pop() ?? url}|${sizeBytes}`;
+  } catch {
+    return `${url}|${sizeBytes}`;
+  }
+}
+
+/**
+ * 探测 MSE 分片后发布卡片；探测失败也发布，但带 mseError 并禁用下载。
+ * 同一轨道（路径末段 + 总长相同）只保留首次见到的地址。
+ */
+async function publishMseCandidate(
+  candidate: NetworkMediaCandidate & { kind: "mse" },
+  isSessionCurrent: () => boolean
+): Promise<void> {
+  const { tabId, url, sizeBytes, detectedAt, frameId } = candidate;
+  const key = mseTrackKey(url, sizeBytes);
+  const inflightKey = `${tabId}:${frameId}:${key}`;
+  if (mseProbing.has(inflightKey)) return;
+  mseProbing.add(inflightKey);
+  try {
+    const existing = tabMedia.get(tabId)?.network.get(frameId);
+    if (existing && [...existing.values()].some((video) =>
+      video.kind === "mse" && video.sizeBytes === sizeBytes && mseTrackKey(video.url, sizeBytes) === key
+    )) return;
+
+    let track: Pick<DetectedVideo, "mseTrack" | "codecs" | "duration"> | undefined;
+    let mseError: string | undefined;
+    const frameUrl = tabMedia.get(tabId)?.frames.get(frameId)?.url;
+    try {
+      if (!frameUrl) throw new MseProbeError("network", "无法确定页面 origin");
+      const probed = await probeMseTrack(url, {
+        expectedTotal: sizeBytes,
+        pageOrigin: new URL(frameUrl).origin,
+        hostname: new URL(url).hostname,
+      });
+      track = {
+        mseTrack: probed.base.trackKind,
+        codecs: probed.base.codecString ?? probed.base.codec,
+        ...(probed.base.durationSeconds !== undefined
+          ? { duration: probed.base.durationSeconds }
+          : {}),
+      };
+    } catch (error) {
+      mseError = error instanceof MseProbeError
+        ? mseProbeErrorMessage(error)
+        : `探测失败：${persistErrorMessage(error)}`;
+    }
+    if (!isSessionCurrent()) return;
+    await upsertNetworkMedia(candidate, {
+      id: stableId(url), url, kind: "mse", sources: ["network"], pageTitle: "", detectedAt,
+      updatedAt: detectedAt, sizeBytes, sizeStatus: "known",
+      ...(track ?? {}),
+      ...(mseError ? { mseError } : {}),
+    }, isSessionCurrent);
+  } finally {
+    mseProbing.delete(inflightKey);
+  }
+}
+
 function clearDashForSource(tabId: number, sourceUrl: string): void {
   const queue = getDefaultTaskQueue();
 
@@ -2366,6 +2471,7 @@ function clearDashForSource(tabId: number, sourceUrl: string): void {
     const neverStarted = wasNeverStarted(id);
     queue.release(id, { promote: false });
     dashTasks.delete(id);
+    releaseMseHeaderRules(id);
     if (neverStarted) {
       void deleteDashTask(id).catch(() => {});
     }
@@ -3541,7 +3647,9 @@ async function startDashDownload(
   videoRepresentationId: string | null,
   audioRepresentationId: string | null,
   priority: number,
-  filenameStem: string
+  filenameStem: string,
+  /** MSE 任务（V0.4.1）：合成清单与页面 origin，随任务持久化 */
+  mse?: { manifestSnapshot: DashManifest; pageOrigin: string }
 ): Promise<{ taskId: string }> {
   await hydrateDownloadTasks();
   clearDashForSource(tabId, sourceUrl);
@@ -3561,6 +3669,7 @@ async function startDashDownload(
     retries: 0,
     startedAt: now,
     updatedAt: now,
+    ...(mse ?? {}),
   };
 
   dashTasks.set(taskId, task);
@@ -3596,6 +3705,61 @@ async function startDashDownload(
   }
 
   return { taskId };
+}
+
+/**
+ * 启动 MSE 分片下载（V0.4.1）。
+ *
+ * 任务自洽：不信任卡片上的探测结果，启动时重新探测并合成 SegmentBase 清单，
+ * 再交给 DASH 任务链路；补头规则在派发前安装、终态或删除时释放。
+ */
+async function startMseDownload(
+  tabId: number,
+  url: string,
+  sizeBytes: number,
+  priority: number,
+  filenameStem: string
+): Promise<{ taskId: string }> {
+  const pageUrl = tabMedia.get(tabId)?.frames.get(0)?.url;
+  const pageOrigin = pageUrl ? safeOrigin(pageUrl) : undefined;
+  const hostname = safeHostname(url);
+  if (!pageOrigin || !hostname) throw new Error("无法确定页面来源，请刷新页面后重新检测");
+
+  let probed: MseProbeResult;
+  try {
+    probed = await probeMseTrack(url, { expectedTotal: sizeBytes, pageOrigin, hostname });
+  } catch (error) {
+    if (!(error instanceof MseProbeError)) throw error;
+    throw new Error(error.reason === "auth" || error.reason === "http"
+      ? "链接可能已过期，请重新播放后再次检测"
+      : mseProbeErrorMessage(error));
+  }
+
+  return startDashDownload(
+    tabId,
+    url,
+    MSE_REPRESENTATION_ID[probed.base.trackKind],
+    null,
+    priority,
+    filenameStem,
+    { manifestSnapshot: buildMseManifest(url, probed.base), pageOrigin }
+  );
+}
+
+function safeOrigin(url: string): string | undefined {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeHostname(url: string): string | undefined {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return undefined;
+  }
 }
 
 const DASH_CONTROL_TARGETS: Record<string, string> = {
@@ -3824,6 +3988,7 @@ async function deleteStreamHistory(
   taskId: string,
   sourceUrl?: string
 ): Promise<HistoryDeleteResult> {
+  if (kind === "dash") releaseMseHeaderRules(taskId);
   const bulk = sourceUrl === undefined;
   const mark = kind === "hls" || kind === "dash"
     ? await getStartFailureIsolation(taskId).catch(() => undefined) : undefined;
@@ -3950,6 +4115,10 @@ const networkDetection = chrome.permissions?.onAdded && chrome.storage?.session 
   chrome.webNavigation?.onCommitted && chrome.tabs.onReplaced
   ? registerNetworkMediaDetection({
       onCandidate(candidate, isSessionCurrent) {
+        if (candidate.kind === "mse") {
+          void publishMseCandidate(candidate, isSessionCurrent).catch(() => {});
+          return;
+        }
         const { tabId, url, detectedAt, kind } = candidate;
         void (async () => {
           const video: DetectedVideo = {
@@ -4030,13 +4199,14 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "STREAM_ORIGINAL_TS") {
-      const { taskId, engine } = message;
+      const { taskId, engine, format } = message;
       void (async () => {
-        if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live")) {
+        if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live") ||
+            (format !== undefined && format !== "ts" && format !== "fmp4")) {
           return { ok: false, error: "无效的流式保存请求" };
         }
         await ensureOffscreenDocument();
-        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine })) ??
+        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine, format })) ??
           { ok: false, error: "保存结果暂未确认，请检查任务状态" };
       })().then(sendResponse, () => sendResponse({ ok: false, error: "保存结果暂未确认，请检查任务状态" }));
       return true;
@@ -4375,6 +4545,35 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 启动 MSE 分片下载：重新探测并合成清单，复用 DASH 任务链路（V0.4.1）
+    if (message?.type === "START_MSE_DOWNLOAD") {
+      const tabId = Number(message.tabId);
+      const sourceUrl = String(message.url ?? "");
+      const sizeBytes = Number(message.sizeBytes);
+
+      if (!Number.isInteger(tabId) || !validHttpUrl(sourceUrl) || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) {
+        sendResponse({ ok: false, error: "无效的下载地址，请重新检测" });
+
+        return false;
+      }
+
+      startMseDownload(
+        tabId,
+        sourceUrl,
+        sizeBytes,
+        readPriority(message.priority),
+        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+      )
+        .then((result) => {
+          sendResponse({ ok: true, ...result });
+        })
+        .catch((error) => {
+          sendResponse({ ok: false, error: persistErrorMessage(error) });
+        });
+
+      return true;
+    }
+
     // 暂停 / 继续 / 取消 DASH 下载，以及合并 / 重试保存
     if (
       message?.type === "PAUSE_DASH_DOWNLOAD" ||
@@ -4599,7 +4798,7 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
 
-      if (kind === "hls" || kind === "dash") {
+      if (kind === "hls" || kind === "dash" || kind === "mse") {
         sendResponse({
           ok: false,
           error: "该类型请使用分片下载流程。",

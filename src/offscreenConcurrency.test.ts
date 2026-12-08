@@ -27,6 +27,7 @@ import {
   wrapLiveTask,
 } from "./services/taskListView";
 import { createRecordingState } from "./services/hlsLive";
+import { buildMseManifest } from "./services/mseManifest";
 import {
   identityKey,
   type HlsLiveSegmentRecord,
@@ -598,6 +599,58 @@ describe("Offscreen 派发 ACK 与冷恢复", () => {
     const { mergeDashProduct } = await import("./services/dashMerge");
     const cold = await mergeDashProduct(taskId, lastDash(taskId)!.video.total);
     expect(cold.blob.size).toBe(baseInit.length + (switched ? 1 : 2) * baseMedia.length);
+  });
+
+  // MSE 任务没有 MPD：清单由探测结果合成并随任务持久化，快照随 start 消息进入任务
+  const mseSnapshot = buildMseManifest(baseUri, {
+    trackKind: "video",
+    codec: "avc1",
+    codecString: "avc1.42E01E",
+    timescale: 1000,
+    durationSeconds: 2,
+    indexRange: { start: baseInit.length, end: first - 1 },
+    initializationRange: { start: 0, end: baseInit.length - 1 },
+  });
+
+  it("MSE 合成清单快照：不请求 sourceUrl，直接按 SegmentBase 取回 sidx、初始化段与分片", async () => {
+    const taskId = "dash-mse-snapshot";
+    const sourceUrl = `${BASE}/dash/page.m4s`;
+    const ranges: Array<string | null> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      // 所有请求都应指向分片地址本身，而不是合成的 sourceUrl 或任何清单
+      expect(String(input)).toBe(baseUri);
+      const range = new Headers(options?.headers).get("Range");
+      ranges.push(range);
+      return baseReply(range);
+    });
+    expect(await send({
+      type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl,
+      manifestSnapshot: mseSnapshot, pageOrigin: "https://www.test",
+    })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    expect(ranges[0]).toBe(indexRange);
+    expect(ranges).toEqual(expect.arrayContaining([initRange, firstRange, secondRange]));
+    expect(ranges).not.toContain(null);
+    expect(lastDash(taskId)).toMatchObject({
+      status: "completed",
+      sourceUrl,
+      video: { total: 2 },
+      manifestSnapshot: { url: baseUri },
+      pageOrigin: "https://www.test",
+    });
+  });
+
+  it("MSE 任务分片 403：任务失败并提示链接可能过期或需要登录", async () => {
+    const taskId = "dash-mse-denied";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, options) => {
+      const range = new Headers(options?.headers).get("Range");
+      return range === indexRange ? baseReply(range) : new Response("denied", { status: 403 });
+    });
+    expect(await send({
+      type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl: baseUri, manifestSnapshot: mseSnapshot,
+    })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.status === "failed");
+    expect(lastDash(taskId)?.error).toContain("链接可能已过期或需要登录，请重新播放后再次检测");
   });
 
   it("SegmentBase 热续传保留索引及已落库分片", async () => {
@@ -2617,5 +2670,57 @@ describe("Offscreen 流式 TS 导出生命周期", () => {
     await stream(taskId);
     await Promise.all(disk.atRevoke);
     expect(dispatches()).toHaveLength(0);
+  });
+});
+
+describe("DASH 单轨流式导出的容器 MIME", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    { kind: "audio", mpd: AUDIO_MPD, init: "a", filename: "VideoDownloader/manifest.audio.m4a", mime: "audio/mp4" },
+    { kind: "video", mpd: MINI_MPD, init: "v", filename: "VideoDownloader/manifest.mp4", mime: "video/mp4" },
+  ])("纯 $kind 轨：Blob 为 $mime，派发文件名 $filename", async ({ kind, mpd, init, filename, mime }) => {
+    // Chromium 会按 Blob MIME 校正下载扩展名；纯音频若标成 video/mp4 会落盘为 .mp4。
+    const taskId = `dash-stream-mime-${kind}`;
+    const sourceUrl = `${BASE}/dash/manifest.mpd`;
+    const url = `blob:chrome-extension://offscreen-test/${kind}`;
+    const blobs: Blob[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation((object) => {
+      blobs.push(object as Blob);
+      return url;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const files = new Map<string, ArrayBuffer[]>();
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async (name: string) => {
+          const chunks = files.get(name) ?? [];
+          files.set(name, chunks);
+          return {
+            createWritable: async () => ({
+              write: async (chunk: ArrayBuffer) => { chunks.push(chunk); },
+              close: async () => {},
+              abort: async () => {},
+            }),
+            getFile: async () => new File(chunks, name),
+          };
+        },
+        removeEntry: async (name: string) => { files.delete(name); },
+      }),
+    }) } });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const target = String(input);
+      if (target === sourceUrl) return new Response(mpd);
+      return new Response(target.endsWith(".mp4") ? initSegment(init) : mediaSegment(target));
+    });
+    env.gates.exportResult = { ok: true, chromeDownloadId: 78 };
+    expect(await send({ type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    expect(env.sent.filter(({ type }) => type === "EXPORT_MERGED_BLOB")).toEqual([
+      expect.objectContaining({ taskId, url, filename }),
+    ]);
+    expect(blobs.map((blob) => blob.type)).toEqual([mime]);
+    expect(files.size).toBe(0);
+    fetch.mockRestore();
   });
 });

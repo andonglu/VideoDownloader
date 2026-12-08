@@ -53,7 +53,7 @@ if (mismatched.length) {
 }
 
 const permissions = Array.isArray(json.permissions) ? json.permissions : [];
-const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation"];
+const required = ["activeTab", "downloads", "tabs", "offscreen", "storage", "webNavigation", "declarativeNetRequest"];
 const missing = required.filter((item) => !permissions.includes(item));
 if (missing.length) {
   console.error(
@@ -65,9 +65,11 @@ if (missing.length) {
   process.exit(1);
 }
 
-const dnrPermissions = ["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"];
-if (dnrPermissions.some((item) => permissions.includes(item) || json.optional_permissions?.includes(item))) {
-  console.error("dist/manifest.json 不得声明 DNR 权限");
+// declarativeNetRequest 是必选权限（MSE 分片改写 Referer/Origin）；另两个 DNR 变体会扩大授权提示，仍然禁止
+const forbiddenDnr = ["declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"];
+if (forbiddenDnr.some((item) => permissions.includes(item) || json.optional_permissions?.includes(item)) ||
+    json.optional_permissions?.includes("declarativeNetRequest")) {
+  console.error("dist/manifest.json 仅允许在 permissions 中声明 declarativeNetRequest");
   process.exit(1);
 }
 

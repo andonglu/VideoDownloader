@@ -1,13 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HlsStorageTask, StoredHlsSegment } from "../types/download";
 import type { StoredLiveTask } from "../types/liveStorage";
+import type { StoredDashTask } from "../types/dashStorage";
 import { identityKey } from "./hlsLiveSegments";
-import { getSegment } from "./hlsStorage";
-import { prepareLiveTs, prepareVodTs, writeStreamTs } from "./streamFileWriter";
+import { getSegment, getSegments } from "./hlsStorage";
+import {
+  prepareDashFmp4, prepareLiveTs, prepareVodFmp4, prepareVodTs, writeStreamFmp4, writeStreamTs,
+} from "./streamFileWriter";
 
 // 不提供批量读取 API：若实现误用 getAll 路径，测试便会失败。
-vi.mock("./hlsStorage", () => ({ getSegment: vi.fn() }));
+vi.mock("./hlsStorage", () => ({ getSegment: vi.fn(), getSegments: vi.fn() }));
 const read = vi.mocked(getSegment);
+const readAll = vi.mocked(getSegments);
 const packetBytes = 188;
 const playlistUrl = "https://example.com/live.m3u8";
 const uri = (n: number) => `https://example.com/${n}.ts`;
@@ -81,7 +85,33 @@ function deferred() {
   return { promise, resolve };
 }
 
-beforeEach(() => read.mockReset());
+beforeEach(() => {
+  read.mockReset();
+  readAll.mockReset();
+});
+
+function box(type: string, payload = 8): Blob {
+  const bytes = new Uint8Array(8 + payload);
+  new DataView(bytes.buffer).setUint32(0, bytes.length);
+  for (let i = 0; i < 4; i++) bytes[4 + i] = type.charCodeAt(i);
+  return new Blob([bytes]);
+}
+
+function fmp4Init(): Blob {
+  return new Blob([box("ftyp"), box("moov")]);
+}
+
+function fmp4Segment(tag = 0): Blob {
+  return new Blob([box("moof", 16), new Uint8Array([tag])]);
+}
+
+function fmp4Vod(): HlsStorageTask {
+  return {
+    taskId: "fmp4", status: "completed", format: "fmp4", totalSegments: 2,
+    completedSegments: 2, totalBytes: 0, createdAt: 0, updatedAt: 0,
+    plan: { init: { uri: "init.mp4" }, segments: [{ uri: "0.m4s" }, { uri: "1.m4s" }] },
+  };
+}
 
 describe("streamFileWriter", () => {
   it("固定 VOD 计划，慢写时不读取下一块或下一片，按原字节输出", async () => {
@@ -269,5 +299,107 @@ describe("streamFileWriter", () => {
     expect(fs.close).toHaveBeenCalledOnce();
     expect(fs.abort).toHaveBeenCalledOnce();
     expect(fs.removeEntry).not.toHaveBeenCalled();
+  });
+});
+
+describe("fMP4 流式保存", () => {
+  function segment(taskId: string, type: "init" | "media", index: number, blob: Blob, url = `${index}.m4s`): StoredHlsSegment {
+    return { taskId, type, index, uri: url, blob, size: blob.size, downloadedAt: 0 };
+  }
+
+  it("HLS fMP4 按 init + 分片顺序写入，不做 188 字节对齐", async () => {
+    const record = fmp4Vod();
+    const init = fmp4Init();
+    const parts = [fmp4Segment(1), fmp4Segment(2)];
+    record.totalBytes = init.size + parts.reduce((sum, part) => sum + part.size, 0);
+    read.mockResolvedValueOnce(segment("fmp4", "init", 0, init, "init.mp4"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 0, parts[0], "0.m4s"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 1, parts[1], "1.m4s"));
+    const source = await prepareVodFmp4(record);
+    expect(source).toMatchObject({ expectedCount: 2, expectedBytes: record.totalBytes });
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", source, new AbortController().signal);
+    expect(file.size).toBe(record.totalBytes);
+    const expected = new Blob([init, ...parts]);
+    expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(await expected.arrayBuffer()))).toBe(true);
+    expect(fs.abort).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => Promise<HlsStorageTask>]>([
+    ["独立音轨", async () => { const r = fmp4Vod(); r.audio = { format: "fmp4", totalSegments: 2, completedSegments: 2, totalBytes: 10 }; return r; }],
+    ["缺 init", async () => { const r = fmp4Vod(); r.plan!.init = undefined; return r; }],
+    ["TS 源", async () => { const r = fmp4Vod(); r.format = "ts"; return r; }],
+  ])("拒绝 HLS %s", async (_label, make) => {
+    await expect(prepareVodFmp4(await make())).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("拒绝初始化段或媒体分片签名无效", async () => {
+    const record = fmp4Vod();
+    const init = fmp4Init();
+    const part = fmp4Segment();
+    record.totalBytes = init.size + part.size;
+    read.mockResolvedValueOnce(segment("fmp4", "init", 0, new Blob([box("free")]), "init.mp4"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 0, part, "0.m4s"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 1, part, "1.m4s"));
+    const fs = disk();
+    await expect(writeStreamFmp4(fs.root, "stage.mp4", await prepareVodFmp4(record), new AbortController().signal))
+      .rejects.toThrow("初始化段容器签名无效");
+    expect(fs.abort).toHaveBeenCalledOnce();
+
+    read.mockReset();
+    read.mockResolvedValueOnce(segment("fmp4", "init", 0, init, "init.mp4"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 0, new Blob([box("free")]), "0.m4s"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 1, part, "1.m4s"));
+    const fs2 = disk();
+    await expect(writeStreamFmp4(fs2.root, "stage.mp4", await prepareVodFmp4(record), new AbortController().signal))
+      .rejects.toThrow("fMP4 分片容器签名无效");
+    expect(fs2.abort).toHaveBeenCalledOnce();
+  });
+
+  it("分片总数与总字节数不符时中止", async () => {
+    const record = fmp4Vod();
+    const init = fmp4Init();
+    const part = fmp4Segment();
+    record.totalBytes = init.size + part.size * 2;
+    read.mockResolvedValueOnce(segment("fmp4", "init", 0, init, "init.mp4"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 0, part, "0.m4s"))
+      .mockResolvedValueOnce(segment("fmp4", "media", 1, part, "1.m4s"));
+    const source = await prepareVodFmp4(record);
+    const fs = disk();
+    const wrong = { ...source, expectedCount: 1 };
+    await expect(writeStreamFmp4(fs.root, "stage.mp4", wrong, new AbortController().signal))
+      .rejects.toThrow("超出计划");
+    expect(fs.abort).toHaveBeenCalledOnce();
+  });
+
+  it("DASH 单轨从 IDB 读取 init 与连续分片", async () => {
+    const init = fmp4Init();
+    const parts = [fmp4Segment(3), fmp4Segment(4)];
+    const record = {
+      taskId: "dash-1", id: "dash-1", tabId: 1, sourceUrl: "https://example.com/m.mpd",
+      status: "completed", video: { total: 2, completed: 2, failed: 0, bytes: init.size + parts[0].size + parts[1].size },
+      retries: 0, startedAt: 0, updatedAt: 0,
+    } as StoredDashTask;
+    readAll.mockResolvedValueOnce([
+      segment("dash-1", "init", 0, init),
+      segment("dash-1", "media", 0, parts[0]),
+      segment("dash-1", "media", 1, parts[1]),
+    ]);
+    const source = await prepareDashFmp4(record);
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", source, new AbortController().signal);
+    expect(file.size).toBe(record.video.bytes);
+    expect(readAll).toHaveBeenCalledWith("dash-1");
+  });
+
+  it("拒绝 DASH 双轨或分片字节数与记录不符", async () => {
+    const dual = {
+      taskId: "dash-dual", id: "dash-dual", tabId: 1, sourceUrl: "m.mpd", status: "completed",
+      video: { total: 1, completed: 1, failed: 0, bytes: 10 },
+      audio: { total: 1, completed: 1, failed: 0, bytes: 10 }, retries: 0, startedAt: 0, updatedAt: 0,
+    } as StoredDashTask;
+    await expect(prepareDashFmp4(dual)).rejects.toThrow("单轨");
+    expect(readAll).not.toHaveBeenCalled();
   });
 });

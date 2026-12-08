@@ -144,6 +144,7 @@ export function closeServer(server) {
  *
  * channel 为空时使用 Playwright 自带的 Chromium；传入 "msedge" / "chrome"
  * 可改用系统安装的 Edge / Chrome（交付要求分别在两种浏览器上验证重启恢复）。
+ * extraArgs 追加到 Chromium 启动参数（例如自动确认可选权限申请）。
  */
 export async function launchExtension({
   dist,
@@ -151,6 +152,7 @@ export async function launchExtension({
   userDataDir,
   channel,
   downloadsPath,
+  extraArgs,
 }) {
   process.env.PLAYWRIGHT_BROWSERS_PATH ||= browsersPath;
 
@@ -172,12 +174,13 @@ export async function launchExtension({
       ...(channel ? { channel } : {}),
       ...(channel === "chrome" ? {
         ignoreDefaultArgs: ["--disable-extensions"],
-        args: ["--enable-unsafe-extension-debugging"],
+        args: ["--enable-unsafe-extension-debugging", ...(extraArgs ?? [])],
       } : {
         args: [
           `--disable-extensions-except=${dist}`,
           `--load-extension=${dist}`,
           "--disable-features=DisableLoadExtensionCommandLineSwitch",
+          ...(extraArgs ?? []),
         ],
       }),
     }

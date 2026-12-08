@@ -10,9 +10,10 @@ const REQUIRED_PERMISSIONS = [
   "offscreen",
   "storage",
   "webNavigation",
+  "declarativeNetRequest",
 ] as const;
 
-const DNR_PERMISSIONS = ["declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"];
+const DNR_PERMISSIONS = ["declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"];
 
 const manifest = JSON.parse(readFileSync(resolve("manifest.json"), "utf8")) as {
   permissions?: string[];
@@ -29,5 +30,10 @@ describe("扩展 permissions", () => {
   it.each(DNR_PERMISSIONS)("源 manifest.json 不声明 %s", (permission) => {
     expect(manifest.permissions ?? []).not.toContain(permission);
     expect(manifest.optional_permissions ?? []).not.toContain(permission);
+  });
+
+  it("declarativeNetRequest 只作为必选权限，不重复出现在可选权限中", () => {
+    expect(manifest.permissions ?? []).toContain("declarativeNetRequest");
+    expect(manifest.optional_permissions ?? []).not.toContain("declarativeNetRequest");
   });
 });

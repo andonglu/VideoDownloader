@@ -125,6 +125,26 @@ describe("classifyNetworkMediaResponse", () => {
   ])("rejects unclear or incomplete FLV lengths: %#", (details) => {
     expect(classifyNetworkMediaResponse(details)).toBeNull();
   });
+
+  it("recognizes an MSE single-file track: 206 with a finite total of at least 1 MiB plus an m4s path or fMP4 MIME", () => {
+    const range = { "Content-Range": "bytes 0-65535/5242880" };
+    for (const details of [
+      { ...response("video/mp4", range, 206), url: "https://cdn.example.test/300.m4s" },
+      { ...response("application/octet-stream", range, 206), url: "https://cdn.example.test/300.m4s?e=1" },
+      { ...response("audio/mp4", range, 206), url: "https://cdn.example.test/audio?id=2" },
+    ]) {
+      expect(classifyNetworkMediaResponse(details)).toEqual({ kind: "mse", sizeBytes: 5242880 });
+    }
+  });
+
+  it.each([
+    response("video/mp4", { "Content-Range": "bytes 0-65535/1048575" }, 206),
+    response("video/mp4", { "Content-Range": "bytes 0-65535/*" }, 206),
+    response("video/mp4", { "Content-Range": "bytes 0-65535/5242880" }),
+    response("application/octet-stream", { "Content-Range": "bytes 0-65535/5242880" }, 206),
+  ])("rejects partial, unsized, non-206 or unrecognized MSE responses: %#", (details) => {
+    expect(classifyNetworkMediaResponse(details)).toBeNull();
+  });
 });
 
 describe("registerNetworkMediaDetection", () => {

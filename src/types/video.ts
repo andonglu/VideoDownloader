@@ -1,5 +1,5 @@
-/** 视频资源类型 */
-export type VideoKind = "file" | "hls" | "dash" | "unknown";
+/** 视频资源类型；mse 为无清单的 MSE 单文件分片（V0.4.1） */
+export type VideoKind = "file" | "hls" | "dash" | "mse" | "unknown";
 
 /** 资源发现来源 */
 export type VideoSource = "video-element" | "performance" | "network";
@@ -19,6 +19,15 @@ export interface DetectedVideo {
 
   /** 已确认有有限长度的 FLV 文件。 */
   format?: "flv";
+
+  /** MSE 分片的轨道类型；探测成功时提供。 */
+  mseTrack?: "video" | "audio";
+
+  /** MSE 分片的编码字符串，如 avc1.64001f。 */
+  codecs?: string;
+
+  /** MSE 探测失败说明；存在时该分片不可下载。 */
+  mseError?: string;
 
   /** 发现来源，可以有多个 */
   sources: VideoSource[];
@@ -126,7 +135,7 @@ export function stableId(url: string): string {
   return `v-${(hash >>> 0).toString(36)}-${url.length}`;
 }
 
-const MEDIA_SUFFIX = /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|flv|ts|m4a|mp3|aac|bin)$/i;
+const MEDIA_SUFFIX = /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8|mpd|flv|ts|m4s|m4a|mp3|aac|bin)$/i;
 
 export function cleanFilenameStem(value: unknown): string {
   if (typeof value !== "string") return "";
@@ -167,8 +176,9 @@ export function fileNameFromUrl(
   filenameStem = suggestedFilenameStem({ url })
 ): string {
   const suffix = urlFilenamePart(url).match(MEDIA_SUFFIX)?.[1].toLowerCase();
-  const ext = extension ?? suffix ?? (kind === "hls" ? "m3u8" :
-    kind === "dash" ? "mpd" : kind === "file" ? "mp4" : "bin");
+  const inferred = kind === "hls" ? "m3u8" : kind === "dash" ? "mpd" : kind === "file" || kind === "mse" ? "mp4" : "bin";
+  // MSE 分片的 .m4s 只是传输后缀，导出为 fMP4，不沿用 URL 后缀
+  const ext = extension ?? (kind === "mse" ? inferred : suffix ?? inferred);
   return `${filenameStem}.${ext}`;
 }
 

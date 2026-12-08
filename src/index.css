@@ -304,6 +304,12 @@ body {
   margin-bottom: 4px;
 }
 
+.mse-error {
+  color: #b42318;
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
 .video-source {
   font-size: 11px;
   color: #8c959f;

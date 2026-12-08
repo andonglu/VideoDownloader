@@ -130,6 +130,7 @@ const KIND_LABEL: Record<DetectedVideo["kind"], string> = {
   file: "MP4/WebM",
   hls: "HLS 流媒体",
   dash: "DASH 流媒体",
+  mse: "MSE 分片",
   unknown: "未知类型",
 };
 
@@ -1925,7 +1926,18 @@ export function VideoCard({
     video.kind === "file" ||
     video.kind === "unknown" ||
     video.kind === "hls" ||
-    video.kind === "dash";
+    video.kind === "dash" ||
+    (video.kind === "mse" && !video.mseError);
+
+  // MSE 卡片在探测完成后才发布：轨道类型来自 fMP4 探测，失败则只有错误说明
+  const mseTrackLabel =
+    video.kind === "mse"
+      ? video.mseTrack === "audio"
+        ? "音频轨"
+        : video.mseTrack === "video"
+          ? "视频轨"
+          : "轨道未知"
+      : undefined;
 
   // 分片任务未结束时不允许重复触发（HLS / DASH 各自一套任务）
   const taskActive =
@@ -1980,7 +1992,9 @@ export function VideoCard({
           {KIND_LABEL[video.kind]}
         </span>
 
-        <span className="video-meta">{dashAudioOnly ? "纯音频" : res}</span>
+        <span className="video-meta">
+          {mseTrackLabel ?? (dashAudioOnly ? "纯音频" : res)}
+        </span>
 
         {duration && (
           <span className="video-meta">{duration}</span>
@@ -1991,6 +2005,12 @@ export function VideoCard({
         <span>{host}</span>
         <span>{sizeLabel}</span>
       </div>
+
+      {video.mseError && (
+        <div className="mse-error">
+          {video.mseError}
+        </div>
+      )}
 
       {video.sizeStatus === "estimated" &&
         video.kind !== "dash" && (
@@ -2098,7 +2118,7 @@ export function VideoCard({
         />
       )}
 
-      {video.kind === "dash" && dashTask && (
+      {(video.kind === "dash" || video.kind === "mse") && dashTask && (
         <DashDownloadStatus
           task={dashTask}
           onAction={onDashTaskAction}

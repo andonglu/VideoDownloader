@@ -198,8 +198,14 @@ export interface DashDownloadTask {
 
   tabId: number;
 
-  /** 卡片上展示的 MPD 地址 */
+  /** 卡片上展示的 MPD 地址；MSE 任务为分片地址 */
   sourceUrl: string;
+
+  /** MSE 任务（V0.4.1）的合成清单；存在时不再按 sourceUrl 重新抓取 MPD */
+  manifestSnapshot?: DashManifest;
+
+  /** MSE 任务的页面 origin，供分片请求补 Referer / Origin */
+  pageOrigin?: string;
 
   /** 启动时确定的下载文件基名 */
   filenameStem?: string;
@@ -276,6 +282,9 @@ export interface DashExportState {
 
   /** 派发前记录的唯一 Blob URL，用于丢失原生回执时对账 */
   attemptUrl?: string;
+
+  /** OPFS 暂存引用；清理完成后才移除（fMP4 单轨流式保存） */
+  streamStage?: string;
 
   /** 落盘字节数 */
   bytes?: number;

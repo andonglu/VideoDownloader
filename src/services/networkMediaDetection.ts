@@ -6,7 +6,9 @@ export interface NetworkMediaTarget {
 
 type MediaResponse =
   | { kind: "hls" | "dash"; mimeType: string }
-  | { kind: "file"; format: "flv"; mimeType: string; sizeBytes: number };
+  | { kind: "file"; format: "flv"; mimeType: string; sizeBytes: number }
+  /** MSE 无清单分片：轨道类型、时长由探测阶段读取资源前缀决定 */
+  | { kind: "mse"; sizeBytes: number };
 
 export type NetworkMediaCandidate = MediaResponse & {
   url: string;
@@ -53,6 +55,9 @@ const REQUEST_TTL_MS = 15_000;
 const HLS_MIMES = new Set([
   "application/vnd.apple.mpegurl", "application/x-mpegurl", "application/mpegurl", "audio/mpegurl", "audio/x-mpegurl",
 ]);
+/** 低于此大小的分段响应不是整条媒体轨，避免把分片文件当成候选 */
+const MSE_MIN_TOTAL = 1024 * 1024;
+const MSE_MIMES = new Set(["video/mp4", "audio/mp4", "application/mp4"]);
 
 function httpUrl(value: string): URL | null {
   try {
@@ -75,6 +80,13 @@ function positiveLength(value: string | undefined | null): number | null {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
+/** MSE 分片的资源总长：分段响应带显式总长（≥ 1 MiB），且路径为 .m4s 或 MIME 为 fMP4 */
+function mseSize(pathname: string, mimeType: string | undefined, range: string | undefined | null): number | null {
+  const total = positiveLength(range?.match(/^bytes \d+-\d+\/(\d+)$/i)?.[1]);
+  if (total === null || total < MSE_MIN_TOTAL) return null;
+  return /\.m4s$/i.test(pathname) || (mimeType !== undefined && MSE_MIMES.has(mimeType)) ? total : null;
+}
+
 /** MIME is a signal for the existing downloaders, not a substitute for parsing. */
 export function classifyNetworkMediaResponse(
   details: Pick<chrome.webRequest.WebResponseHeadersDetails, "url" | "method" | "statusCode" | "responseHeaders">,
@@ -82,9 +94,13 @@ export function classifyNetworkMediaResponse(
   const { method, url, statusCode, responseHeaders = [] } = details;
   const parsed = httpUrl(url);
   if (method !== "GET" || !parsed || (statusCode !== 200 && statusCode !== 206)) return null;
+  const mimeType = header(responseHeaders, "content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (statusCode === 206) {
+    const sizeBytes = mseSize(parsed.pathname, mimeType, header(responseHeaders, "content-range"));
+    if (sizeBytes !== null) return { kind: "mse", sizeBytes };
+  }
   if (/\.(?:ts|m2ts|m4s|cmfv|cmfa|aac|mp4|m4a|webm)$/i.test(parsed.pathname)) return null;
 
-  const mimeType = header(responseHeaders, "content-type")?.split(";", 1)[0].trim().toLowerCase();
   const range = header(responseHeaders, "content-range");
   if (!mimeType) return null;
   if (statusCode === 200 && range === undefined) {

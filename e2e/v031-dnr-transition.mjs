@@ -137,16 +137,19 @@ try {
   await cleanup.close();
 
   const formal = JSON.parse(await readFile(join(dist, "manifest.json"), "utf8"));
-  assert.ok(![...(formal.permissions ?? []), ...(formal.optional_permissions ?? [])].some((p) => p.startsWith("declarativeNetRequest")));
+  // 自 V0.4.1 起正式包以必选权限声明 declarativeNetRequest（MSE 分片改写 Referer/Origin），但不得带另外两个变体
+  assert.ok((formal.permissions ?? []).includes("declarativeNetRequest"));
+  assert.ok(![...(formal.permissions ?? []), ...(formal.optional_permissions ?? [])]
+    .some((p) => p === "declarativeNetRequestWithHostAccess" || p === "declarativeNetRequestFeedback"));
   await cp(dist, ext, { recursive: true });
   await rm(join(ext, "cleanup.js"));
   await rm(join(ext, "cleanup.html"));
   await writeFile(manifestFile, JSON.stringify({ ...formal, version: "0.3.1" }));
   await observer.close();
   const final = await restartExtension(middle, "0.3.1");
-  assert.equal(await final.evaluate(() => typeof chrome.declarativeNetRequest), "undefined");
+  assert.equal(await final.evaluate(() => typeof chrome.declarativeNetRequest), "object");
   assert.deepEqual(await probe("formal"), baseline);
-  console.log(`${product}: 同 ID 热重载；过渡包不改请求头；清理失败提示勿升级；重试只删除旧规则 ${seeds.id}，保留 ${seeds.controlId}；重复清理删除 0 条；正式包无 DNR。`);
+  console.log(`${product}: 同 ID 热重载；过渡包不改请求头；清理失败提示勿升级；重试只删除旧规则 ${seeds.id}，保留 ${seeds.controlId}；重复清理删除 0 条；正式包含 declarativeNetRequest 但不改请求头。`);
 } finally {
   await context?.close();
   if (server.listening) await new Promise((resolve) => server.close(resolve));

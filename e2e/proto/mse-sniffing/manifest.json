@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "MSE Sniffing Proto",
+  "version": "0.0.1",
+  "description": "原型：DNR 鉴权 + MSE 分片嗅探验证（与生产扩展隔离，不发布）",
+  "permissions": [
+    "webRequest",
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "offscreen",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "sw.js",
+    "type": "module"
+  }
+}

@@ -109,7 +109,7 @@ import {
   readLiveTsParts,
 } from "./services/liveMerge";
 import { tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
-import { prepareLiveTs, prepareVodTs, writeStreamTs } from "./services/streamFileWriter";
+import { prepareLiveTs, prepareVodTs, prepareVodFmp4, prepareDashFmp4, writeStreamTs, writeStreamFmp4, type StreamFmp4Source } from "./services/streamFileWriter";
 import {
   buildExportFilename,
   verifyMergedBlob,
@@ -133,6 +133,7 @@ import type {
 import type {
   DashDownloadTask,
   DashExportState,
+  DashManifest,
   DashMergeState,
   DashTrackProgress,
 } from "./types/dash";
@@ -1804,6 +1805,12 @@ async function mergeTask(taskId: string, requested?: HlsOutputFormat, saveOrigin
         return { ok: false, error: errorText(error) };
       }
     }
+    // fMP4 单轨的原格式导出不再整批读 IDB，直接走暂存流式写入。
+    const latest = tasks.get(taskId);
+    if (latest?.sourceFormat === "fmp4" && !latest.audio &&
+        (latest.outputFormat ?? "original") === "original" && latest.merge?.status !== "merging") {
+      return streamOriginalTsCore(taskId, "hls", "fmp4");
+    }
     return runTsExportAttempt(taskId, "hls", tasks.get(taskId)?.outputFormat === "mp4", async () => {
       const result = await mergeTaskCore(taskId);
       return result.ok ? exportTaskCore(taskId) : result;
@@ -2037,6 +2044,7 @@ async function exportTrack(
 }
 
 const STREAM_INTEGRITY = "TS 包同步与暂存字节数校验通过";
+const STREAM_FMP4_INTEGRITY = "MP4 ftyp/styp/moof 容器校验通过";
 const streamUrls = new Map<string, string>();
 
 async function streamStageRoot(): Promise<FileSystemDirectoryHandle> {
@@ -2045,7 +2053,10 @@ async function streamStageRoot(): Promise<FileSystemDirectoryHandle> {
 }
 
 /** 只有持久化终态可以释放 URL 与暂存文件。 */
-async function clearStreamStage(state: HlsExportState, persist: (state: HlsExportState) => Promise<void>) {
+async function clearStreamStage<T extends { status: HlsExportState["status"]; streamStage?: string }>(
+  state: T,
+  persist: (state: T) => Promise<void>
+) {
   const stage = state.streamStage;
   if (!stage || (state.status !== "saved" && state.status !== "failed")) return;
   const url = streamUrls.get(stage);
@@ -2057,17 +2068,24 @@ async function clearStreamStage(state: HlsExportState, persist: (state: HlsExpor
     });
     await persist({ ...state, streamStage: undefined, updatedAt: Date.now() });
   } catch (error) {
-    console.warn("流式 TS 暂存清理失败，将保留引用：", error);
+    console.warn("流式暂存清理失败，将保留引用：", error);
   }
 }
 
-async function restoreStreamStage(taskId: string, state: HlsExportState, persist: (next: HlsExportState) => Promise<void>) {
+async function restoreStreamStage<T extends ReconcilableExportState & { streamStage?: string }>(
+  taskId: string,
+  state: T,
+  persist: (next: T) => Promise<void>
+) {
   let next = state;
   if (state.status === "saving" || state.status === "unknown") {
     if (state.attemptUrl) {
-      const pending: HlsExportState = { ...state, status: "unknown" };
+      const pending: T = { ...state, status: "unknown" };
       next = await reconcileExportState(pending, taskId) ?? pending;
-      if (next.status === "saved") next = { ...next, integrity: STREAM_INTEGRITY };
+      if (next.status === "saved") {
+        // 暂存后缀决定容器校验结论：.mp4（fMP4 / DASH）不得沿用 TS 结论。
+        next = { ...next, integrity: state.streamStage?.endsWith(".mp4") ? STREAM_FMP4_INTEGRITY : STREAM_INTEGRITY };
+      }
     } else {
       next = { ...state, status: "failed", error: "上次流式暂存未完成，源分片已保留", updatedAt: Date.now() };
     }
@@ -2076,14 +2094,16 @@ async function restoreStreamStage(taskId: string, state: HlsExportState, persist
   await clearStreamStage(next, persist);
 }
 
-async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
-  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
-    const setState = engine === "hls" ? setExportState : setLiveExportState;
+async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, format: "ts" | "fmp4" = "ts") {
+  const setState = engine === "hls" ? setExportState : setLiveExportState;
     const persist = (state: HlsExportState) => setState(taskId, "video", state);
     const readRecord = engine === "hls" ? getTask : getLiveTask;
     const task = (engine === "hls" ? tasks : liveTasks).get(taskId);
     if (!task || task.status !== (engine === "hls" ? "completed" : "stopped") || liveStopping.has(taskId)) {
       return { ok: false, error: "请先完成下载或停止录制" };
+    }
+    if (format === "fmp4" && engine !== "hls") {
+      return { ok: false, error: "当前仅支持 HLS fMP4 流式保存" };
     }
     const record = await readRecord(taskId);
     if (!record) return { ok: false, error: "任务数据不存在" };
@@ -2097,13 +2117,17 @@ async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
 
     const attempt: TsExportAttempt = { id: crypto.randomUUID(), engine, mode: "stream", controller: new AbortController(), cancellable: true };
     const signal = attempt.controller.signal;
-    const stage = `${attempt.id}.ts`;
+    const stage = `${attempt.id}.${format === "ts" ? "ts" : "mp4"}`;
+    const mime = format === "ts" ? "video/mp2t" : "video/mp4";
+    const integrity = format === "ts" ? STREAM_INTEGRITY : STREAM_FMP4_INTEGRITY;
     tsExportAttempts.set(taskId, attempt);
     publishTsExportAttempt(taskId, engine, attempt);
     let journal: HlsExportState | undefined;
     let dispatched = false;
     try {
-      const source = "video" in record ? await prepareLiveTs(record) : await prepareVodTs(record);
+      const source = format === "fmp4"
+        ? await prepareVodFmp4(record as HlsStorageTask)
+        : "video" in record ? await prepareLiveTs(record) : await prepareVodTs(record);
       const root = await streamStageRoot();
       signal.throwIfAborted();
       const staging: HlsExportState = {
@@ -2112,12 +2136,14 @@ async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
       };
       await persist(staging);
       journal = staging;
-      const file = await writeStreamTs(root, stage, source, signal);
+      const file = format === "fmp4"
+        ? await writeStreamFmp4(root, stage, source as StreamFmp4Source, signal)
+        : await writeStreamTs(root, stage, source, signal);
       signal.throwIfAborted();
-      // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定 TS MIME，不读取媒体字节。
-      const url = URL.createObjectURL(file.slice(0, file.size, "video/mp2t"));
+      // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定容器 MIME，不读取媒体字节。
+      const url = URL.createObjectURL(file.slice(0, file.size, mime));
       streamUrls.set(stage, url);
-      const filename = buildExportFilename(task.sourceUrl, "ts", engine === "hls" ? "download" : "live", "video", task.filenameStem);
+      const filename = buildExportFilename(task.sourceUrl, format, engine === "hls" ? "download" : "live", "video", task.filenameStem);
       const startedAt = Date.now();
       const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
       await persist(intent);
@@ -2127,7 +2153,7 @@ async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
       dispatched = true;
       const response = (await chrome.runtime.sendMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
       const outcome = resolveSaveOutcome(response);
-      journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity: STREAM_INTEGRITY } : {}), updatedAt: Date.now() };
+      journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity } : {}), updatedAt: Date.now() };
       await persist(journal);
       await clearStreamStage(journal, persist);
       return outcome.status === "saved" ? { ok: true } : { ok: false, error: outcome.error };
@@ -2144,7 +2170,7 @@ async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
         } catch (writeError) {
           const updateTask = engine === "hls" ? update : updateLive;
           updateTask(taskId, { export: { ...journal, status: "unknown", error: dispatched ? "原生保存结果待确认" : "暂存状态待确认" } });
-          console.warn("流式 TS 暂存状态持久化失败：", writeError);
+          console.warn("流式保存暂存状态持久化失败：", writeError);
         }
       }
       return signal.aborted ? { ok: true } : { ok: false, error: dispatched ? "原生保存结果待确认" : message };
@@ -2152,7 +2178,14 @@ async function streamOriginalTs(taskId: string, engine: TsExportEngine) {
       tsExportAttempts.delete(taskId);
       publishTsExportAttempt(taskId, engine);
     }
-  });
+}
+
+/**
+ * 外部入口：流式保存与删除等任务级操作互斥。
+ * mergeTask / exportTask 已持有同一把锁，必须直接调用 Core，避免重入被拒绝。
+ */
+async function streamOriginalTs(taskId: string, engine: TsExportEngine, format: "ts" | "fmp4" = "ts") {
+  return defaultTaskIoLock.run(taskId, "merge-export", () => streamOriginalTsCore(taskId, engine, format));
 }
 
 /** 共用写入边界：保存意图先落库，派发后写入失败则保留对账所需信息。 */
@@ -2277,6 +2310,11 @@ async function exportTask(taskId: string): Promise<{
       await clearStreamStage(task.export, (state) => setExportState(taskId, "video", state));
       if ((await getTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
     }
+    // 重试保存同样走流式路径，避免 fMP4 单轨重新整批物化到内存。
+    if (task?.sourceFormat === "fmp4" && !task.audio && task.status === "completed" &&
+        (task.outputFormat ?? "original") === "original" && task.export?.status !== "saved") {
+      return streamOriginalTsCore(taskId, "hls", "fmp4");
+    }
     return runTsExportAttempt(taskId, "hls", task?.status === "completed" && task.outputFormat === "mp4" &&
       task.export?.status !== "saved" && !blockedExportError(task.export, task.audioExport) && !merged.has(taskId),
       () => exportTaskCore(taskId));
@@ -2288,7 +2326,11 @@ async function confirmTaskExports(taskId: string, engine: "hls" | "hls-live" | "
     if (engine === "dash") {
       const runtime = ensureDashRuntimeForIo(taskId);
       if (!runtime) return { ok: false, error: "任务不存在" };
-      await confirmExportTrack(taskId, runtime.task.export, (state) => setDashExportState(runtime, state));
+      if (runtime.task.export?.streamStage) {
+        await restoreStreamStage(taskId, runtime.task.export, (state) => setDashExportState(runtime, state));
+      } else {
+        await confirmExportTrack(taskId, runtime.task.export, (state) => setDashExportState(runtime, state));
+      }
     } else {
       const task = (engine === "hls" ? tasks : liveTasks).get(taskId);
       if (!task) return { ok: false, error: "任务不存在" };
@@ -2397,6 +2439,10 @@ interface StartDashTaskMessage {
   filenameStem?: string;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
+  /** MSE 任务：合成清单快照，有了它就不再请求 sourceUrl */
+  manifestSnapshot?: DashManifest;
+  /** MSE 任务：分片防盗链所用的页面来源 */
+  pageOrigin?: string;
 }
 
 interface DashTrackRuntime {
@@ -2489,6 +2535,12 @@ function publishDash(
   persistDashSnapshot(runtime.task, forcePersist, runtime);
 }
 
+/** MSE 分片地址通常带时效签名：鉴权类失败时提示用户重新播放后再检测。 */
+function mseFailureHint(task: DashDownloadTask, status: number | undefined): string {
+  if (!task.manifestSnapshot || !isMediaAccessDenied(status)) return "";
+  return "；链接可能已过期或需要登录，请重新播放后再次检测";
+}
+
 /** 启动一轮 DASH 执行，并登记为退出屏障要等待的在途流程 */
 function launchDashExecute(runtime: DashRuntime, recover: boolean): void {
   const gen = ++runtime.gen;
@@ -2500,7 +2552,10 @@ function launchDashExecute(runtime: DashRuntime, recover: boolean): void {
     } catch (error) {
       if (runtime.state !== "running" || runtime.gen !== gen) return;
       runtime.state = "failed";
-      publishDash(runtime, { status: "failed", error: errorText(error) });
+      publishDash(runtime, {
+        status: "failed",
+        error: errorText(error) + mseFailureHint(runtime.task, mediaHttpStatus(error)),
+      });
     }
   })();
 
@@ -2756,10 +2811,10 @@ async function executeDash(runtime: DashRuntime, gen: number): Promise<void> {
     );
 
     const denied = mediaHttpStatus(controller.signal.reason);
-    const details = isMediaAccessDenied(denied) ? errorText(controller.signal.reason) : failedTracks
+    const details = (isMediaAccessDenied(denied) ? errorText(controller.signal.reason) : failedTracks
       .filter((track) => track.plan.rangeIdentity)
       .map((track) => track.results.find((result) => result.outcome === "failed")?.error)
-      .filter(Boolean).join("；");
+      .filter(Boolean).join("；")) + mseFailureHint(runtime.task, denied);
     runtime.state = "failed";
     publishDash(runtime, {
       status: "failed",
@@ -2788,6 +2843,9 @@ async function startDashTask(
       video: { total: 0, completed: 0, failed: 0, bytes: 0 },
       videoRepresentationId: message.videoRepresentationId ?? undefined,
       audioRepresentationId: message.audioRepresentationId ?? undefined,
+      ...(message.manifestSnapshot
+        ? { manifestSnapshot: message.manifestSnapshot, pageOrigin: message.pageOrigin }
+        : {}),
       retries: 0,
       startedAt: Date.now(),
       updatedAt: Date.now(),
@@ -3000,6 +3058,11 @@ async function mergeDashTask(
   taskId: string
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const runtime = ensureDashRuntimeForIo(taskId);
+    // 单轨 DASH 无需合并：原格式流式保存，避免整批读 IDB。
+    if (runtime && runtime.task.status === "completed" && dashSingleTrack(runtime.task)) {
+      return streamDashFmp4Core(taskId);
+    }
     const result = await mergeDashTaskCore(taskId);
     if (!result.ok) {
       return result;
@@ -3019,7 +3082,10 @@ async function mergeDashTask(
  * Background 的 `chrome.downloads`：Offscreen 只负责把 Blob 变成
  * blob: URL，下载结束后立即回收。
  */
-async function exportDashTaskCore(taskId: string): Promise<{
+async function exportDashTaskCore(
+  taskId: string,
+  allowStream = true
+): Promise<{
   ok: boolean;
   error?: string;
 }> {
@@ -3031,6 +3097,14 @@ async function exportDashTaskCore(taskId: string): Promise<{
   if (previous?.status === "saved") return { ok: true };
   const blocked = blockedExportError(previous);
   if (blocked) return { ok: false, error: blocked };
+
+  if (previous?.streamStage) {
+    await clearStreamStage(previous, (state) => setDashExportState(runtime, state));
+    if (runtime.task.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+  }
+
+  // DASH 单轨不需要 remux，直接把 init + 分片流式写入 OPFS。
+  if (allowStream && dashSingleTrack(runtime.task)) return streamDashFmp4Core(taskId);
 
   let product = dashMerged.get(taskId);
 
@@ -3067,6 +3141,100 @@ async function exportDashTask(taskId: string): Promise<{
   return defaultTaskIoLock.run(taskId, "merge-export", async () =>
     exportDashTaskCore(taskId)
   );
+}
+
+/** 纯视频或纯音频的 DASH 任务；双轨 remux 留到阶段 2。 */
+function dashSingleTrack(task: DashDownloadTask): boolean {
+  const videoOnly = task.video.total > 0 && (!task.audio || task.audio.total === 0);
+  const audioOnly = task.video.total === 0 && !!task.audio && task.audio.total > 0;
+  return videoOnly || audioOnly;
+}
+
+/** 由持有 merge-export 锁的入口调用。 */
+async function streamDashFmp4Core(taskId: string): Promise<{ ok: boolean; error?: string }> {
+  const runtime = ensureDashRuntimeForIo(taskId);
+  if (!runtime) return { ok: false, error: "任务不存在" };
+  const task = runtime.task;
+  if (task.status !== "completed") return { ok: false, error: "任务尚未下载完成" };
+  const record = await getDashTask(taskId);
+  if (!record) return { ok: false, error: "任务数据不存在" };
+  if (record.export && record.export.status !== "failed") {
+    return { ok: false, error: "任务已有保存记录，请先确认保存结果" };
+  }
+  if (record.export?.streamStage) {
+    await clearStreamStage(record.export, (state) => setDashExportState(runtime, state));
+    if (runtime.task.export?.streamStage) return { ok: false, error: "上次流式暂存无法清理" };
+  }
+
+  // 极老浏览器缺少 OPFS 时退回原有内存合并，避免直接无法导出。
+  if (typeof navigator.storage?.getDirectory !== "function") {
+    const merged = await mergeDashTaskCore(taskId);
+    return merged.ok ? exportDashTaskCore(taskId, false) : merged;
+  }
+
+  const stage = `${crypto.randomUUID()}.mp4`;
+  const signal = new AbortController().signal;
+  const persist = (state: DashExportState) => setDashExportState(runtime, state);
+  let journal: DashExportState | undefined;
+  let dispatched = false;
+  try {
+    const source = await prepareDashFmp4(record);
+    setDashMergeState(runtime, {
+      status: "merged",
+      format: "fmp4",
+      segmentCount: source.expectedCount,
+      bytes: source.expectedBytes,
+      updatedAt: Date.now(),
+    });
+    const root = await streamStageRoot();
+    signal.throwIfAborted();
+    const staging: DashExportState = { status: "saving", streamStage: stage, updatedAt: Date.now() };
+    await persist(staging);
+    journal = staging;
+    const file = await writeStreamFmp4(root, stage, source, signal);
+    signal.throwIfAborted();
+    // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定容器 MIME。
+    // Chromium 会按 MIME 校正扩展名，纯音频轨必须给 audio/mp4 才能保住 .m4a。
+    const url = URL.createObjectURL(file.slice(0, file.size, record.video.total > 0 ? "video/mp4" : "audio/mp4"));
+    streamUrls.set(stage, url);
+    const kind = record.video.total > 0 ? "video" : "audio";
+    const filename = buildExportFilename(task.sourceUrl, "fmp4", "download", kind, task.filenameStem);
+    const startedAt = Date.now();
+    const intent: DashExportState = {
+      ...staging, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt,
+    };
+    await persist(intent);
+    journal = intent;
+    signal.throwIfAborted();
+    dispatched = true;
+    const response = (await chrome.runtime.sendMessage({
+      type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename,
+    })) as ExportSaveResponse | undefined;
+    const outcome = resolveSaveOutcome(response);
+    journal = {
+      ...intent, ...outcome,
+      ...(outcome.status === "saved" ? { integrity: STREAM_FMP4_INTEGRITY } : {}),
+      updatedAt: Date.now(),
+    };
+    await persist(journal);
+    await clearStreamStage(journal, persist);
+    return outcome.status === "saved" ? { ok: true } : { ok: false, error: outcome.error };
+  } catch (error) {
+    const message = (error as Error)?.name === "QuotaExceededError"
+      ? "流式暂存空间不足，源分片已保留" : errorText(error);
+    if (journal) {
+      const next: DashExportState = dispatched
+        ? { ...journal, status: "unknown", error: "原生保存结果待确认", updatedAt: Date.now() }
+        : { status: "failed", streamStage: stage, error: message, updatedAt: Date.now() };
+      try {
+        await persist(next);
+        await clearStreamStage(next, persist);
+      } catch (writeError) {
+        console.warn("DASH 流式暂存状态持久化失败：", writeError);
+      }
+    }
+    return { ok: false, error: dispatched ? "原生保存结果待确认" : message };
+  }
 }
 
 // ---------- HLS 直播录制（V0.3.2-C） ----------
@@ -4494,10 +4662,16 @@ async function rebuildDashTracks(
 ): Promise<void> {
   const task = runtime.task;
   const signal = runtime.controller.signal;
-  const { text, finalUrl } = await fetchManifestText(task.sourceUrl, signal);
-  if (runtime.state !== "running" || runtime.gen !== gen) return;
+  // MSE 任务没有可请求的 MPD：清单由探测结果合成并随任务持久化，直接复用。
+  let manifest: DashManifest;
+  if (task.manifestSnapshot) {
+    manifest = task.manifestSnapshot;
+  } else {
+    const { text, finalUrl } = await fetchManifestText(task.sourceUrl, signal);
+    if (runtime.state !== "running" || runtime.gen !== gen) return;
+    manifest = parseDashManifest(text, finalUrl);
+  }
 
-  const manifest = parseDashManifest(text, finalUrl);
   const plan = buildDashPlan(manifest, task.videoRepresentationId, task.audioRepresentationId);
 
   // 两轨都没有进度的占位记录尚未解析清单，不约束轨道结构。
@@ -4583,6 +4757,18 @@ function restoreDashTasks(deferReconcileTaskId?: string): Promise<void> {
       const task = dashTaskFromRecord(record);
       const active =
         task.status === "downloading" || task.status === "paused";
+
+      // 流式暂存未清理：先按原生下载记录对账，再释放暂存引用。
+      if (task.export?.streamStage && record.taskId !== deferReconcileTaskId) {
+        await restoreStreamStage(task.id, task.export, async (next) => {
+          task.export = next;
+          task.updatedAt = Date.now();
+          await putDashTask(recordFromDashTask(task));
+          dashTasks.set(task.id, task);
+          broadcastDash(task);
+        }).catch((error) => console.warn("DASH 流式暂存恢复失败：", error));
+        if (!canRestore()) continue;
+      }
 
       // 上次保存结果未确认：先用原生下载记录对账
       const needsReconcile = task.export?.status === "unknown";
@@ -4825,6 +5011,15 @@ async function deleteDashHistory(taskId: string, bulk = false): Promise<HistoryD
     const blocked = offscreenDashDeletable(taskId);
     if (!blocked.ok) return { ok: false, error: blocked.error ?? "任务不能删除" };
 
+    const streamExport = (await getDashTask(taskId))?.export;
+    if (streamExport?.streamStage) {
+      const streamRuntime = ensureDashRuntimeForIo(taskId);
+      if (streamRuntime) await clearStreamStage(streamExport, (state) => setDashExportState(streamRuntime, state));
+      if ((await getDashTask(taskId))?.export?.streamStage) {
+        return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
+      }
+    }
+
     // 退出提交屏障：先阻断迟到写入，再等执行 / 分片写入 / 快照写入结束，
     // 避免删除之后又被旧轮次写回任务记录。
     const runtime = dashRuntimes.get(taskId);
@@ -4919,8 +5114,9 @@ chrome.runtime.onMessage.addListener(
     }
 
     if (message?.type === "OFFSCREEN_STREAM_ORIGINAL_TS") {
-      const { taskId, engine } = message;
-      if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live")) {
+      const { taskId, engine, format } = message;
+      if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live") ||
+          (format !== undefined && format !== "ts" && format !== "fmp4")) {
         sendResponse({ ok: false, error: "无效的流式保存请求" });
         return false;
       }
@@ -4931,7 +5127,7 @@ chrome.runtime.onMessage.addListener(
         await (engine === "hls" ? restoreTasks() : restoreLiveTasks());
       }, "任务恢复失败", () => wasPending
         ? { ok: false, error: "请先确认上次保存结果，再手动重试" }
-        : streamOriginalTs(taskId, engine));
+        : streamOriginalTs(taskId, engine, format === "fmp4" ? "fmp4" : "ts"));
     }
 
     if (message?.type === "OFFSCREEN_CANCEL_TS_EXPORT") {

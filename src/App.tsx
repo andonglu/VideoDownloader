@@ -117,7 +117,7 @@ function TsExportSettings() {
   );
 }
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.1";
 const APP_GIT_SHA = typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "";
 const APP_BUILD_LABEL = APP_GIT_SHA ? `${APP_VERSION} · ${APP_GIT_SHA}` : APP_VERSION;
 
@@ -139,6 +139,7 @@ const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   unknown: 1,
   hls: 2,
   dash: 3,
+  mse: 4,
 };
 
 export default function App() {
@@ -913,6 +914,30 @@ export default function App() {
       setStatus(null);
 
       try {
+        // MSE：后台重新探测分片后合成单轨清单，走 DASH 分片下载链路
+        if (video.kind === "mse") {
+          if (currentTabId === null) {
+            setStatus("找不到当前标签页");
+            return;
+          }
+
+          const result = (await chrome.runtime.sendMessage({
+            type: "START_MSE_DOWNLOAD",
+            tabId: currentTabId,
+            url: video.url,
+            sizeBytes: video.sizeBytes,
+            filenameStem,
+          })) as { ok?: boolean; error?: string };
+
+          if (!result?.ok) {
+            setStatus(result?.error ?? "启动 MSE 分片下载失败");
+          } else {
+            setStatus("已开始下载 MSE 分片…");
+          }
+
+          return;
+        }
+
         // DASH：把当前选中的视频 / 音频 Representation 一起交给后台
         if (video.kind === "dash") {
           if (currentTabId === null) {

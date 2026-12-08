@@ -130,6 +130,7 @@ import {
   closeHlsStorage,
   deleteDashTask,
   deleteTaskData,
+  getDashTask,
   getDirectTask,
   putDirectTask,
   putDashTask,
@@ -137,6 +138,8 @@ import {
   saveSegments,
 } from "./services/hlsStorage";
 import { recordFromDashTask } from "./types/dashStorage";
+import { concatBytes, ftyp, sidx, videoMoov } from "./services/fmp4Fixtures";
+import { mseRuleId } from "./services/mseHeaders";
 import {
   getStartFailureIsolation,
   markStartFailureIsolation,
@@ -1940,5 +1943,121 @@ describe.each([
     expect(await getStartFailureIsolation(taskId)).toEqual(observed);
     expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining(publishDelete));
     expect((await getAllUnifiedTasks()).some(({ task }) => task.id === taskId)).toBe(false);
+  });
+});
+
+describe("V0.4.1 MSE 分片下载", () => {
+  const tabId = 950;
+  const url = `${BASE}/video.m4s?sign=1`;
+  // ftyp + moov + sidx（2 段共 8 s）+ 媒体；资源须大于前缀探测长度，Range 服务器按请求切片
+  const resource = concatBytes([
+    ftyp(), videoMoov(), sidx([{ size: 34000, duration: 4000 }, { size: 36000, duration: 4000 }]),
+    new Uint8Array(70000),
+  ]);
+  const dispatches: Array<Record<string, unknown>> = [];
+  interface DnrRule { condition: Record<string, unknown>; action: { requestHeaders: Array<{ header: string; value: string }> } }
+  interface DnrUpdate { addRules?: DnrRule[]; removeRuleIds?: number[] }
+  const dnr = { updateSessionRules: vi.fn(async (_update: DnrUpdate) => {}) };
+  const updates = (): DnrUpdate[] => dnr.updateSessionRules.mock.calls.map(([update]) => update);
+
+  function installFetch(status: (start: number, end: number) => number) {
+    vi.stubGlobal("fetch", vi.fn(async (_input: unknown, init?: RequestInit) => {
+      const range = new Headers(init?.headers).get("Range") ?? "";
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+      if (!match) throw new Error(`缺少 Range：${range}`);
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const code = status(start, end);
+      return new Response(code === 206 ? resource.slice(start, end + 1) : "denied", {
+        status: code,
+        headers: code === 206
+          ? { "content-range": `bytes ${start}-${end}/${resource.length}`, "content-type": "video/mp4" }
+          : {},
+      });
+    }));
+  }
+
+  beforeEach(async () => {
+    env.frames.set(tabId, [{
+      frameId: 0, documentId: "mse-doc", url: "https://www.test/watch", processId: 1, parentFrameId: -1,
+      parentDocumentId: undefined, documentLifecycle: "active", errorOccurred: false, frameType: "outermost_frame",
+    }]);
+    Object.assign(env.chromeMock, { declarativeNetRequest: dnr });
+    dnr.updateSessionRules.mockClear();
+    dispatches.length = 0;
+    installFetch(() => 206);
+    env.sendMessage.mockImplementation(async (message?: unknown) => {
+      const type = (message as { type?: string } | undefined)?.type;
+      if (type === "OFFSCREEN_START_DASH_TASK") dispatches.push(message as Record<string, unknown>);
+      if (type === "OFFSCREEN_PING") return { ok: true };
+      if (type === "OFFSCREEN_GET_DASH_TASKS") return { tasks: [] };
+      if (type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
+      return { ok: true };
+    });
+    // 页面帧由 getTabMedia 刷新，MSE 任务据此取 pageOrigin
+    await getTabMedia(tabId);
+  });
+
+  afterEach(() => {
+    delete (env.chromeMock as unknown as Record<string, unknown>).declarativeNetRequest;
+    vi.unstubAllGlobals();
+  });
+
+  it("启动：重新探测合成单轨清单，派发时安装补头规则，任务结束后移除", async () => {
+    const response = await send({ type: "START_MSE_DOWNLOAD", tabId, url, sizeBytes: resource.length, filenameStem: "MSE 标题" }) as { ok?: boolean; taskId?: string };
+    expect(response?.ok).toBe(true);
+
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0]).toMatchObject({
+      type: "OFFSCREEN_START_DASH_TASK",
+      tabId,
+      sourceUrl: url,
+      filenameStem: "MSE 标题",
+      pageOrigin: "https://www.test",
+      manifestSnapshot: {
+        url,
+        periods: [{ adaptations: [{ contentType: "video", mimeType: "video/mp4" }] }],
+      },
+    });
+    const snapshot = (dispatches[0] as { manifestSnapshot: { periods: Array<{ adaptations: Array<{ representations: Array<{ segmentBase: object }> }> }> } }).manifestSnapshot;
+    expect(snapshot.periods[0].adaptations[0].representations[0].segmentBase).toMatchObject({
+      uri: url, initializationRange: { start: 0 }, indexRange: { start: expect.any(Number) },
+    });
+    expect(await getDashTask(response!.taskId!)).toMatchObject({ sourceUrl: url, pageOrigin: "https://www.test" });
+
+    // 探测期间短暂安装，派发前再安装一次；规则只作用于扩展自身发往分片域名的 XHR
+    const added = updates().flatMap((update) => update.addRules ?? []);
+    expect(added.length).toBeGreaterThanOrEqual(2);
+    for (const rule of added) {
+      expect(rule.condition).toMatchObject({ requestDomains: ["cdn.test"], initiatorDomains: ["test"], resourceTypes: ["xmlhttprequest"] });
+      expect(rule.action.requestHeaders.map(({ header, value }) => ({ header, value }))).toEqual(expect.arrayContaining([
+        { header: "Referer", value: "https://www.test/" }, { header: "Origin", value: "https://www.test" },
+      ]));
+    }
+
+    // 快照须比当前任务更新才会被接受
+    await send({ type: "DASH_DOWNLOAD_UPDATED", task: { id: response!.taskId!, status: "completed", video: { total: 2, completed: 2, failed: 0, bytes: 1 }, retries: 0, startedAt: 1, updatedAt: Date.now() + 1000 } });
+    // 释放是异步的；探测释放一次 + 任务结束释放一次，均移除同一规则 id
+    await vi.waitFor(() => {
+      const removed = updates().flatMap((update) => update.removeRuleIds ?? []);
+      expect(removed).toEqual([mseRuleId("https://www.test|cdn.test"), mseRuleId("https://www.test|cdn.test")]);
+    });
+  });
+
+  it("探测 403：提示重新播放，不创建任务也不派发", async () => {
+    installFetch(() => 403);
+    const response = await send({ type: "START_MSE_DOWNLOAD", tabId, url, sizeBytes: resource.length }) as { ok?: boolean; error?: string };
+    expect(response).toEqual({ ok: false, error: "链接可能已过期，请重新播放后再次检测" });
+    expect(dispatches).toHaveLength(0);
+    // 探测期间安装的补头规则在失败后随即移除，不留残留
+    const calls = updates();
+    expect(calls.filter((call) => call.addRules)).toHaveLength(1);
+    expect(calls.at(-1)?.removeRuleIds).toEqual([mseRuleId("https://www.test|cdn.test")]);
+  });
+
+  it("DOWNLOAD_VIDEO 拒绝 MSE 候选，要求走分片下载流程", async () => {
+    const response = await send({ type: "DOWNLOAD_VIDEO", tabId, url, kind: "mse", filenameStem: "x" }) as { ok?: boolean; error?: string };
+    expect(response?.ok).toBe(false);
+    expect(response?.error).toContain("该类型请使用分片下载流程");
   });
 });
