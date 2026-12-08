@@ -5,9 +5,11 @@ import type { StoredDashTask } from "../types/dashStorage";
 import { identityKey } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import {
-  prepareDashFmp4, prepareDashRemux, prepareLiveTs, prepareVodFmp4, prepareVodRemux, prepareVodTs,
+  prepareDashFmp4, prepareDashRemux, prepareLiveTs, prepareLiveVolumeFmp4, prepareLiveVolumeTs,
+  prepareVodFmp4, prepareVodRemux, prepareVodTs,
   writeStreamFmp4, writeStreamTs, type StreamFmp4Part,
 } from "./streamFileWriter";
+import type { StoredLiveVolume } from "./liveVolumes";
 import { remuxFmp4 } from "./mp4Remux";
 
 // 不提供批量读取 API：若实现误用 getAll 路径，测试便会失败。
@@ -597,5 +599,117 @@ describe("fMP4 双轨流式复用（阶段 2）", () => {
     expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(cat([head, v0, a0])))).toBe(true);
     // 头 1 块 + 视图列表 2 块 + 整片 1 块
     expect(fs.write).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("直播分卷流式保存（阶段 3）", () => {
+  function volumeOf(record: StoredLiveTask, overrides: Partial<StoredLiveVolume> = {}) {
+    const volume: StoredLiveVolume = {
+      ordinal: 1,
+      segmentKeys: record.video.index.records.map((item) => identityKey(item.identity)),
+      bytes: 2 * packetBytes, duration: 2, gaps: 0, sealReason: "bytes",
+      ...overrides,
+    };
+    return volume;
+  }
+
+  it("TS 分卷按卷内 key 点读，允许序号洞，录制中且不依赖整任务进度", async () => {
+    const record = live();
+    // 失败重试造成 9→11 的序号洞；录制仍在进行，整任务进度与卷无关。
+    const hole = record.video.index.records[1];
+    hole.identity.mediaSequence = 11;
+    hole.segment.sequence = 11;
+    hole.uri = uri(11);
+    hole.segment.uri = uri(11);
+    hole.fragment.uri = uri(11);
+    record.status = "recording";
+    record.segments = 1;
+    record.video.segments = 1;
+    record.bytes = 1;
+    const volume = volumeOf(record);
+    read.mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(stored("live", volume.segmentKeys[0], uri(9), ts(1, 9)))
+      .mockResolvedValueOnce(stored("live", volume.segmentKeys[1], uri(11), ts(1, 11)));
+    const source = await prepareLiveVolumeTs(record, volume);
+    expect(source).toMatchObject({ expectedCount: 2, expectedBytes: 2 * packetBytes });
+    expect(read.mock.calls).toEqual([["live", "init", "init"]]);
+    // 准备后索引被改写也不影响已固定的卷计划。
+    record.video.index.records.reverse();
+    record.video.index.records[0].uri = uri(99);
+    const fs = disk();
+    await writeStreamTs(fs.root, "stage.ts", source, new AbortController().signal);
+    expect(read.mock.calls.slice(1)).toEqual(volume.segmentKeys.map((key) => ["live", "media", key]));
+    expect(fs.chunks.map((chunk) => new Uint8Array(chunk)[1])).toEqual([9, 11]);
+  });
+
+  it.each<[string, (record: StoredLiveTask, volume: StoredLiveVolume) => void, string]>([
+    ["独立音轨", (r) => { r.audio = r.video; }, "无独立音轨"],
+    ["冲突分片", (r) => { r.video.segmentConflict = true; }, "冲突分片"],
+    ["空卷", (_r, v) => { v.segmentKeys = []; }, "分卷为空"],
+    ["字节数无效", (_r, v) => { v.bytes = 0; }, "字节数无效"],
+    ["key 不在索引", (_r, v) => { v.segmentKeys = ["missing"]; }, "与直播索引不一致"],
+    ["URI 不符", (r) => { r.video.index.records[0].uri = uri(99); }, "身份或 URI"],
+    ["卷内 MAP", (r) => { r.video.index.records[0].segment.map = { uri: "init.mp4" }; }, "TS 分卷存在初始化段"],
+  ])("拒绝 TS 分卷：%s", async (_label, change, message) => {
+    const record = live();
+    const volume = volumeOf(record);
+    change(record, volume);
+    await expect(prepareLiveVolumeTs(record, volume)).rejects.toThrow(message);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("TS 分卷拒绝持久化初始化段", async () => {
+    const record = live();
+    read.mockResolvedValue(stored("live", "init", "init.mp4"));
+    await expect(prepareLiveVolumeTs(record, volumeOf(record))).rejects.toThrow("直播 TS 存在初始化段");
+    expect(read.mock.calls).toEqual([["live", "init", "init"]]);
+  });
+
+  function fmp4Live() {
+    const record = live();
+    for (const item of record.video.index.records) item.segment.map = { uri: "init.mp4" };
+    return record;
+  }
+
+  function initStored(init: Blob, index = "init"): StoredHlsSegment {
+    return { taskId: "live", index, uri: "init.mp4", blob: init, size: init.size,
+      type: "init", downloadedAt: 0, identityKey: index };
+  }
+
+  it("fMP4 分卷按 initIndex 点查 init，预期字节 = 卷字节 + init，产物逐字节一致", async () => {
+    const record = fmp4Live();
+    const init = fmp4Init();
+    const parts = [fmp4Segment(1), fmp4Segment(2)];
+    const volume = volumeOf(record, {
+      initIndex: "init", bytes: parts[0].size + parts[1].size, sealReason: "duration",
+    });
+    read.mockResolvedValueOnce(initStored(init))
+      .mockResolvedValueOnce(stored("live", volume.segmentKeys[0], uri(9), parts[0]))
+      .mockResolvedValueOnce(stored("live", volume.segmentKeys[1], uri(10), parts[1]));
+    const source = await prepareLiveVolumeFmp4(record, volume);
+    expect(source).toMatchObject({ expectedCount: 2, expectedBytes: volume.bytes + init.size });
+    expect(read.mock.calls[0]).toEqual(["live", "init", "init"]);
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", source, new AbortController().signal);
+    const expected = new Blob([init, ...parts]);
+    expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(await expected.arrayBuffer()))).toBe(true);
+    expect(read.mock.calls.slice(1)).toEqual(volume.segmentKeys.map((key) => ["live", "media", key]));
+  });
+
+  it("fMP4 分卷缺少 initIndex 时拒绝", async () => {
+    const record = fmp4Live();
+    await expect(prepareLiveVolumeFmp4(record, volumeOf(record))).rejects.toThrow("缺少初始化段");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => StoredHlsSegment | undefined, string]>([
+    ["init 缺失", () => undefined, "缺少与分卷一致的 fMP4 初始化段"],
+    ["init 索引不符", () => initStored(fmp4Init(), "other"), "缺少与分卷一致的 fMP4 初始化段"],
+    ["init 字节数不符", () => ({ ...initStored(fmp4Init()), size: 1 }), "字节数不符"],
+  ])("fMP4 分卷拒绝 %s", async (_label, makeInit, message) => {
+    const record = fmp4Live();
+    read.mockResolvedValueOnce(makeInit());
+    await expect(prepareLiveVolumeFmp4(record, volumeOf(record, { initIndex: "init" })))
+      .rejects.toThrow(message);
   });
 });

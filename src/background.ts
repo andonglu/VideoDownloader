@@ -19,6 +19,7 @@ import { acquireMseHeaderRules, type ReleaseMseHeaderRules } from "./services/ms
 import { buildMseManifest, MSE_REPRESENTATION_ID } from "./services/mseManifest";
 import { isMediaAccessDenied, sizeFromHeaders } from "./services/mediaRequest";
 import { TS_EXPORT_BUDGET_KEY } from "./services/tsTransmux";
+import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 import {
   deleteDashTask,
   deleteDirectTask,
@@ -2260,6 +2261,14 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
       });
     }
 
+    // Offscreen 文档没有 chrome.storage：分卷设置必须在 Worker 读取后随消息下发。
+    let volumeSettings = normalizeLiveVolumeSettings(undefined);
+    try {
+      const stored = await chrome.storage.local.get(LIVE_VOLUME_SETTINGS_KEY);
+      volumeSettings = normalizeLiveVolumeSettings(stored[LIVE_VOLUME_SETTINGS_KEY]);
+    } catch {
+      // 读取失败回退默认设置，不阻断录制启动。
+    }
     await sendDispatchCommand(item, {
       type: "OFFSCREEN_START_LIVE",
       taskId: item.id,
@@ -2267,6 +2276,7 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
       sourceUrl: item.sourceUrl,
       filenameStem: item.filenameStem,
       variantUri: item.variantUri ?? null,
+      volumeSettings,
     });
   }
 
@@ -3245,10 +3255,11 @@ function readHlsOutputFormat(value: unknown): HlsOutputFormat | undefined {
 }
 
 async function controlLiveRecording(
-  action: "pause" | "resume" | "stop" | "merge" | "retry-save" | "confirm-save" | "save-original-ts",
+  action: "pause" | "resume" | "stop" | "merge" | "retry-save" | "confirm-save" | "save-original-ts" | "retry-volume-save" | "confirm-volume-save",
   taskId: string,
   priority = 0,
-  outputFormat?: HlsOutputFormat
+  outputFormat?: HlsOutputFormat,
+  volumeOrdinal?: number
 ): Promise<{ ok: boolean; error?: string }> {
   await hydrateDownloadTasks();
   const queue = getDefaultTaskQueue();
@@ -3322,7 +3333,7 @@ async function controlLiveRecording(
       }
     }
 
-    if (action === "confirm-save" || action === "save-original-ts") await ensureOffscreenDocument();
+    if (action === "confirm-save" || action === "save-original-ts" || action === "retry-volume-save" || action === "confirm-volume-save") await ensureOffscreenDocument();
     const type =
       action === "save-original-ts"
         ? "OFFSCREEN_SAVE_LIVE_ORIGINAL_TS"
@@ -3330,12 +3341,17 @@ async function controlLiveRecording(
         ? "OFFSCREEN_MERGE_LIVE_TASK"
         : action === "confirm-save"
           ? "OFFSCREEN_CONFIRM_EXPORT_LIVE_TASK"
-          : "OFFSCREEN_EXPORT_LIVE_TASK";
+          : action === "retry-volume-save"
+            ? "OFFSCREEN_RETRY_LIVE_VOLUME_SAVE"
+            : action === "confirm-volume-save"
+              ? "OFFSCREEN_CONFIRM_LIVE_VOLUME_EXPORT"
+              : "OFFSCREEN_EXPORT_LIVE_TASK";
 
     const result = (await chrome.runtime.sendMessage({
       type,
       taskId,
       ...(action === "merge" && outputFormat !== undefined ? { outputFormat } : {}),
+      ...((action === "retry-volume-save" || action === "confirm-volume-save") && volumeOrdinal !== undefined ? { volumeOrdinal } : {}),
     })) as { ok?: boolean; error?: string };
 
     return {
@@ -4351,10 +4367,16 @@ chrome.runtime.onMessage.addListener(
       message?.type === "MERGE_LIVE_RECORDING" ||
       message?.type === "SAVE_LIVE_ORIGINAL_TS" ||
       message?.type === "CONFIRM_LIVE_EXPORT" ||
+      message?.type === "RETRY_LIVE_VOLUME_SAVE" ||
+      message?.type === "CONFIRM_LIVE_VOLUME_EXPORT" ||
       message?.type === "EXPORT_LIVE_RECORDING"
     ) {
       const action =
-        message.type === "SAVE_LIVE_ORIGINAL_TS"
+        message.type === "RETRY_LIVE_VOLUME_SAVE"
+          ? "retry-volume-save"
+          : message.type === "CONFIRM_LIVE_VOLUME_EXPORT"
+            ? "confirm-volume-save"
+            : message.type === "SAVE_LIVE_ORIGINAL_TS"
           ? "save-original-ts"
           : message.type === "PAUSE_LIVE_RECORDING"
           ? "pause"
@@ -4372,7 +4394,8 @@ chrome.runtime.onMessage.addListener(
         action,
         String(message.taskId ?? ""),
         readPriority(message.priority),
-        readHlsOutputFormat(message.outputFormat)
+        readHlsOutputFormat(message.outputFormat),
+        Number(message.volumeOrdinal)
       )
         .then(sendResponse)
         .catch((error) =>

@@ -50,6 +50,7 @@ type MessageListener = (
 const env = vi.hoisted(() => {
   const listeners: MessageListener[] = [];
   const sent: SentMessage[] = [];
+  const localData: Record<string, unknown> = {};
   const gates = {
     exportResult: { ok: true } as import("./services/exportReconcile").ExportSaveResponse | undefined,
     exportDelayMs: 0,
@@ -90,11 +91,16 @@ const env = vi.hoisted(() => {
         },
       },
     },
+    storage: {
+      local: {
+        get: async (key: string) => ({ [key]: localData[key] }),
+      },
+    },
   };
 
   (globalThis as unknown as { chrome: unknown }).chrome = chromeMock;
 
-  return { listeners, sent, sendMessage, gates };
+  return { listeners, sent, sendMessage, gates, localData };
 });
 
 vi.mock("./services/taskIoLock", async (importOriginal) => {
@@ -517,6 +523,7 @@ async function seedLive(taskId: string, restore = true): Promise<void> {
 beforeEach(async () => {
   env.sent.length = 0;
   env.sendMessage.mockClear();
+  for (const key of Object.keys(env.localData)) delete env.localData[key];
   resetGates();
   vi.spyOn(console, "warn").mockImplementation(() => {});
   await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
@@ -1125,8 +1132,8 @@ describe("Offscreen 媒体请求拒绝", () => {
 describe("Offscreen 直播停止提交屏障", () => {
   const playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1,\nlive-seg-0.ts\n#EXTINF:1,\nlive-seg-1.ts\n";
 
-  function startLive(taskId: string) {
-    return send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl: `${BASE}/live.m3u8` });
+  function startLive(taskId: string, volumeSettings?: { enabled?: boolean; maxBytesMiB?: number; maxDurationMin?: number }) {
+    return send({ type: "OFFSCREEN_START_LIVE", taskId, tabId: 5, sourceUrl: `${BASE}/live.m3u8`, volumeSettings });
   }
 
   function stopLive(taskId: string) {
@@ -1135,6 +1142,7 @@ describe("Offscreen 直播停止提交屏障", () => {
 
   it("等待在途分片和停止事务，只保留提交成功的分片并共享停止回执", async () => {
     const taskId = "stop-live-segment-barrier";
+    // 本用例验证单文件路径的停止屏障；分卷路径另有专门用例。
     const writeEntered = gate();
     const writeRelease = gate();
     const stopEntered = gate();
@@ -1160,7 +1168,7 @@ describe("Offscreen 直播停止提交屏障", () => {
     });
 
     try {
-      expect(await startLive(taskId)).toEqual({ ok: true });
+      expect(await startLive(taskId, { enabled: false })).toEqual({ ok: true });
       await writeEntered.wait;
       const requests = fetch.mock.calls.length;
       let replied = false;
@@ -1208,7 +1216,7 @@ describe("Offscreen 直播停止提交屏障", () => {
       return new Response(ended ? `${body}#EXT-X-ENDLIST\n` : body);
     });
     try {
-      expect(await startLive(taskId)).toEqual({ ok: true });
+      expect(await startLive(taskId, { enabled: false })).toEqual({ ok: true });
       await waitUntil(() => lastLive(taskId)?.segments === 2);
       ended = true;
       await waitUntil(() => lastLive(taskId)?.status === "stopped");
@@ -1222,6 +1230,54 @@ describe("Offscreen 直播停止提交屏障", () => {
       await stopLive(taskId);
     }
   });
+
+  it("分卷开启：封卷自动原格式保存，任务级导出被拒，末卷随停止封卷", async () => {
+    const taskId = "live-volume-auto-save";
+    // 首片 EXTINF 60s 达到 1min 阈值即封卷；次片 1s 留作未封末卷。
+    const longPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:60,\nlive-seg-0.ts\n#EXTINF:1,\nlive-seg-1.ts\n";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) =>
+      String(url).endsWith(".m3u8") ? new Response(longPlaylist) : new Response(tsBytes(188))
+    );
+    const files = new Map<string, Blob>();
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async (name: string) => {
+          let chunks: ArrayBuffer[] = [];
+          return {
+            createWritable: async () => ({
+              write: async (chunk: ArrayBuffer) => { chunks.push(chunk); },
+              close: async () => { files.set(name, new Blob(chunks)); },
+              abort: async () => { chunks = []; },
+            }),
+            getFile: async () => new File([files.get(name) ?? new Blob()], name),
+          };
+        },
+        removeEntry: async (name: string) => { files.delete(name); },
+      }),
+    }) } });
+    try {
+      expect(await startLive(taskId, { maxDurationMin: 1 })).toEqual({ ok: true });
+      // 已封卷在录制中自动保存，无需用户操作。
+      await waitUntil(() => lastLive(taskId)?.volumes?.[0]?.export?.status === "saved");
+      expect(lastLive(taskId)?.volumes?.[0]).toMatchObject({ ordinal: 1, sealReason: "duration" });
+      expect(await send({ type: "OFFSCREEN_RETRY_LIVE_VOLUME_SAVE", taskId, volumeOrdinal: 0 }))
+        .toMatchObject({ ok: false });
+      expect(await stopLive(taskId)).toEqual({ ok: true });
+      await waitUntil(() => lastLive(taskId)?.volumes?.[1]?.export?.status === "saved");
+      expect(await send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" }))
+        .toEqual({ ok: false, error: "已分卷任务请逐卷保存" });
+      const record = await getLiveTask(taskId);
+      expect(record?.volumes?.map((volume) => volume.sealReason)).toEqual(["duration", "stop"]);
+      expect(record?.volumes?.map((volume) => volume.export?.filename)).toEqual([
+        expect.stringContaining("-v1.ts"), expect.stringContaining("-v2.ts"),
+      ]);
+      expect(record?.export).toBeUndefined();
+      expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+      await stopLive(taskId);
+    }
+  }, 10_000);
 
   it("等待初始化元数据，即使旧写入失败也尝试提交；终态失败可重试且不放行新工作", async () => {
     const taskId = "stop-live-retry";

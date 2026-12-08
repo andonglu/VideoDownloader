@@ -69,7 +69,8 @@ export type HlsTaskActionHandler = (
 export type LiveTaskActionHandler = (
   task: LiveRecordingTask,
   action: LiveRecordingAction,
-  outputFormat?: HlsOutputFormat
+  outputFormat?: HlsOutputFormat,
+  volumeOrdinal?: number
 ) => void;
 
 export type DirectDownloadAction = "pause" | "resume" | "cancel" | "delete";
@@ -1556,9 +1557,10 @@ export function LiveRecordingStatus({
   })();
 
   const stream = useStreamTsControls("live", task);
-  const output = stream.pending ? null : hlsOutputAction(task);
+  const hasVolumes = Boolean(task.volumes?.length);
+  const output = stream.pending || hasVolumes ? null : hlsOutputAction(task);
   const showActions = !stream.pending && !task.tsExportAttempt;
-  type RecordingAction = Exclude<LiveRecordingAction, "merge" | "save-original-ts" | "cancel-ts-export">;
+  type RecordingAction = Exclude<LiveRecordingAction, "merge" | "save-original-ts" | "cancel-ts-export" | "retry-volume-save" | "confirm-volume-save">;
   const actions: RecordingAction[] = [];
 
   if (showActions && task.status === "queued") {
@@ -1574,8 +1576,8 @@ export function LiveRecordingStatus({
   } else if (showActions && (task.status === "stopped" || task.status === "failed")) {
     const item = wrapLiveTask(task);
     const reexport = output ? null : reexportActionLabel(item);
-    if (canConfirmUnifiedTask(item)) actions.push("confirm-save");
-    if (reexport) actions.push("retry-save");
+    if (!hasVolumes && canConfirmUnifiedTask(item)) actions.push("confirm-save");
+    if (!hasVolumes && reexport) actions.push("retry-save");
     if (canDeleteUnifiedTask(item)) actions.push("delete");
   }
 
@@ -1598,6 +1600,7 @@ export function LiveRecordingStatus({
       data-live-bytes={task.bytes}
       data-live-retries={task.retries}
       data-live-merge={task.merge?.status ?? null}
+      data-live-volumes={task.volumes?.length ?? null}
       data-live-export={task.export?.status ?? null}
       data-live-export-filename={task.export?.filename ?? null}
       {...taskProgressDataAttrs(wrapLiveTask(task))}
@@ -1613,11 +1616,46 @@ export function LiveRecordingStatus({
           <SaveProductRow track="audio" product={task.audioExport} summary="独立音轨" />
         </div>
       )}
+      {hasVolumes && (
+        <div className="hls-download-volumes">
+          {task.volumes!.map((volume) => (
+            <div
+              key={volume.ordinal}
+              className="hls-download-audio"
+              data-live-volume={volume.ordinal}
+              data-volume-segments={volume.segmentKeys.length}
+              data-volume-bytes={volume.bytes}
+              data-volume-seal={volume.sealReason ?? null}
+              data-volume-export={volume.export?.status ?? null}
+            >
+              <div className="hls-download-text">
+                卷 {volume.ordinal} · {volume.segmentKeys.length} 片 · {formatBytes(volume.bytes)} · {Math.round(volume.duration)} 秒
+                {volume.sealReason
+                  ? ` · 已封卷（${{ bytes: "字节", duration: "时长", discontinuity: "断点", init: "初始化段变化", stop: "停止" }[volume.sealReason]}）`
+                  : " · 录制中"}
+              </div>
+              {volume.export && (
+                <SaveProductRow track="video" product={volume.export} summary={`卷 ${volume.ordinal}`} fallbackBytes={volume.bytes} />
+              )}
+              {volume.export?.status === "failed" && (
+                <button type="button" className="hls-download-action hls-download-retry-save" onClick={() => onAction(task, "retry-volume-save", undefined, volume.ordinal)}>
+                  重试保存卷 {volume.ordinal}
+                </button>
+              )}
+              {volume.export?.status === "unknown" && (
+                <button type="button" className="hls-download-action hls-download-confirm-save" onClick={() => onAction(task, "confirm-volume-save", undefined, volume.ordinal)}>
+                  确认卷 {volume.ordinal} 保存结果
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       {stream.progress && <div role="status">{stream.progress}</div>}
-      {stream.start && (
+      {!hasVolumes && stream.start && (
         <div className="hls-download-text">仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。</div>
       )}
-      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
+      {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || (!hasVolumes && stream.start)) && (
         <div className="hls-download-actions">
           <CancelTsExportButton task={task} engine="live" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
@@ -1628,7 +1666,7 @@ export function LiveRecordingStatus({
               onSaveOriginalTs={() => onAction(task, "save-original-ts")}
             />
           )}
-          {stream.start && (
+          {!hasVolumes && stream.start && (
             <button type="button" className="hls-download-action hls-download-stream-original-ts" onClick={stream.start}>
               流式保存原始 TS
             </button>

@@ -7,6 +7,7 @@
  * 把从未启动的录制自动续上。
  */
 import type { HlsPlaylistKind } from "../services/hlsLive";
+import type { LiveVolumeSettings, StoredLiveVolume } from "../services/liveVolumes";
 import type {
   HlsExportState,
   HlsMergeState,
@@ -75,6 +76,10 @@ export interface LiveRecordingTask {
   sourceFormat?: "ts" | "fmp4";
   outputFormat?: HlsOutputFormat;
 
+  /** 自动分卷列表；存在时任务级合并 / 保存让位给逐卷保存。 */
+  volumes?: StoredLiveVolume[];
+  volumeSettings?: LiveVolumeSettings;
+
   /** 录制产物的合并状态 */
   merge?: HlsMergeState;
 
@@ -115,6 +120,8 @@ export type LiveRecordingAction =
   | "save-original-ts"
   | "retry-save"
   | "confirm-save"
+  | "retry-volume-save"
+  | "confirm-volume-save"
   | "delete";
 
 /** Popup 请求控制录制任务 */

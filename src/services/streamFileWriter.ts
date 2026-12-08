@@ -1,6 +1,7 @@
 import type { HlsStorageTask, StoredHlsSegment, StoredHlsSegmentType } from "../types/download";
 import type { StoredDashTask } from "../types/dashStorage";
 import type { StoredLiveTask } from "../types/liveStorage";
+import type { StoredLiveVolume } from "./liveVolumes";
 import { identityKey, type HlsLiveSegmentIdentity } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import { boxType, readU32 } from "./mp4Box";
@@ -112,6 +113,77 @@ export async function prepareLiveTs(record: StoredLiveTask): Promise<StreamTsSou
   const { initType, mediaType } = video;
   if (await getSegment(taskId, initType, "init")) throw new Error("直播 TS 存在初始化段");
   return makeSource(taskId, mediaType, parts, bytes);
+}
+
+/** 分卷公共校验：单轨、无冲突，且卷内每个 key 都能在直播索引中对上身份与 URI。 */
+function volumeParts(
+  record: StoredLiveTask,
+  volume: StoredLiveVolume
+): PlannedPart[] {
+  const { video } = record;
+  if (record.audio || record.hasAudio || record.audioSegments !== 0) {
+    throw new Error("分卷仅支持无独立音轨的直播");
+  }
+  if (video.segmentConflict) throw new Error("直播索引包含冲突分片");
+  if (!volume.segmentKeys.length || !positiveInteger(volume.bytes)) {
+    throw new Error("分卷为空或字节数无效");
+  }
+  const byKey = new Map(video.index.records.map((item) => [identityKey(item.identity), item]));
+  return volume.segmentKeys.map((key) => {
+    const item = byKey.get(key);
+    if (!item) throw new Error("分卷分片与直播索引不一致");
+    const { identity, segment, fragment, uri } = item;
+    // 失败分片重试会造成序号洞：分卷以索引为准，不要求 mediaSequence 连续。
+    if (identityKey(identity) !== key || video.index.trackKey !== video.trackKey ||
+        identity.trackKey !== video.trackKey ||
+        !Number.isSafeInteger(identity.mediaSequence) || identity.mediaSequence < 0 ||
+        !Number.isSafeInteger(identity.discontinuitySequence) || identity.discontinuitySequence < 0 ||
+        identity.mediaSequence !== segment.sequence ||
+        identity.discontinuitySequence !== segment.discontinuitySequence ||
+        uri !== segment.uri || uri !== fragment.uri) {
+      throw new Error("直播分片身份或 URI 与索引不一致");
+    }
+    return { index: key, uri };
+  });
+}
+
+/** 直播 TS 分卷的流式保存来源（录制中即可保存已封卷）。 */
+export async function prepareLiveVolumeTs(
+  record: StoredLiveTask,
+  volume: StoredLiveVolume
+): Promise<StreamTsSource> {
+  const parts = volumeParts(record, volume);
+  const keys = new Set(volume.segmentKeys);
+  if (record.video.index.records.some((item) => keys.has(identityKey(item.identity)) && item.segment.map)) {
+    throw new Error("TS 分卷存在初始化段");
+  }
+  const { taskId, video } = record;
+  if (await getSegment(taskId, video.initType, "init")) throw new Error("直播 TS 存在初始化段");
+  return makeSource(taskId, video.mediaType, parts, volume.bytes);
+}
+
+/** 直播 fMP4 分卷的流式保存来源：初始化段按卷内 initIndex 点查。 */
+export async function prepareLiveVolumeFmp4(
+  record: StoredLiveTask,
+  volume: StoredLiveVolume
+): Promise<StreamFmp4Source> {
+  const { taskId, video } = record;
+  if (!volume.initIndex) throw new Error("fMP4 分卷缺少初始化段");
+  const parts = volumeParts(record, volume);
+  const storedInit = await getSegment(taskId, video.initType, volume.initIndex);
+  if (!storedInit || storedInit.taskId !== taskId || storedInit.type !== video.initType ||
+      storedInit.index !== volume.initIndex) {
+    throw new Error("缺少与分卷一致的 fMP4 初始化段");
+  }
+  if (!positiveInteger(storedInit.size) || storedInit.blob?.size !== storedInit.size) {
+    throw new Error("存储的 fMP4 初始化段字节数不符");
+  }
+  const init = await plainInitBlob(storedInit.blob);
+  const expectedBytes = volume.bytes + init.size;
+  if (!positiveInteger(expectedBytes) || expectedBytes < init.size) {
+    throw new Error("fMP4 预期字节数无效");
+  }
+  return makeFmp4Source(taskId, video.mediaType, parts, init, expectedBytes);
 }
 
 function makeFmp4Source(

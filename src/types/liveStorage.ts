@@ -10,6 +10,8 @@ import type {
   HlsRecordingState,
 } from "../services/hlsLive";
 import type { SerializedHlsLiveSegmentIndex } from "../services/hlsLiveSegments";
+import type { LiveVolumeSettings, StoredLiveVolume } from "../services/liveVolumes";
+import { cloneLiveVolumes } from "../services/liveVolumes";
 import type {
   HlsExportState,
   HlsMergeState,
@@ -57,6 +59,10 @@ export interface StoredLiveTask {
   retries: number;
   hasAudio: boolean;
   outputFormat?: HlsOutputFormat;
+  /** 自动分卷快照；旧任务无此字段时按单卷兼容。 */
+  volumes?: StoredLiveVolume[];
+  /** 启动时固定的分卷阈值快照。 */
+  volumeSettings?: LiveVolumeSettings;
   merge?: HlsMergeState;
   export?: HlsExportState;
   audioExport?: HlsExportState;
@@ -106,6 +112,13 @@ export function liveTaskFromRecord(
     hasAudio: Boolean(record.audio),
     sourceFormat: record.video?.index?.records.some((item) => item.segment.map) ? "fmp4" : "ts",
     outputFormat: record.outputFormat,
+    volumes: record.volumes
+      ? cloneLiveVolumes(record.volumes).map((volume) => ({
+          ...volume,
+          export: pendingExport(volume.export),
+        }))
+      : undefined,
+    volumeSettings: record.volumeSettings,
     merge: record.merge?.status === "merging" ? undefined : record.merge,
     export: pendingExport(record.export),
     audioExport: pendingExport(record.audioExport),

@@ -71,6 +71,7 @@ import {
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
 import { normalizeTsExportBudget, TS_EXPORT_BUDGET_KEY, TS_EXPORT_MAX_MIB } from "./services/tsTransmux";
+import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 
 const TS_BUDGET_FIELDS = [
   ["segment", "单个 TS 分片"], ["input", "累计 TS 输入"], ["output", "累计 MP4 输出"],
@@ -111,6 +112,55 @@ function TsExportSettings() {
           <input name={key} type="number" defaultValue={budget[key]} min={1} max={TS_EXPORT_MAX_MIB[key]} step={1} required />
         </label></div>)}
         <button type="submit" disabled={saving}>保存预算</button>
+      </form>}
+      {message && <p role="status">{message}</p>}
+    </details>
+  );
+}
+
+function LiveVolumeSettings() {
+  const [settings, setSettings] = useState<ReturnType<typeof normalizeLiveVolumeSettings> | null>(null);
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    void chrome.storage.local.get(LIVE_VOLUME_SETTINGS_KEY).then(
+      (saved) => setSettings(normalizeLiveVolumeSettings(saved[LIVE_VOLUME_SETTINGS_KEY])),
+      () => setMessage("无法读取直播分卷设置。")
+    );
+  }, []);
+
+  return (
+    <details data-live-volume-settings>
+      <summary>高级：直播自动分卷</summary>
+      <p>仅对单轨（无独立音轨）直播生效；达到任一阈值即封卷并自动原格式保存，下一次录制生效。</p>
+      {settings && <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (saving) return;
+        const form = new FormData(event.currentTarget);
+        const value = {
+          enabled: form.get("enabled") === "on",
+          maxBytesMiB: Number(form.get("maxBytesMiB")),
+          maxDurationMin: Number(form.get("maxDurationMin")),
+        };
+        setSaving(true);
+        setMessage("");
+        try {
+          await chrome.storage.local.set({ [LIVE_VOLUME_SETTINGS_KEY]: normalizeLiveVolumeSettings(value) });
+          setMessage("已保存直播分卷设置。");
+        } catch {
+          setMessage("无法保存直播分卷设置。");
+        } finally {
+          setSaving(false);
+        }
+      }}>
+        <div><label><input name="enabled" type="checkbox" defaultChecked={settings.enabled} /> 启用直播自动分卷</label></div>
+        <div><label>单卷字节上限（MiB）{" "}
+          <input name="maxBytesMiB" type="number" defaultValue={settings.maxBytesMiB} min={64} max={8192} step={1} required />
+        </label></div>
+        <div><label>单卷时长上限（分钟）{" "}
+          <input name="maxDurationMin" type="number" defaultValue={settings.maxDurationMin} min={1} max={180} step={1} required />
+        </label></div>
+        <button type="submit" disabled={saving}>保存分卷设置</button>
       </form>}
       {message && <p role="status">{message}</p>}
     </details>
@@ -1112,7 +1162,8 @@ export default function App() {
     async (
       task: LiveRecordingTask,
       action: LiveRecordingAction,
-      outputFormat?: HlsOutputFormat
+      outputFormat?: HlsOutputFormat,
+      volumeOrdinal?: number
     ) => {
       if (action === "cancel-ts-export") return cancelTsExport("live", task);
       const key = `live:${task.id}`;
@@ -1122,6 +1173,10 @@ export default function App() {
         ? "SAVE_LIVE_ORIGINAL_TS"
         : action === "confirm-save"
         ? "CONFIRM_LIVE_EXPORT"
+        : action === "retry-volume-save"
+        ? "RETRY_LIVE_VOLUME_SAVE"
+        : action === "confirm-volume-save"
+        ? "CONFIRM_LIVE_VOLUME_EXPORT"
         : action === "pause"
           ? "PAUSE_LIVE_RECORDING"
           : action === "resume"
@@ -1143,6 +1198,9 @@ export default function App() {
           tabId: task.tabId,
           ...(action === "merge" && outputFormat !== undefined
             ? { outputFormat }
+            : {}),
+          ...((action === "retry-volume-save" || action === "confirm-volume-save") && volumeOrdinal !== undefined
+            ? { volumeOrdinal }
             : {}),
         })) as { ok?: boolean; error?: string };
 
@@ -1369,6 +1427,7 @@ export default function App() {
       </div>
       {networkError && <p className="status" role="status">{networkError}</p>}
       <TsExportSettings />
+      <LiveVolumeSettings />
 
       {status && (
         <p className="status">{status}</p>

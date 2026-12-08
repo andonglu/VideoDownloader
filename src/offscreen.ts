@@ -109,7 +109,19 @@ import {
   readLiveTsParts,
 } from "./services/liveMerge";
 import { tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
-import { prepareLiveTs, prepareVodTs, prepareVodFmp4, prepareDashFmp4, prepareVodRemux, prepareDashRemux, writeStreamTs, writeStreamFmp4 } from "./services/streamFileWriter";
+import { prepareLiveTs, prepareLiveVolumeTs, prepareLiveVolumeFmp4, prepareVodTs, prepareVodFmp4, prepareDashFmp4, prepareVodRemux, prepareDashRemux, writeStreamTs, writeStreamFmp4 } from "./services/streamFileWriter";
+import {
+  cloneLiveVolumes,
+  createLiveVolume,
+  liveVolumeFilename,
+  liveVolumeForcedCut,
+  liveVolumeSealReason,
+  normalizeLiveVolumeSettings,
+  sealLiveVolumeTail,
+  trimLiveVolumes,
+  type LiveVolumeSettings,
+  type StoredLiveVolume,
+} from "./services/liveVolumes";
 import {
   buildExportFilename,
   verifyMergedBlob,
@@ -2116,6 +2128,7 @@ async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, form
     if (!task || task.status !== (engine === "hls" ? "completed" : "stopped") || liveStopping.has(taskId)) {
       return { ok: false, error: "请先完成下载或停止录制" };
     }
+    if (engine === "live" && (task as LiveRecordingTask).volumes?.length) return { ok: false, error: "已分卷任务请逐卷保存" };
     if (format !== "ts" && engine !== "hls") {
       return { ok: false, error: "当前仅支持 HLS fMP4 流式保存" };
     }
@@ -3276,6 +3289,8 @@ interface StartLiveMessage {
   sourceUrl: string;
   filenameStem?: string;
   variantUri: string | null;
+  /** 由 Worker 读取 chrome.storage 后下发（Offscreen 文档无 chrome.storage）。 */
+  volumeSettings?: LiveVolumeSettings;
 }
 
 /** 一条轨道（主视频轨或独立音轨）的录制运行期状态 */
@@ -3310,6 +3325,8 @@ interface LiveRuntime {
   audio?: LiveTrackRuntime;
   writes: Set<Promise<void>>;
   stopRequested?: boolean;
+  volumes?: StoredLiveVolume[];
+  volumeSettings?: LiveVolumeSettings;
 }
 
 type LiveStopResult = { ok: boolean; error?: string };
@@ -3405,6 +3422,8 @@ function liveTaskRecord(
     hasAudio: task.hasAudio,
     merge: task.merge,
     outputFormat: task.outputFormat,
+    volumes: runtime.volumes ? cloneLiveVolumes(runtime.volumes) : task.volumes,
+    volumeSettings: runtime.volumeSettings ?? task.volumeSettings,
     export: task.export,
     audioExport: task.audioExport,
     error: task.error,
@@ -3610,7 +3629,11 @@ async function runLiveTrack(
         await persistLiveSegment(runtime.taskId, track.mediaType, key, record.uri, result);
         track.segments += 1;
         track.bytes += result.bytes;
+        if (runtime.volumes && runtime.volumeSettings) {
+          appendLiveVolumeSegment(runtime, record, result.bytes);
+        }
       });
+      if (runtime.volumes) enqueueLiveVolumeSaves(runtime.taskId);
     } else {
       forgetSegment(track.index, record.identity);
       failed += 1;
@@ -3736,6 +3759,7 @@ async function refreshLive(
     refreshes: runtime.refreshes,
     retries: runtime.retries,
     stopReason: runtime.state.stopReason,
+    ...(runtime.volumes ? { volumes: cloneLiveVolumes(runtime.volumes) } : {}),
     error:
       video.failed + audioFailed > 0
         ? `${video.failed + audioFailed} 个分片下载失败，将在下一轮重试`
@@ -3745,11 +3769,16 @@ async function refreshLive(
   if (stopped) {
     const task = liveTasks.get(runtime.taskId)!;
     const next = { ...task, ...progress, updatedAt: Date.now() };
+    if (runtime.volumes) {
+      sealLiveVolumeTail(runtime.volumes);
+      next.volumes = cloneLiveVolumes(runtime.volumes);
+    }
     next.sourceFormat = liveTaskFromRecord(liveTaskRecord(runtime, task)).sourceFormat;
     await persistLiveTask(runtime, next);
     if (alive()) {
       liveTasks.set(runtime.taskId, next);
       broadcastLive(next);
+      enqueueLiveVolumeSaves(runtime.taskId);
     }
   } else {
     updateLive(runtime.taskId, progress);
@@ -3783,13 +3812,16 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
   } catch (error) {
     if (!alive()) return;
 
+    if (runtime.volumes) sealLiveVolumeTail(runtime.volumes);
     updateLive(runtime.taskId, {
       status: "failed",
       error: errorText(error),
+      ...(runtime.volumes ? { volumes: cloneLiveVolumes(runtime.volumes) } : {}),
     });
     await persistLiveTask(runtime).catch((persistError) => {
       console.warn("直播失败状态持久化失败：", persistError);
     });
+    enqueueLiveVolumeSaves(runtime.taskId);
   } finally {
     // 暂停时保留 runtime（含 B 索引），继续时直接复用；
     // 停止 / 失败才释放内存，状态已写入 IndexedDB。
@@ -3856,6 +3888,9 @@ async function startLiveTask(
       { type: "START", snapshot }
     );
 
+    const volumeSettings = normalizeLiveVolumeSettings(message.volumeSettings);
+    if (controller.signal.aborted || liveTasks.get(task.id) !== task) return;
+
     const runtime: LiveRuntime = {
       taskId: task.id,
       sourceUrl: message.sourceUrl,
@@ -3866,6 +3901,8 @@ async function startLiveTask(
       gen: 0,
       refreshes: 0,
       retries: 0,
+      volumeSettings,
+      ...(volumeSettings.enabled && !audio ? { volumes: [] } : {}),
       video: {
         label: "视频",
         playlistUrl,
@@ -3939,6 +3976,8 @@ async function startLiveTask(
       kind: state.kind,
       hasAudio: Boolean(audio),
       lastMediaSequence: playlist.mediaSequence,
+      volumeSettings,
+      ...(runtime.volumes ? { volumes: cloneLiveVolumes(runtime.volumes) } : {}),
     });
 
     try {
@@ -4065,6 +4104,9 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
       const runtime = liveRuntimes.get(taskId);
       // 旧元数据可能失败，但会被新的终态覆盖；分片以实际提交的数据为准。
       if (runtime) await Promise.allSettled(runtime.writes);
+      // 退出提交屏障：在途分卷自动保存先收敛，再裁剪封卷。
+      const volumeSaves = liveVolumeSaves.get(taskId);
+      if (volumeSaves) await volumeSaves;
       const stored = runtime ? undefined : await getLiveTask(taskId);
       const next: LiveRecordingTask = {
         ...task,
@@ -4133,6 +4175,12 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
       record.segments = next.segments = record.video.segments;
       record.audioSegments = next.audioSegments = record.audio?.segments ?? 0;
       record.bytes = next.bytes = record.video.bytes + (record.audio?.bytes ?? 0);
+      if (record.volumes) {
+        const videoSaved = new Map(segments.filter((s) => s.type === record.video.mediaType && s.blob)
+          .map((s) => [s.identityKey ?? String(s.index), s.size]));
+        record.volumes = trimLiveVolumes(record.volumes, record.video.index.records, videoSaved);
+        next.volumes = record.volumes;
+      }
 
       await putLiveTask(record);
       liveRuntimes.delete(taskId);
@@ -4141,6 +4189,7 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
       next.sourceFormat = liveTaskFromRecord(record).sourceFormat;
       liveTasks.set(taskId, next);
       broadcastLive(next);
+      enqueueLiveVolumeSaves(taskId);
       return { ok: true };
     } catch (error) {
       const message = `停止状态持久化失败，请重试停止：${errorText(error)}`;
@@ -4261,8 +4310,12 @@ function restoreLiveTasks(deferReconcileTaskId?: string): Promise<void> {
           if (!canRestore()) continue;
         }
 
+        await restoreLiveVolumeExports(record, snapshot, deferReconcileTaskId, canRestore);
+        if (!canRestore()) continue;
+
         liveTasks.set(record.taskId, snapshot);
         broadcastLive(snapshot);
+        enqueueLiveVolumeSaves(record.taskId);
         continue;
       }
 
@@ -4282,6 +4335,14 @@ function restoreLiveTasks(deferReconcileTaskId?: string): Promise<void> {
         phase: "paused",
       };
 
+      const snapshot: LiveRecordingTask = {
+        ...liveTaskFromRecord(record),
+        status: "paused",
+        kind: state.kind,
+      };
+      await restoreLiveVolumeExports(record, snapshot, deferReconcileTaskId, canRestore);
+      if (!canRestore()) continue;
+
       const runtime: LiveRuntime = {
         taskId: record.taskId,
         sourceUrl: record.sourceUrl,
@@ -4294,16 +4355,13 @@ function restoreLiveTasks(deferReconcileTaskId?: string): Promise<void> {
         retries: record.retries,
         video,
         ...(audio ? { audio } : {}),
-      };
-
-      const snapshot: LiveRecordingTask = {
-        ...liveTaskFromRecord(record),
-        status: "paused",
-        kind: state.kind,
+        ...(record.volumes ? { volumes: cloneLiveVolumes(snapshot.volumes ?? record.volumes) } : {}),
+        ...(record.volumeSettings ? { volumeSettings: record.volumeSettings } : {}),
       };
 
       liveTasks.set(record.taskId, snapshot);
       liveRuntimes.set(record.taskId, runtime);
+      enqueueLiveVolumeSaves(record.taskId);
       // 冷恢复不派发，也不覆盖磁盘或上报人为暂停；由 Background 按原状态准入。
       if (record.status === "paused") broadcastLive(snapshot);
     }
@@ -4330,6 +4388,259 @@ async function updateStoredLiveTask(
     ...patch,
     updatedAt: Date.now(),
   });
+}
+
+// ---------- 直播自动分卷（V0.5.0 阶段 3） ----------
+
+/** 分片落库成功后累计进末卷；强制切卷与阈值封卷都发生在分片边界。 */
+function appendLiveVolumeSegment(
+  runtime: LiveRuntime,
+  record: HlsLiveSegmentRecord,
+  bytes: number
+): void {
+  const volumes = runtime.volumes!;
+  const settings = runtime.volumeSettings!;
+  let tail: StoredLiveVolume | undefined = volumes[volumes.length - 1];
+  if (tail && !tail.sealReason) {
+    const lastKey = tail.segmentKeys[tail.segmentKeys.length - 1];
+    const previous = lastKey ? runtime.video.index.byKey.get(lastKey) : undefined;
+    const forced = liveVolumeForcedCut(previous, record);
+    if (forced) {
+      tail.sealReason = forced;
+      tail = undefined;
+    }
+  } else {
+    tail = undefined;
+  }
+  if (!tail) {
+    tail = createLiveVolume(volumes.length + 1, record.segment.map ? "init" : undefined);
+    volumes.push(tail);
+  }
+  tail.segmentKeys.push(identityKey(record.identity));
+  tail.bytes += bytes;
+  tail.duration += record.segment.duration;
+  if (record.segment.gap) tail.gaps += 1;
+  const reason = liveVolumeSealReason(tail, settings);
+  if (reason) tail.sealReason = reason;
+}
+
+/** 每任务一条分卷自动保存串行链：同一时刻至多一次派发，停止提交可整链等待。 */
+const liveVolumeSaves = new Map<string, Promise<void>>();
+
+function enqueueLiveVolumeSaves(taskId: string): void {
+  const previous = liveVolumeSaves.get(taskId) ?? Promise.resolve();
+  const run = previous.then(async () => {
+    const volumes = liveRuntimes.get(taskId)?.volumes ?? liveTasks.get(taskId)?.volumes;
+    if (!volumes) return;
+    for (const volume of cloneLiveVolumes(volumes)) {
+      if (!volume.sealReason || volume.export) continue;
+      await saveLiveVolume(taskId, volume.ordinal);
+    }
+  }).catch((error) => {
+    console.warn("直播分卷自动保存失败：", error);
+  }).finally(() => {
+    if (liveVolumeSaves.get(taskId) === run) liveVolumeSaves.delete(taskId);
+  });
+  liveVolumeSaves.set(taskId, run);
+}
+
+async function updateStoredLiveVolumeExport(
+  taskId: string,
+  ordinal: number,
+  state: HlsExportState
+): Promise<void> {
+  const stored = await getLiveTask(taskId);
+  if (!stored?.volumes?.some((item) => item.ordinal === ordinal)) {
+    throw new Error("直播分卷数据不存在，无法保存");
+  }
+  await putLiveTask({
+    ...stored,
+    volumes: stored.volumes.map((item) => item.ordinal === ordinal ? { ...item, export: state } : item),
+    updatedAt: Date.now(),
+  });
+}
+
+/** 逐卷导出状态落库：录制中走 runtime 全量写（与分片写入串行），终态走 RMW。 */
+async function setLiveVolumeExportState(
+  taskId: string,
+  ordinal: number,
+  state: HlsExportState,
+  publishOnWriteFailure = false
+): Promise<void> {
+  const patchVolumes = (volumes: StoredLiveVolume[]) =>
+    volumes.map((volume) => volume.ordinal === ordinal ? { ...volume, export: state } : volume);
+  const runtime = liveRuntimes.get(taskId);
+  try {
+    if (runtime?.volumes) {
+      runtime.volumes = patchVolumes(runtime.volumes);
+      const task = liveTasks.get(taskId);
+      if (!task) throw new Error("直播任务数据不存在，无法保存");
+      const record = liveTaskRecord(runtime, task);
+      await trackLiveWrite(runtime, () => putLiveTask(record));
+      updateLive(taskId, { volumes: cloneLiveVolumes(runtime.volumes) });
+    } else {
+      await updateStoredLiveVolumeExport(taskId, ordinal, state);
+      const volumes = liveTasks.get(taskId)?.volumes;
+      if (volumes) updateLive(taskId, { volumes: patchVolumes(volumes) });
+    }
+  } catch (error) {
+    if (publishOnWriteFailure) {
+      const volumes = runtime?.volumes ?? liveTasks.get(taskId)?.volumes;
+      if (volumes) updateLive(taskId, { volumes: patchVolumes(volumes) });
+    }
+    throw error;
+  }
+}
+
+/** 单卷流式保存：与任务级「保存原格式」同一套 intent → dispatch → journal 边界。 */
+async function saveLiveVolumeCore(
+  taskId: string,
+  ordinal: number
+): Promise<{ ok: boolean; error?: string }> {
+  const task = liveTasks.get(taskId);
+  if (!task) return { ok: false, error: "任务不存在" };
+  if (liveStopping.has(taskId)) return { ok: false, error: "录制正在停止，请稍候" };
+  const runtime = liveRuntimes.get(taskId);
+  const volume = (runtime?.volumes ?? task.volumes)?.find((item) => item.ordinal === ordinal);
+  if (!volume) return { ok: false, error: "分卷不存在" };
+  if (!volume.sealReason) return { ok: false, error: "分卷尚未封卷，无法保存" };
+  if (volume.export && volume.export.status !== "failed") {
+    return { ok: false, error: "分卷已有保存记录，请先确认保存结果" };
+  }
+  const persist = (state: HlsExportState) => setLiveVolumeExportState(taskId, ordinal, state);
+  const currentVolume = () =>
+    (liveRuntimes.get(taskId)?.volumes ?? liveTasks.get(taskId)?.volumes)?.find((item) => item.ordinal === ordinal);
+  const record = runtime ? liveTaskRecord(runtime, task) : await getLiveTask(taskId);
+  if (!record) return { ok: false, error: "任务数据不存在" };
+  if (volume.export?.streamStage) {
+    await clearStreamStage(volume.export, persist);
+    if (currentVolume()?.export?.streamStage) return { ok: false, error: "上次流式暂存无法清理" };
+  }
+
+  const format = volume.initIndex ? "fmp4" : "ts";
+  const attempt: TsExportAttempt = { id: crypto.randomUUID(), engine: "live", mode: "stream", controller: new AbortController(), cancellable: true };
+  const signal = attempt.controller.signal;
+  const stage = `${attempt.id}.${format === "ts" ? "ts" : "mp4"}`;
+  const mime = format === "ts" ? "video/mp2t" : "video/mp4";
+  const integrity = format === "ts" ? STREAM_INTEGRITY : STREAM_FMP4_INTEGRITY;
+  tsExportAttempts.set(taskId, attempt);
+  publishTsExportAttempt(taskId, "live", attempt);
+  let journal: HlsExportState | undefined;
+  let dispatched = false;
+  try {
+    const tsSource = format === "ts" ? await prepareLiveVolumeTs(record, volume) : undefined;
+    const fmp4Source = format === "fmp4" ? await prepareLiveVolumeFmp4(record, volume) : undefined;
+    const root = await streamStageRoot();
+    signal.throwIfAborted();
+    const staging: HlsExportState = {
+      status: "saving", streamStage: stage, updatedAt: Date.now(),
+      ...(volume.export?.failureStage ? { failureStage: volume.export.failureStage } : {}),
+    };
+    await persist(staging);
+    journal = staging;
+    const file = fmp4Source
+      ? await writeStreamFmp4(root, stage, fmp4Source, signal)
+      : await writeStreamTs(root, stage, tsSource!, signal);
+    signal.throwIfAborted();
+    // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定容器 MIME，不读取媒体字节。
+    const url = URL.createObjectURL(file.slice(0, file.size, mime));
+    streamUrls.set(stage, url);
+    const filename = liveVolumeFilename(
+      buildExportFilename(task.sourceUrl, format, "live", "video", task.filenameStem), ordinal);
+    const startedAt = Date.now();
+    const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
+    await persist(intent);
+    journal = intent;
+    closeTsExportCancellation(taskId, attempt);
+    signal.throwIfAborted();
+    dispatched = true;
+    const response = (await chrome.runtime.sendMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
+    const outcome = resolveSaveOutcome(response);
+    journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity } : {}), updatedAt: Date.now() };
+    await persist(journal);
+    await clearStreamStage(journal, persist);
+    return outcome.status === "saved" ? { ok: true } : { ok: false, error: outcome.error };
+  } catch (error) {
+    const message = signal.aborted ? "已取消流式保存，源分片已保留" : (error as Error)?.name === "QuotaExceededError"
+      ? "流式暂存空间不足，源分片已保留" : errorText(error);
+    if (journal) {
+      const next: HlsExportState = dispatched
+        ? { ...journal, status: "unknown", error: "原生保存结果待确认", updatedAt: Date.now() }
+        : { status: "failed", streamStage: stage, failureStage: volume.export?.failureStage, error: message, updatedAt: Date.now() };
+      try {
+        await persist(next);
+        await clearStreamStage(next, persist);
+      } catch (writeError) {
+        const volumes = liveRuntimes.get(taskId)?.volumes ?? liveTasks.get(taskId)?.volumes;
+        if (volumes) updateLive(taskId, {
+          volumes: volumes.map((item) => item.ordinal === ordinal
+            ? { ...item, export: { ...journal!, status: "unknown" as const, error: dispatched ? "原生保存结果待确认" : "暂存状态待确认" } }
+            : item),
+        });
+        console.warn("分卷流式保存暂存状态持久化失败：", writeError);
+      }
+    } else if (!signal.aborted) {
+      // 来源校验 / 暂存创建失败也要留下可重试的失败回执。
+      await persist({ status: "failed", error: message, updatedAt: Date.now() }).catch(() => {});
+    }
+    return signal.aborted ? { ok: true } : { ok: false, error: dispatched ? "原生保存结果待确认" : message };
+  } finally {
+    tsExportAttempts.delete(taskId);
+    publishTsExportAttempt(taskId, "live");
+  }
+}
+
+/** 自动保存与手动重试共用入口：与合并 / 删除等任务级操作互斥。 */
+async function saveLiveVolume(taskId: string, ordinal: number): Promise<{ ok: boolean; error?: string }> {
+  return defaultTaskIoLock.run(taskId, "merge-export", () => saveLiveVolumeCore(taskId, ordinal));
+}
+
+async function confirmLiveVolumeExport(taskId: string, ordinal: number): Promise<{ ok: boolean; error?: string }> {
+  return defaultTaskIoLock.run(taskId, "merge-export", async () => {
+    const volumes = liveRuntimes.get(taskId)?.volumes ?? liveTasks.get(taskId)?.volumes;
+    const volume = volumes?.find((item) => item.ordinal === ordinal);
+    if (!volume) return { ok: false, error: "分卷不存在" };
+    const persist = (state: HlsExportState) => setLiveVolumeExportState(taskId, ordinal, state);
+    if (volume.export?.streamStage) {
+      await restoreStreamStage(taskId, volume.export, persist);
+    } else {
+      await confirmExportTrack(taskId, volume.export, persist);
+    }
+    return { ok: true };
+  });
+}
+
+/** 恢复时逐卷对账未确认的保存结果；persist 只改对应卷的 export。 */
+async function restoreLiveVolumeExports(
+  record: StoredLiveTask,
+  snapshot: LiveRecordingTask,
+  deferReconcileTaskId: string | undefined,
+  canRestore: () => boolean
+): Promise<void> {
+  if (!snapshot.volumes?.length || record.taskId === deferReconcileTaskId) return;
+  for (const volume of snapshot.volumes) {
+    const state = volume.export;
+    if (!state) continue;
+    if (state.streamStage) {
+      await restoreStreamStage(record.taskId, state, async (next) => {
+        await updateStoredLiveVolumeExport(record.taskId, volume.ordinal, next);
+        volume.export = next;
+        snapshot.updatedAt = Date.now();
+      }).catch((error) => console.warn("直播分卷流式恢复失败：", error));
+    } else if (state.status === "unknown") {
+      const next = await reconcileExportState(state, record.taskId) ?? state;
+      if (next !== state) {
+        try {
+          await updateStoredLiveVolumeExport(record.taskId, volume.ordinal, next);
+          volume.export = next;
+          snapshot.updatedAt = Date.now();
+        } catch (error) {
+          console.warn("直播分卷保存对账结果持久化失败：", error);
+        }
+      }
+    }
+    if (!canRestore()) return;
+  }
 }
 
 async function setLiveMergeState(taskId: string, state: HlsMergeState): Promise<void> {
@@ -4424,6 +4735,7 @@ async function mergeLiveTask(
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = liveTasks.get(taskId);
     if (!task || task.status !== "stopped") return { ok: false, error: "请先停止录制再保存" };
+    if (task.volumes?.length) return { ok: false, error: "已分卷任务请逐卷保存" };
     if (task.export?.streamStage) {
       await clearStreamStage(task.export, (state) => setLiveExportState(taskId, "video", state));
       if ((await getLiveTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
@@ -4561,6 +4873,7 @@ async function exportLiveTask(
 ): Promise<{ ok: boolean; error?: string }> {
   return defaultTaskIoLock.run(taskId, "merge-export", async () => {
     const task = liveTasks.get(taskId);
+    if (task?.volumes?.length) return { ok: false, error: "已分卷任务请逐卷保存" };
     if (task?.export?.streamStage) {
       await clearStreamStage(task.export, (state) => setLiveExportState(taskId, "video", state));
       if ((await getLiveTask(taskId))?.export?.streamStage) return { ok: false, error: "请先确认流式保存结果或等待暂存清理" };
@@ -5166,6 +5479,15 @@ chrome.runtime.onMessage.addListener(
         ? cancelTsExport(taskId, attemptId, engine)
         : { ok: false, error: "无效的转封装取消请求" });
       return false;
+    }
+
+    if (message?.type === "OFFSCREEN_RETRY_LIVE_VOLUME_SAVE" || message?.type === "OFFSCREEN_CONFIRM_LIVE_VOLUME_EXPORT") {
+      const taskId = String(message.taskId);
+      const ordinal = Number(message.volumeOrdinal);
+      if (!Number.isSafeInteger(ordinal) || ordinal < 1) { sendResponse({ ok: false, error: "无效的分卷序号" }); return false; }
+      const retry = message.type === "OFFSCREEN_RETRY_LIVE_VOLUME_SAVE";
+      return runAfterRestore(sendResponse, () => restoreLiveTasks(taskId), "直播任务恢复失败",
+        () => retry ? saveLiveVolume(taskId, ordinal) : confirmLiveVolumeExport(taskId, ordinal));
     }
 
     if (message?.type === "OFFSCREEN_SYNC_TASKS") {
