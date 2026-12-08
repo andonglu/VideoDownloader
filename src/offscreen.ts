@@ -2060,8 +2060,9 @@ const STREAM_FMP4_INTEGRITY = "MP4 ftyp/styp/moof 容器校验通过";
 const streamUrls = new Map<string, string>();
 
 async function streamStageRoot(): Promise<FileSystemDirectoryHandle> {
-  if (typeof navigator.storage?.getDirectory !== "function") throw new Error("当前浏览器不支持流式文件暂存");
-  return (await navigator.storage.getDirectory()).getDirectoryHandle("stream-ts", { create: true });
+  const storage = globalThis.navigator?.storage;
+  if (typeof storage?.getDirectory !== "function") throw new Error("当前浏览器不支持流式文件暂存");
+  return (await storage.getDirectory()).getDirectoryHandle("stream-ts", { create: true });
 }
 
 /** 只有持久化终态可以释放 URL 与暂存文件。 */
@@ -2115,7 +2116,7 @@ async function restoreStreamStage<T extends ReconcilableExportState & { streamSt
 async function hlsStreamFormat(taskId: string, task: HlsDownloadTask | undefined): Promise<"fmp4" | "remux" | undefined> {
   if (!task || task.sourceFormat !== "fmp4" || (task.outputFormat ?? "original") !== "original") return undefined;
   if (!task.audio) return "fmp4";
-  if (typeof navigator.storage?.getDirectory !== "function") return undefined;
+  if (typeof globalThis.navigator?.storage?.getDirectory !== "function") return undefined;
   const record = await getTask(taskId);
   return record?.audio?.format === "fmp4" ? "remux" : undefined;
 }
@@ -3208,7 +3209,7 @@ async function streamDashFmp4Core(taskId: string): Promise<{ ok: boolean; error?
   }
 
   // 极老浏览器缺少 OPFS 时退回原有内存合并，避免直接无法导出。
-  if (typeof navigator.storage?.getDirectory !== "function") {
+  if (typeof globalThis.navigator?.storage?.getDirectory !== "function") {
     const merged = await mergeDashTaskCore(taskId);
     return merged.ok ? exportDashTaskCore(taskId, false) : merged;
   }

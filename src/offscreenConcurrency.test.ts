@@ -143,6 +143,7 @@ vi.mock("./services/taskIoLock", async (importOriginal) => {
 import "./offscreen";
 import * as hlsStorage from "./services/hlsStorage";
 import * as tsTransmux from "./services/tsTransmux";
+import { defaultTaskIoLock } from "./services/taskIoLock";
 import { remuxFmp4 } from "./services/mp4Remux";
 import {
   closeHlsStorage,
@@ -1239,7 +1240,8 @@ describe("Offscreen 直播停止提交屏障", () => {
       String(url).endsWith(".m3u8") ? new Response(longPlaylist) : new Response(tsBytes(188))
     );
     const files = new Map<string, Blob>();
-    vi.stubGlobal("navigator", { storage: { getDirectory: async () => ({
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { storage: { getDirectory: async () => ({
       getDirectoryHandle: async () => ({
         getFileHandle: async (name: string) => {
           let chunks: ArrayBuffer[] = [];
@@ -1254,7 +1256,7 @@ describe("Offscreen 直播停止提交屏障", () => {
         },
         removeEntry: async (name: string) => { files.delete(name); },
       }),
-    }) } });
+    }) } } });
     try {
       expect(await startLive(taskId, { maxDurationMin: 1 })).toEqual({ ok: true });
       // 已封卷在录制中自动保存，无需用户操作。
@@ -1263,7 +1265,8 @@ describe("Offscreen 直播停止提交屏障", () => {
       expect(await send({ type: "OFFSCREEN_RETRY_LIVE_VOLUME_SAVE", taskId, volumeOrdinal: 0 }))
         .toMatchObject({ ok: false });
       expect(await stopLive(taskId)).toEqual({ ok: true });
-      await waitUntil(() => lastLive(taskId)?.volumes?.[1]?.export?.status === "saved");
+      await waitUntil(() => lastLive(taskId)?.volumes?.[1]?.export?.status === "saved" && !defaultTaskIoLock.isHeld(taskId));
+      expect(files.size).toBe(0);
       expect(await send({ type: "OFFSCREEN_MERGE_LIVE_TASK", taskId, outputFormat: "original" }))
         .toEqual({ ok: false, error: "已分卷任务请逐卷保存" });
       const record = await getLiveTask(taskId);
@@ -1274,8 +1277,13 @@ describe("Offscreen 直播停止提交屏障", () => {
       expect(record?.export).toBeUndefined();
       expect(env.sent.filter((message) => message.type === "EXPORT_MERGED_BLOB")).toHaveLength(2);
     } finally {
-      vi.unstubAllGlobals();
-      await stopLive(taskId);
+      try {
+        await stopLive(taskId);
+        await waitUntil(() => !defaultTaskIoLock.isHeld(taskId));
+      } finally {
+        if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
+        else Reflect.deleteProperty(globalThis, "navigator");
+      }
     }
   }, 10_000);
 
