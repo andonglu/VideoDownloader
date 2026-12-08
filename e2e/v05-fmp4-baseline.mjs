@@ -3,9 +3,9 @@
  * V0.5.0 阶段 0：fMP4 内存路径量测基线（真实浏览器，单 run 单档位）。
  *
  * 用法：
- *   node e2e/v05-fmp4-baseline.mjs --case hls-single|dash-single|dash-dual --mib N
+ *   node e2e/v05-fmp4-baseline.mjs --case hls-single|dash-single|dash-dual|hls-dual --mib N
  *   E2E_CHANNEL=chrome|msedge（必填）；FFMPEG/FFPROBE 或 PATH 提供 FFmpeg 9.x。
- *   单轨档位 100/512/2048 MiB；双轨 100/512/1024 MiB。
+ *   单轨档位 100/512/2048 MiB；DASH 双轨 100/512/1024/2048 MiB；HLS 双轨 100/512/1024 MiB。
  *   夹具先由 e2e/v05-fmp4-fixtures.mjs 生成。
  *
  * 记录：Offscreen Heap/Backing 峰值、进程树 WorkingSet/Private 峰值（分开）、
@@ -23,6 +23,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
 
 import {
   startStaticServer,
@@ -36,7 +37,7 @@ const ROOT = path.resolve(".");
 const DIST = process.env.VD_RC_DIST || path.join(ROOT, "dist");
 assert.ok(fs.existsSync(path.join(DIST, "manifest.json")), `缺少 dist：${DIST}`);
 const distVersion = JSON.parse(fs.readFileSync(path.join(DIST, "manifest.json"), "utf8")).version;
-assert.equal(distVersion, "0.4.0", "阶段 0 期间版本必须保持 0.4.0");
+assert.ok(distVersion.startsWith("0.4."), `阶段 0 基线量测期间版本必须保持 0.4.x，实际 ${distVersion}`);
 
 const selected = (process.env.E2E_CHANNEL || "").toLowerCase();
 assert.ok(["chrome", "msedge", "edge"].includes(selected), "阶段 0 量测必须 E2E_CHANNEL=chrome 或 msedge");
@@ -48,8 +49,9 @@ function argValue(name) {
 }
 const caseId = argValue("--case");
 const mib = Number(argValue("--mib"));
-assert.ok(["hls-single", "dash-single", "dash-dual"].includes(caseId), "--case 须为 hls-single/dash-single/dash-dual");
-assert.ok((caseId === "dash-dual" ? [100, 512, 1024] : [100, 512, 2048]).includes(mib), "--mib 档位不合法");
+assert.ok(["hls-single", "dash-single", "dash-dual", "hls-dual"].includes(caseId), "--case 须为 hls-single/dash-single/dash-dual/hls-dual");
+const dualTiers = caseId === "hls-dual" ? [100, 512, 1024] : [100, 512, 1024, 2048];
+assert.ok((caseId.endsWith("-dual") ? dualTiers : [100, 512, 2048]).includes(mib), "--mib 档位不合法");
 
 const DATA_ROOT = process.env.VD_FMP4_BASELINE_ROOT || path.join(ROOT, ".git", "v05-fmp4-baseline");
 const FIX = path.join(DATA_ROOT, "fixture");
@@ -96,9 +98,9 @@ function sha256File(file) {
   return hash.digest("hex");
 }
 
-function probe(file) {
+function probe(file, countFrames = true) {
   return JSON.parse(execFileSync(FFPROBE, [
-    "-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", file,
+    "-v", "error", ...(countFrames ? ["-count_frames"] : []), "-show_streams", "-show_format", "-of", "json", file,
   ], { encoding: "utf8", maxBuffer: 64 * MiB, timeout: 900000 }));
 }
 
@@ -515,7 +517,7 @@ try {
   const outputFile = record.filename;
   const outputBytes = fs.statSync(outputFile).size;
   assert.equal(record.totalBytes, outputBytes);
-  if (caseId !== "dash-dual") assert.equal(outputBytes, tier.bytes, "单轨输出字节应等于 init+分片拼接");
+  if (!caseId.endsWith("-dual")) assert.equal(outputBytes, tier.bytes, "单轨输出字节应等于 init+分片拼接");
   report.output = {
     filename: path.basename(outputFile), bytes: outputBytes,
     sha256: sha256File(outputFile), nativeId: record.id,
@@ -533,7 +535,7 @@ try {
     duration: Number(outputProbe.format.duration),
   };
   assert.equal(verification.videoFrames, tier.segments * 250, "视频帧数应精确等于 分片数×250");
-  if (caseId === "dash-dual") {
+  if (caseId.endsWith("-dual")) {
     assert.equal(audio?.codec_name, "aac");
     const ref = tier.reference;
     verification.audioFrames = Number(audio.nb_read_frames);
@@ -541,8 +543,38 @@ try {
     verification.reference = ref;
     assert.equal(verification.videoFrames, ref.videoFrames, "双轨视频帧数与参考不一致");
     assert.equal(verification.audioFrames, ref.audioFrames, "双轨音频帧数与参考不一致");
-    assert.ok(Math.abs(verification.duration - ref.duration) < 0.1, "双轨时长与参考偏差超 100ms");
-    assert.ok(Math.abs(verification.startOffset - ref.startOffset) < 0.08, "双轨音画起点与参考偏差超 80ms");
+    // 时长与音画起点以真正的源 fMP4 轨为参考：TS 参考是 ffmpeg 重封装产物，
+    // 音轨时长由 TS 估算会截断，且已把源 elst 的合成偏移归零，只用于帧数对账。
+    const dash = caseId === "dash-dual";
+    const srcDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-v05-src-"));
+    try {
+      const sourceTracks = {};
+      for (const [kind, track] of [["video", 0], ["audio", 1]]) {
+        const dir = dash ? "dash" : (track === 0 ? "hls" : path.join("hls", "audio"));
+        const names = [dash ? `init-${track}.m4s` : "init.mp4",
+          ...Array.from({ length: tier.segments }, (_, i) => (dash
+            ? `seg-${track}-${String(i + 1).padStart(5, "0")}.m4s`
+            : `seg-${String(i).padStart(5, "0")}.m4s`))];
+        const file = path.join(srcDir, `${kind}.mp4`);
+        const out = fs.openSync(file, "w");
+        try {
+          for (const name of names) fs.appendFileSync(out, fs.readFileSync(path.join(FIX, dir, name)));
+        } finally { fs.closeSync(out); }
+        const stream = probe(file, false).streams[0];
+        sourceTracks[kind] = { duration: Number(stream.duration), startTime: Number(stream.start_time) };
+      }
+      const tolerance = durationTolerance(tier.segments);
+      verification.sourceTracks = sourceTracks;
+      verification.trackDurations = { video: Number(video.duration), audio: Number(audio.duration) };
+      for (const [kind, stream] of [["video", video], ["audio", audio]]) {
+        assert.ok(Math.abs(Number(stream.duration) - sourceTracks[kind].duration) <= tolerance,
+          `${kind} 轨时长与源偏差超容差（${stream.duration} vs ${sourceTracks[kind].duration}）`);
+      }
+      const sourceOffset = sourceTracks.audio.startTime - sourceTracks.video.startTime;
+      assert.ok(Math.abs(verification.startOffset - sourceOffset) < 0.08, "双轨音画起点与源偏差超 80ms");
+    } finally {
+      fs.rmSync(srcDir, { recursive: true, force: true });
+    }
     fullDecode(outputFile, ["-map", "0:v:0", "-map", "0:a:0"]);
   } else {
     assert.equal(outputProbe.streams.length, 1, "单轨输出应只有视频轨");

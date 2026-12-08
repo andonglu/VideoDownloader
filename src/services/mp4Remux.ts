@@ -252,33 +252,25 @@ function renumberedSidx(
   return copy;
 }
 
+/** 重组后的 moov 与「音轨原 track_ID → 新 track_ID」映射 */
+export interface RemuxMoov {
+  moov: Uint8Array;
+  idMap: Map<number, number>;
+}
+
 /**
- * 把视频与音轨两个 fMP4 流复用为单个 MP4。
+ * 由两轨 moov 的子 box 重建合并后的 moov：
+ * 音轨 trak 紧随视频 trak、track_ID 顺延，两轨 trex 合并进 mvex，
+ * 音轨 edts/elst 的 segment_duration 按 movie timescale 换算。
  *
- * 入参都是「初始化段 + 媒体分片」按序拼接后的字节：
- * 视频初始化段的 ftyp/moov 作为基底，音轨 trak 与 trex 重编号后并入，
- * 音轨分片同步改写 track_ID。
- *
- * 缺少 ftyp / moov / trak 等关键 box 时抛错，避免产出结构不完整的文件。
+ * 全量路径 `remuxFmp4` 与流式路径 `planRemuxHead` 共用，保证两条路径的头部逐字节一致。
  */
-export function remuxFmp4(
+function rebuildMoov(
   video: Uint8Array,
-  audio: Uint8Array
-): Uint8Array<ArrayBuffer> {
-  const videoBoxes = parseBoxes(video);
-  const audioBoxes = parseBoxes(audio);
-
-  const ftyp = videoBoxes.find((box) => box.type === "ftyp");
-  const videoMoov = videoBoxes.find((box) => box.type === "moov");
-  const audioMoov = audioBoxes.find((box) => box.type === "moov");
-
-  if (!ftyp || !videoMoov || !audioMoov) {
-    throw new Error("fMP4 复用失败：缺少 ftyp 或 moov");
-  }
-
-  const videoKids = childBoxes(video, videoMoov);
-  const audioKids = childBoxes(audio, audioMoov);
-
+  videoKids: Mp4Box[],
+  audio: Uint8Array,
+  audioKids: Mp4Box[]
+): RemuxMoov {
   const videoTraks = videoKids.filter((box) => box.type === "trak");
   const audioTraks = audioKids.filter((box) => box.type === "trak");
 
@@ -364,10 +356,41 @@ export function remuxFmp4(
 
   if (!sawMvex) moovKids.push(mvex);
 
-  const parts: Uint8Array[] = [
-    sliceBox(video, ftyp),
-    makeBox("moov", concatBytes(moovKids)),
-  ];
+  return { moov: makeBox("moov", concatBytes(moovKids)), idMap };
+}
+
+/**
+ * 把视频与音轨两个 fMP4 流复用为单个 MP4。
+ *
+ * 入参都是「初始化段 + 媒体分片」按序拼接后的字节：
+ * 视频初始化段的 ftyp/moov 作为基底，音轨 trak 与 trex 重编号后并入，
+ * 音轨分片同步改写 track_ID。
+ *
+ * 缺少 ftyp / moov / trak 等关键 box 时抛错，避免产出结构不完整的文件。
+ */
+export function remuxFmp4(
+  video: Uint8Array,
+  audio: Uint8Array
+): Uint8Array<ArrayBuffer> {
+  const videoBoxes = parseBoxes(video);
+  const audioBoxes = parseBoxes(audio);
+
+  const ftyp = videoBoxes.find((box) => box.type === "ftyp");
+  const videoMoov = videoBoxes.find((box) => box.type === "moov");
+  const audioMoov = audioBoxes.find((box) => box.type === "moov");
+
+  if (!ftyp || !videoMoov || !audioMoov) {
+    throw new Error("fMP4 复用失败：缺少 ftyp 或 moov");
+  }
+
+  const { moov, idMap } = rebuildMoov(
+    video,
+    childBoxes(video, videoMoov),
+    audio,
+    childBoxes(audio, audioMoov)
+  );
+
+  const parts: Uint8Array[] = [sliceBox(video, ftyp), moov];
 
   // 视频分片原样保留
   for (const box of videoBoxes) {
@@ -390,4 +413,109 @@ export function remuxFmp4(
   }
 
   return concatBytes(parts);
+}
+
+/** 流式复用的文件头：ftyp + 重组 moov（+ 视频初始化段内其余 box）与音轨 track_ID 映射 */
+export interface RemuxHead {
+  bytes: Uint8Array;
+  idMap: Map<number, number>;
+}
+
+/**
+ * 由两轨初始化段构建流式复用的文件头（V0.5 阶段 2）。
+ *
+ * 与 `remuxFmp4` 的头部逐字节一致：视频 ftyp 原样、moov 重组、视频初始化段内
+ * 其余 box（如 free）按原顺序跟在 moov 之后；音轨初始化段只取 moov。
+ * 初始化段很小，允许整段读入内存。
+ */
+export function planRemuxHead(
+  videoInit: Uint8Array,
+  audioInit: Uint8Array
+): RemuxHead {
+  const videoBoxes = parseBoxes(videoInit);
+  const audioBoxes = parseBoxes(audioInit);
+
+  const ftyp = videoBoxes.find((box) => box.type === "ftyp");
+  const videoMoov = videoBoxes.find((box) => box.type === "moov");
+  const audioMoov = audioBoxes.find((box) => box.type === "moov");
+
+  if (!ftyp || !videoMoov || !audioMoov) {
+    throw new Error("fMP4 复用失败：缺少 ftyp 或 moov");
+  }
+
+  const { moov, idMap } = rebuildMoov(
+    videoInit,
+    childBoxes(videoInit, videoMoov),
+    audioInit,
+    childBoxes(audioInit, audioMoov)
+  );
+
+  const parts: Uint8Array[] = [sliceBox(videoInit, ftyp), moov];
+
+  for (const box of videoBoxes) {
+    if (box.type === "ftyp" || box.type === "moov") continue;
+
+    parts.push(sliceBox(videoInit, box));
+  }
+
+  return { bytes: concatBytes(parts), idMap };
+}
+
+/**
+ * 解析单个媒体分片的顶层 box。
+ *
+ * 分片必须是完整的 box 序列：没有 box、或最后一个 box 之后还有残留字节
+ * （截断或非 box 数据）即抛错，避免把残缺分片写进产物。
+ */
+function segmentBoxes(segment: Uint8Array, label: string): Mp4Box[] {
+  const boxes = parseBoxes(segment);
+  const last = boxes[boxes.length - 1];
+
+  if (!last || last.start + last.size !== segment.length) {
+    throw new Error(`fMP4 复用失败：${label}不是完整的 box 序列`);
+  }
+
+  return boxes;
+}
+
+/**
+ * 视频媒体分片按顶层 box 原样切分（跳过 ftyp/moov，与全量路径一致）。
+ *
+ * 返回分片内的视图而不拷贝；一次只需驻留单个分片。
+ */
+export function splitVideoSegment(segment: Uint8Array): Uint8Array[] {
+  const parts: Uint8Array[] = [];
+
+  for (const box of segmentBoxes(segment, "视频分片")) {
+    if (box.type === "ftyp" || box.type === "moov") continue;
+
+    parts.push(segment.subarray(box.start, box.start + box.size));
+  }
+
+  return parts;
+}
+
+/**
+ * 音频媒体分片改写后切分：moof/tfhd 的 track_ID 与 sidx reference_ID 按映射
+ * 改写（拷贝这两个小 box），mdat 等其余 box 原样视图；跳过 ftyp/moov。
+ */
+export function rewriteAudioSegment(
+  segment: Uint8Array,
+  idMap: Map<number, number>
+): Uint8Array[] {
+  const parts: Uint8Array[] = [];
+
+  for (const box of segmentBoxes(segment, "音频分片")) {
+    if (box.type === "ftyp" || box.type === "moov") continue;
+
+    if (box.type === "moof") {
+      parts.push(renumberedMoof(segment, box, idMap));
+    } else if (box.type === "sidx") {
+      parts.push(renumberedSidx(segment, box, idMap));
+    } else {
+      parts.push(segment.subarray(box.start, box.start + box.size));
+    }
+  }
+
+  return parts;
 }

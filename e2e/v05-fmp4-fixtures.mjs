@@ -6,7 +6,8 @@
  * 「真实分片最大前缀 ≤ 目标 MiB」裁剪出各容量档位（不做 null 填充）：
  *   - HLS fMP4 单轨（EXT-X-MAP）：100 / 512 / 2048 / 5120 MiB
  *   - DASH 单轨（仅视频 AdaptationSet）：100 / 512 / 2048 MiB
- *   - DASH 双轨（视频 + 音频，走 remux）：100 / 512 / 1024 MiB
+ *   - DASH 双轨（视频 + 音频，走 remux）：100 / 512 / 1024 / 2048 MiB
+ *   - HLS 双轨（视频单轨清单 + EXT-X-MEDIA fMP4 音轨，阶段 2）：100 / 512 / 1024 MiB
  *
  * 素材池：lavfi testsrc2 1920x1080@25 + sine 48kHz，编码 60s master.ts
  * （20Mbps CBR 风格，GOP 50），concat demuxer 无损重复 38 次得 2280s pool.ts
@@ -18,10 +19,16 @@
  * 因此单轨档位可独立预测输出 SHA-256；双轨 remux 产物 ≠ 源字节，
  * 生成 ref/dual-*.ts（pool.ts 前缀 -c copy）作为 FFmpeg 对照参考。
  *
+ * 阶段 2 追加（--extend，不重建已有素材）：
+ *   - ref/remux-expected-*.json：用 esbuild 打包旧全量 remuxFmp4 独立算出
+ *     双轨档位的产物字节与 SHA-256，供真实浏览器导出逐字节对账；
+ *   - hls/audio/*：音频单轨 fMP4 清单池；hls/dual-*.m3u8：双轨主清单。
+ *
  * 用法：
  *   node e2e/v05-fmp4-fixtures.mjs           # 幂等：已存在且完整则跳过
  *   node e2e/v05-fmp4-fixtures.mjs --force   # 强制重建
  *   node e2e/v05-fmp4-fixtures.mjs --check   # 只校验文件存在与大小
+ *   node e2e/v05-fmp4-fixtures.mjs --extend  # 在已有素材上追加缺失档位/参考
  * 数据根：VD_FMP4_BASELINE_ROOT 或 <repo>/.git/v05-fmp4-baseline（不进 git）。
  * FFmpeg/ffprobe 通过 FFMPEG/FFPROBE 环境变量或 PATH 提供。
  */
@@ -37,6 +44,7 @@ const DATA_ROOT = process.env.VD_FMP4_BASELINE_ROOT || path.join(ROOT, ".git", "
 const FIX = path.join(DATA_ROOT, "fixture");
 const FORCE = process.argv.includes("--force");
 const CHECK = process.argv.includes("--check");
+const EXTEND = process.argv.includes("--extend");
 const FFMPEG = process.env.FFMPEG || "ffmpeg";
 const FFPROBE = process.env.FFPROBE || "ffprobe";
 
@@ -47,7 +55,8 @@ const REPEAT = 38;
 const POOL_SEC = MASTER_SEC * REPEAT;
 const HLS_SINGLE_TIERS = [100, 512, 2048, 5120];
 const DASH_SINGLE_TIERS = [100, 512, 2048];
-const DUAL_TIERS = [100, 512, 1024];
+const DUAL_TIERS = [100, 512, 1024, 2048];
+const HLS_DUAL_TIERS = [100, 512, 1024];
 const MiB = 1048576;
 
 const VENC = [
@@ -160,8 +169,8 @@ fs.mkdirSync(FIX, { recursive: true });
 
 const MANIFEST = path.join(FIX, "manifest.json");
 
-// ---------- 幂等 / --check ----------
-if (fs.existsSync(MANIFEST) && !FORCE) {
+// ---------- 幂等 / --check / --extend ----------
+if (fs.existsSync(MANIFEST) && !FORCE && !EXTEND) {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST, "utf8"));
   const missing = [];
   for (const entry of manifest.files) {
@@ -180,12 +189,16 @@ if (CHECK) {
   console.error("缺少 manifest.json，请先生成夹具。");
   process.exit(2);
 }
+// --extend：沿用已有素材与校验结果，只补缺失的档位 / 参考 / 预期产物
+const previous = EXTEND && fs.existsSync(MANIFEST) ? JSON.parse(fs.readFileSync(MANIFEST, "utf8")) : null;
+const have = (file) => EXTEND && fs.existsSync(file);
 
 const ffmpegVersion = run(FFMPEG, ["-version"]).split("\n")[0].trim();
 console.log(ffmpegVersion);
 
 // ---------- 1. master.ts（60s 真实编码） ----------
 const masterFile = path.join(FIX, "master.ts");
+if (!have(masterFile)) {
 console.log("生成 master.ts（60s 1080p25 + AAC）…");
 run(FFMPEG, [
   "-hide_banner", "-loglevel", "error", "-y",
@@ -193,9 +206,11 @@ run(FFMPEG, [
   "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
   "-t", String(MASTER_SEC), ...VENC, ...AENC, masterFile,
 ]);
+}
 
 // ---------- 2. pool.ts（concat 无损重复 REPEAT 次 → POOL_SEC） ----------
 const poolFile = path.join(FIX, "pool.ts");
+if (!have(poolFile)) {
 const concatList = path.join(FIX, "concat.txt");
 fs.writeFileSync(concatList, Array.from({ length: REPEAT }, () => `file 'master.ts'`).join("\n") + "\n");
 console.log(`生成 pool.ts（${POOL_SEC}s，-c copy）…`);
@@ -207,6 +222,7 @@ const poolProbe = probe(poolFile, false);
 assert.equal(poolProbe.streams.length, 2);
 // 每次 concat 拷贝会带来约 21ms 的容器时长漂移，按重复次数放余量。
 assert.ok(Math.abs(Number(poolProbe.format.duration) - POOL_SEC) < 0.05 * REPEAT, `pool 时长应约 ${POOL_SEC}s`);
+}
 
 // ---------- 2b. pool.mp4（非分片中转，供 avcC extradata） ----------
 // TS 不携带 avcC extradata；分片复用器（HLS fMP4/DASH）在首包经过 bsf 之前
@@ -214,6 +230,7 @@ assert.ok(Math.abs(Number(poolProbe.format.duration) - POOL_SEC) < 0.05 * REPEAT
 // "Tag [27] incompatible with avc1"）。非分片 MP4 的 moov 在尾部写入，
 // 此时 extradata 已从带内 SPS/PPS 提取，后续 HLS/DASH 均从 pool.mp4 转封装。
 const poolMp4 = path.join(FIX, "pool.mp4");
+if (!have(poolMp4)) {
 console.log("生成 pool.mp4（非分片中转，-c copy + extract_extradata）…");
 run(FFMPEG, [
   "-hide_banner", "-loglevel", "error", "-y", "-i", poolFile,
@@ -224,10 +241,12 @@ const poolMp4Probe = probe(poolMp4, false);
 for (const stream of poolMp4Probe.streams) {
   assert.ok(Number(stream.extradata_size) > 0, `pool.mp4 ${stream.codec_name} 缺 extradata`);
 }
+}
 
 // ---------- 3. HLS fMP4 素材池（视频单轨） ----------
 const HLS_DIR = path.join(FIX, "hls");
 fs.mkdirSync(HLS_DIR, { recursive: true });
+if (!have(path.join(HLS_DIR, "index.m3u8"))) {
 console.log("生成 HLS fMP4 素材池…");
 // 注意：FFmpeg 对不带目录的相对 init_seg_name / hls_fmp4_init_filename /
 // media_seg_name 按进程 cwd 解析（曾实测写进仓库根目录），因此统一以目标
@@ -241,10 +260,28 @@ run(FFMPEG, [
   "-hls_segment_filename", "seg-%05d.m4s",
   "index.m3u8",
 ], 1800000, HLS_DIR);
+}
+
+// ---------- 3b. HLS fMP4 音轨素材池（音频单轨，供双轨主清单引用） ----------
+const HLS_AUDIO_DIR = path.join(HLS_DIR, "audio");
+fs.mkdirSync(HLS_AUDIO_DIR, { recursive: true });
+if (!have(path.join(HLS_AUDIO_DIR, "index.m3u8"))) {
+console.log("生成 HLS fMP4 音轨素材池…");
+run(FFMPEG, [
+  "-hide_banner", "-loglevel", "error", "-y", "-i", poolMp4,
+  "-map", "0:a:0", "-c", "copy",
+  "-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", String(SEG_SEC),
+  "-hls_list_size", "0", "-hls_playlist_type", "vod",
+  "-hls_fmp4_init_filename", "init.mp4",
+  "-hls_segment_filename", "seg-%05d.m4s",
+  "index.m3u8",
+], 1800000, HLS_AUDIO_DIR);
+}
 
 // ---------- 4. DASH 素材池（双轨，SegmentTemplate 无 timeline） ----------
 const DASH_DIR = path.join(FIX, "dash");
 fs.mkdirSync(DASH_DIR, { recursive: true });
+if (!have(path.join(DASH_DIR, "manifest.mpd"))) {
 console.log("生成 DASH 素材池…");
 run(FFMPEG, [
   "-hide_banner", "-loglevel", "error", "-y", "-i", poolMp4,
@@ -255,6 +292,7 @@ run(FFMPEG, [
   "-media_seg_name", "seg-$RepresentationID$-$Number%05d$.m4s",
   "manifest.mpd",
 ], 1800000, DASH_DIR);
+}
 
 // ---------- 5. HLS 档位清单（真实分片最大前缀） ----------
 const hlsLines = fs.readFileSync(path.join(HLS_DIR, "index.m3u8"), "utf8").split(/\r?\n/);
@@ -352,7 +390,9 @@ function dashTier(mib, dual) {
     name, url: `/dash/${name}`, segments: count, durationSec: count * SEG_SEC, bytes,
   };
   if (dual) {
-    entry.videoBytes = size(dashInit0) + Array.from({ length: count }, (_, i) => size(segFile(0, i))).reduce((a, b) => a + b, 0);
+    entry.initBytes = size(dashInit0);
+    entry.audioInitBytes = size(dashInit1);
+    entry.videoBytes = entry.initBytes + Array.from({ length: count }, (_, i) => size(segFile(0, i))).reduce((a, b) => a + b, 0);
     entry.audioBytes = bytes - entry.videoBytes;
   } else {
     entry.sha256 = sha256Concat(files);
@@ -366,6 +406,60 @@ for (const mib of HLS_SINGLE_TIERS) tiers[`hls-single-${mib}`] = hlsTier(mib);
 for (const mib of DASH_SINGLE_TIERS) tiers[`dash-single-${mib}`] = dashTier(mib, false);
 for (const mib of DUAL_TIERS) tiers[`dash-dual-${mib}`] = dashTier(mib, true);
 
+// ---------- 5b. HLS 双轨档位（主清单引用视频单轨清单 + EXT-X-MEDIA fMP4 音轨） ----------
+const hlsAudioLines = fs.readFileSync(path.join(HLS_AUDIO_DIR, "index.m3u8"), "utf8").split(/\r?\n/);
+const hlsAudioHeader = [];
+const hlsAudioPairs = []; // { extinf, uri, bytes }
+for (let i = 0; i < hlsAudioLines.length; i++) {
+  const line = hlsAudioLines[i];
+  if (!line) continue;
+  if (line.startsWith("#EXTINF:")) {
+    const uri = hlsAudioLines[i + 1];
+    assert.ok(uri && !uri.startsWith("#"), `音轨清单 EXTINF 后缺分片 URI：${i}`);
+    hlsAudioPairs.push({ extinf: line, uri, bytes: size(path.join(HLS_AUDIO_DIR, uri)) });
+    i++;
+  } else if (line.startsWith("#EXT-X-ENDLIST")) {
+    continue;
+  } else if (hlsAudioPairs.length === 0) {
+    hlsAudioHeader.push(line);
+  }
+}
+const hlsAudioInit = path.join(HLS_AUDIO_DIR, "init.mp4");
+const hlsAudioInitBytes = size(hlsAudioInit);
+assert.ok(hlsAudioPairs.length >= hlsPairs.length,
+  `音轨分片数（${hlsAudioPairs.length}）不应少于视频（${hlsPairs.length}）`);
+
+/**
+ * 视频前缀与 hlsTier 相同（另写一份 single-<mib>.m3u8），音轨取同片数前缀；
+ * 主清单用 EXT-X-MEDIA 声明默认音轨，供扩展按双轨下载。
+ */
+function hlsDualTier(mib) {
+  const video = hlsTier(mib);
+  const prefix = hlsAudioPairs.slice(0, video.segments);
+  const target = Math.max(video.targetDuration, ...prefix.map((p) => Math.ceil(parseFloat(p.extinf.slice(8)))));
+  const audioName = `dual-${mib}.m3u8`;
+  const audioHeader = hlsAudioHeader.map((line) =>
+    line.startsWith("#EXT-X-TARGETDURATION:") ? `#EXT-X-TARGETDURATION:${target}` : line);
+  fs.writeFileSync(path.join(HLS_AUDIO_DIR, audioName),
+    [...audioHeader, ...prefix.flatMap((p) => [p.extinf, p.uri]), "#EXT-X-ENDLIST", ""].join("\n"));
+  const name = `dual-${mib}.m3u8`;
+  fs.writeFileSync(path.join(HLS_DIR, name), [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio",LANGUAGE="zh",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="audio/${audioName}"`,
+    `#EXT-X-STREAM-INF:BANDWIDTH=22100000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud"`,
+    video.name,
+    "",
+  ].join("\n"));
+  const audioBytes = hlsAudioInitBytes + prefix.reduce((sum, p) => sum + p.bytes, 0);
+  return {
+    name, url: `/hls/${name}`, segments: video.segments, durationSec: video.durationSec,
+    bytes: video.bytes + audioBytes, videoBytes: video.bytes, audioBytes,
+    initBytes: video.initBytes, audioInitBytes: hlsAudioInitBytes, targetDuration: target,
+  };
+}
+for (const mib of HLS_DUAL_TIERS) tiers[`hls-dual-${mib}`] = hlsDualTier(mib);
+
 // ---------- 7. 双轨参考（档位实际分片独立 mux） ----------
 // 不用 pool.ts 前缀 -c copy：TS 流拷贝在 -t 之后会多带 ≤2 帧、音频帧数也与
 // DASH 分片实际打包量不符（实测 40s 档：参考 1002/1875 vs 分片 1000/1873），
@@ -373,15 +467,34 @@ for (const mib of DUAL_TIERS) tiers[`dash-dual-${mib}`] = dashTier(mib, true);
 // 独立 mux 成 TS，保证参考与档位内容逐包一致、帧数可比。
 const REF_DIR = path.join(FIX, "ref");
 fs.mkdirSync(REF_DIR, { recursive: true });
-for (const mib of DUAL_TIERS) {
-  const tier = tiers[`dash-dual-${mib}`];
-  const refFile = path.join(REF_DIR, `dual-${mib}.ts`);
-  console.log(`生成双轨参考 ref/dual-${mib}.ts（${tier.durationSec}s，${tier.segments} 片）…`);
-  const videoTmp = path.join(FIX, `tmp-ref-v-${mib}.mp4`);
-  const audioTmp = path.join(FIX, `tmp-ref-a-${mib}.mp4`);
-  const segs = (id) => Array.from({ length: tier.segments }, (_, i) => segFile(id, i));
-  concatFiles([dashInit0, ...segs(0)], videoTmp);
-  concatFiles([dashInit1, ...segs(1)], audioTmp);
+// 各双轨档位两轨的 init + 分片文件（按计划顺序）
+const hlsVideoSeg = (i) => path.join(HLS_DIR, hlsPairs[i].uri);
+const hlsAudioSeg = (i) => path.join(HLS_AUDIO_DIR, hlsAudioPairs[i].uri);
+const dualSpecs = [
+  ...DUAL_TIERS.map((mib) => ({
+    key: `dash-dual-${mib}`, ref: `dual-${mib}.ts`,
+    video: (n) => [dashInit0, ...Array.from({ length: n }, (_, i) => segFile(0, i))],
+    audio: (n) => [dashInit1, ...Array.from({ length: n }, (_, i) => segFile(1, i))],
+  })),
+  ...HLS_DUAL_TIERS.map((mib) => ({
+    key: `hls-dual-${mib}`, ref: `hls-dual-${mib}.ts`,
+    video: (n) => [hlsInit, ...Array.from({ length: n }, (_, i) => hlsVideoSeg(i))],
+    audio: (n) => [hlsAudioInit, ...Array.from({ length: n }, (_, i) => hlsAudioSeg(i))],
+  })),
+];
+for (const spec of dualSpecs) {
+  const tier = tiers[spec.key];
+  const refFile = path.join(REF_DIR, spec.ref);
+  if (have(refFile) && previous?.tiers?.[spec.key]?.reference) {
+    tier.reference = previous.tiers[spec.key].reference;
+    continue;
+  }
+  const key = spec.key;
+  console.log(`生成双轨参考 ref/${spec.ref}（${tier.durationSec}s，${tier.segments} 片）…`);
+  const videoTmp = path.join(FIX, `tmp-ref-v-${key}.mp4`);
+  const audioTmp = path.join(FIX, `tmp-ref-a-${key}.mp4`);
+  concatFiles(spec.video(tier.segments), videoTmp);
+  concatFiles(spec.audio(tier.segments), audioTmp);
   try {
     run(FFMPEG, [
       "-hide_banner", "-loglevel", "error", "-y",
@@ -408,15 +521,84 @@ for (const mib of DUAL_TIERS) {
   assert.ok(Math.abs(startOffset) < 0.08, "参考音画起点偏差超 80ms");
   fullDecode(refFile, ["-map", "0:v:0", "-map", "0:a:0"]);
   tier.reference = {
-    path: `ref/dual-${mib}.ts`, bytes: size(refFile), sha256: sha256File(refFile),
+    path: `ref/${spec.ref}`, bytes: size(refFile), sha256: sha256File(refFile),
     videoFrames, audioFrames, duration, startOffset,
   };
   console.log(JSON.stringify({ ref: tier.reference }));
 }
 
+// ---------- 7b. 双轨流式复用的预期产物（旧全量 remuxFmp4 独立计算） ----------
+// 阶段 2 的流式路径与旧全量路径共用 rebuildMoov；对合法输入两者必须逐字节一致。
+// 这里用 esbuild 打包生产源码中的 remuxFmp4，在 Node 里按「init + 全部分片」
+// 喂入，得到每个双轨档位的产物字节 / SHA-256，供浏览器导出结果对账。
+// 全量路径峰值内存约为档位的 3 倍（输入 + 分片副本 + 产物），2048 MiB 档约 6 GiB，
+// 因此每个档位在独立子进程中计算，结束后立即释放。
+const REMUX_CHILD = `
+import fs from "node:fs";
+import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
+const spec = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const { remuxFmp4 } = await import(pathToFileURL(spec.bundle).href);
+const readAll = (files) => {
+  const total = files.reduce((sum, f) => sum + fs.statSync(f).size, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const file of files) {
+    const fd = fs.openSync(file, "r");
+    try {
+      let n;
+      while (offset < out.length && (n = fs.readSync(fd, out, offset, out.length - offset)) > 0) offset += n;
+    } finally { fs.closeSync(fd); }
+  }
+  return out;
+};
+const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const out = remuxFmp4(readAll(spec.video), readAll(spec.audio));
+const headBytes = out.length - spec.videoSegBytes - spec.audioSegBytes;
+const result = { bytes: out.length, sha256: sha(out), headBytes, headSha256: sha(out.subarray(0, headBytes)) };
+fs.writeFileSync(spec.out, JSON.stringify(result));
+`;
+async function writeRemuxExpected() {
+  const outDir = path.join(REF_DIR, "remux");
+  fs.mkdirSync(outDir, { recursive: true });
+  const bundle = path.join(outDir, "mp4Remux.bundle.mjs");
+  const { build } = await import("esbuild");
+  await build({
+    entryPoints: [path.join(ROOT, "src/services/mp4Remux.ts")], bundle: true, format: "esm",
+    platform: "node", outfile: bundle, logLevel: "silent",
+  });
+  for (const spec of dualSpecs) {
+    const tier = tiers[spec.key];
+    const outFile = path.join(outDir, `${spec.key}.json`);
+    const keep = have(outFile) && previous?.tiers?.[spec.key]?.remuxExpected;
+    if (keep) { tier.remuxExpected = previous.tiers[spec.key].remuxExpected; continue; }
+    console.log(`计算 ${spec.key} 旧全量 remux 预期产物（${tier.segments} 片）…`);
+    // 产物布局 = 重组头（ftyp+moov）+ 视频分片原样 + 音频分片改写（字节数不变）
+    const videoSegBytes = tier.videoBytes - tier.initBytes;
+    const audioSegBytes = tier.audioBytes - tier.audioInitBytes;
+    const specFile = path.join(outDir, `tmp-${spec.key}.spec.json`);
+    fs.writeFileSync(specFile, JSON.stringify({
+      bundle, out: outFile, video: spec.video(tier.segments), audio: spec.audio(tier.segments),
+      videoSegBytes, audioSegBytes,
+    }));
+    try {
+      run(process.execPath, ["--input-type=module", "-e", REMUX_CHILD, specFile], 1800000);
+    } finally { fs.rmSync(specFile, { force: true }); }
+    const result = JSON.parse(fs.readFileSync(outFile, "utf8"));
+    assert.equal(result.bytes, result.headBytes + videoSegBytes + audioSegBytes,
+      `${spec.key} 产物字节应 = 重组头 + 视频分片 + 音频分片`);
+    tier.remuxExpected = { path: `ref/remux/${spec.key}.json`, ...result };
+    console.log(JSON.stringify({ remuxExpected: tier.remuxExpected }));
+  }
+}
+
+await writeRemuxExpected();
+
 // ---------- 8. 单轨档位校验（拼接 → probe → 完整解码） ----------
 for (const [key, tier] of Object.entries(tiers)) {
-  if (key.startsWith("dash-dual")) continue;
+  // 双轨档位由 ref/dual-*.ts 与 ref/remux/*.json 单独校验
+  if (key.includes("-dual-")) continue;
+  if (previous?.tiers?.[key]?.verified) { tier.verified = previous.tiers[key].verified; continue; }
   const dir = key.startsWith("hls") ? HLS_DIR : DASH_DIR;
   const files = key.startsWith("hls")
     ? [hlsInit, ...Array.from({ length: tier.segments }, (_, i) => path.join(HLS_DIR, hlsPairs[i].uri))]
@@ -468,9 +650,10 @@ const manifest = {
   generatedAt: new Date().toISOString(),
   ffmpegVersion,
   encode: { video: VENC.join(" "), audio: AENC.join(" "), fps: FPS, masterSec: MASTER_SEC, repeat: REPEAT, segSec: SEG_SEC },
-  pool: {
+  // --extend 模式素材池未变，沿用已有摘要（避免重新散列 5.4 GiB）
+  pool: previous?.pool ?? {
     bytes: size(poolFile), sha256: sha256File(poolFile),
-    duration: Number(poolProbe.format.duration),
+    duration: Number(probe(poolFile, false).format.duration),
   },
   master: { bytes: size(masterFile), sha256: sha256File(masterFile) },
   hlsPool: { initBytes: hlsInitBytes, segments: hlsPairs.length },

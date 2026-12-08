@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { remuxFmp4 } from "./mp4Remux";
+import {
+  planRemuxHead,
+  remuxFmp4,
+  rewriteAudioSegment,
+  splitVideoSegment,
+} from "./mp4Remux";
 
 /** 写入大端 32 位整数 */
 function writeU32(bytes: Uint8Array, offset: number, value: number): void {
@@ -342,5 +347,118 @@ describe("fMP4 音视频复用", () => {
     const broken = new Uint8Array([0, 0, 0, 64, 0x6d, 0x6f, 0x6f, 0x76]);
 
     expect(() => remuxFmp4(broken, AUDIO)).toThrow(/长度异常/);
+  });
+});
+
+/** 按流式路径的方式组装：文件头 + 逐视频分片视图 + 逐音频分片改写 */
+function streamRemux(
+  videoInit: Uint8Array,
+  audioInit: Uint8Array,
+  videoSegments: Uint8Array[],
+  audioSegments: Uint8Array[]
+): Uint8Array {
+  const { bytes: head, idMap } = planRemuxHead(videoInit, audioInit);
+
+  return concat([
+    head,
+    ...videoSegments.flatMap(splitVideoSegment),
+    ...audioSegments.flatMap((segment) =>
+      rewriteAudioSegment(segment, idMap)
+    ),
+  ]);
+}
+
+describe("fMP4 增量复用（阶段 2）", () => {
+  it("逐分片组装结果与全量 remuxFmp4 逐字节一致", () => {
+    const streamed = streamRemux(
+      VIDEO_INIT,
+      AUDIO_INIT,
+      [concat([moof(1, 1), mdat("v1")]), concat([moof(1, 2), mdat("v2")])],
+      [concat([moof(1, 1), mdat("a1")]), concat([moof(1, 2), mdat("a2")]), concat([moof(1, 3), mdat("a3")])]
+    );
+
+    expect(Buffer.from(streamed)).toEqual(Buffer.from(remuxFmp4(VIDEO, AUDIO)));
+  });
+
+  it("文件头等于全量输出的开头部分", () => {
+    const { bytes: head } = planRemuxHead(VIDEO_INIT, AUDIO_INIT);
+    const full = remuxFmp4(VIDEO, AUDIO);
+
+    expect(Buffer.from(head)).toEqual(Buffer.from(full.subarray(0, head.length)));
+    // 文件头之后紧接着的是视频首个分片的 moof
+    expect(String.fromCharCode(...full.subarray(head.length + 4, head.length + 8))).toBe("moof");
+  });
+
+  it("非 1 track_ID、sidx/styp/free 与 elst 换算的多分片夹具仍逐字节一致", () => {
+    const videoInit = concat([
+      ftyp(),
+      box("free", str("before")),
+      moov(7, [trak(3, "video"), trak(5, "video2")], [3, 5], 1000),
+      box("free", str("after")),
+    ]);
+    const audioInit = concat([
+      ftyp(),
+      moov(9, [trakWithEdit(2, "audio", 2880), trakWithEdit(8, "audio2", 1440)], [2, 8], 48000),
+    ]);
+
+    const videoSegments = [
+      concat([box("styp", str("msdh")), moof(3, 1), mdat("v1"), moof(5, 1), mdat("w1")]),
+      concat([moof(3, 2), mdat("v2")]),
+    ];
+    const audioSegments = [
+      concat([sidx(2), moof(2, 1), mdat("a1")]),
+      concat([box("free", u32(0)), moof(8, 1), mdat("b1"), moof(2, 2), mdat("a2")]),
+    ];
+
+    const full = remuxFmp4(
+      concat([videoInit, ...videoSegments]),
+      concat([audioInit, ...audioSegments])
+    );
+    const streamed = streamRemux(videoInit, audioInit, videoSegments, audioSegments);
+
+    expect(Buffer.from(streamed)).toEqual(Buffer.from(full));
+
+    // 音轨 track_ID 重编号为视频最大编号 5 之后：2→6、8→7
+    const { idMap } = planRemuxHead(videoInit, audioInit);
+    expect([...idMap.entries()]).toEqual([
+      [2, 6],
+      [8, 7],
+    ]);
+  });
+
+  it("分片尾部截断时拒绝写出的分片", () => {
+    const truncated = concat([moof(1, 1), mdat("v1")]).slice(0, 20);
+
+    expect(() => splitVideoSegment(truncated)).toThrow(/视频分片不是完整的 box 序列|长度异常/);
+    expect(() => rewriteAudioSegment(truncated, new Map([[1, 2]]))).toThrow(
+      /音频分片不是完整的 box 序列|长度异常/
+    );
+  });
+
+  it("分片末尾残留非 box 字节时拒绝（全量路径会静默忽略）", () => {
+    const residue = concat([moof(1, 1), mdat("v1"), new Uint8Array([1, 2, 3])]);
+
+    expect(() => splitVideoSegment(residue)).toThrow(/视频分片不是完整的 box 序列/);
+    // 对照：全量路径忽略不足 8 字节的残留
+    expect(remuxFmp4(concat([VIDEO_INIT, residue]), AUDIO).length).toBeGreaterThan(0);
+  });
+
+  it("空分片拒绝写出", () => {
+    expect(() => splitVideoSegment(new Uint8Array())).toThrow(/视频分片不是完整的 box 序列/);
+  });
+
+  it("视频分片只返回视图不拷贝，音频仅 moof/sidx 被改写", () => {
+    const segment = concat([moof(1, 1), mdat("a1")]);
+    const [head, data] = splitVideoSegment(segment);
+
+    expect(head.buffer).toBe(segment.buffer);
+    expect(data.buffer).toBe(segment.buffer);
+
+    const [rewrittenMoof, untouched] = rewriteAudioSegment(segment, new Map([[1, 2]]));
+
+    expect(rewrittenMoof.buffer).not.toBe(segment.buffer);
+    expect(untouched.buffer).toBe(segment.buffer);
+    expect(Buffer.from(rewrittenMoof)).toEqual(Buffer.from(moof(2, 1)));
+    expect(String.fromCharCode(...untouched.subarray(4, 8))).toBe("mdat");
   });
 });

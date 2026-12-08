@@ -4202,7 +4202,7 @@ chrome.runtime.onMessage.addListener(
       const { taskId, engine, format } = message;
       void (async () => {
         if (typeof taskId !== "string" || !taskId || (engine !== "hls" && engine !== "live") ||
-            (format !== undefined && format !== "ts" && format !== "fmp4")) {
+            (format !== undefined && format !== "ts" && format !== "fmp4" && format !== "remux")) {
           return { ok: false, error: "无效的流式保存请求" };
         }
         await ensureOffscreenDocument();

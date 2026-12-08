@@ -1,10 +1,11 @@
-import type { HlsStorageTask, StoredHlsSegmentType } from "../types/download";
+import type { HlsStorageTask, StoredHlsSegment, StoredHlsSegmentType } from "../types/download";
 import type { StoredDashTask } from "../types/dashStorage";
 import type { StoredLiveTask } from "../types/liveStorage";
 import { identityKey, type HlsLiveSegmentIdentity } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import { boxType, readU32 } from "./mp4Box";
 import { plainInitBlob } from "./hlsMerger";
+import { planRemuxHead, rewriteAudioSegment, splitVideoSegment } from "./mp4Remux";
 
 const PACKET_BYTES = 188;
 // 切块边界对齐 TS 包，且每次只读取、写入不超过 4 MiB。
@@ -18,13 +19,16 @@ export interface StreamTsSource {
   readonly parts: AsyncIterable<Blob>;
 }
 
+/** fMP4 流式写入的一个媒体分片：Blob、内存字节，或按 box 切分的视图列表（复用路径） */
+export type StreamFmp4Part = Blob | Uint8Array | readonly Uint8Array[];
+
 export interface StreamFmp4Source {
-  /** 初始化段（已按需去除 CENC 描述） */
-  readonly init: Blob;
+  /** 初始化段（已按需去除 CENC 描述）；复用时为 ftyp + 重组 moov */
+  readonly init: Blob | Uint8Array;
   readonly expectedBytes: number;
-  /** 媒体分片数，不含初始化段 */
+  /** 媒体分片数，不含初始化段；复用时为两轨分片数之和 */
   readonly expectedCount: number;
-  readonly parts: AsyncIterable<Blob>;
+  readonly parts: AsyncIterable<StreamFmp4Part>;
 }
 
 type PlannedPart = { index: number | string; uri: string };
@@ -218,6 +222,145 @@ export async function prepareDashFmp4(record: StoredDashTask): Promise<StreamFmp
   };
 }
 
+/** 校验初始化分片与计划一致，去除 CENC 描述后整段读入内存（初始化段很小）。 */
+async function initBytes(
+  stored: StoredHlsSegment | undefined,
+  taskId: string,
+  type: StoredHlsSegmentType,
+  uri: string | undefined,
+  label: string
+): Promise<Uint8Array> {
+  if (!stored || stored.taskId !== taskId || stored.type !== type || stored.index !== 0 ||
+      (uri !== undefined && stored.uri !== uri)) {
+    throw new Error(`缺少与计划一致的${label}初始化段，无法流式复用`);
+  }
+  if (!positiveInteger(stored.size) || stored.blob?.size !== stored.size) {
+    throw new Error(`存储的${label}初始化段字节数不符`);
+  }
+  return new Uint8Array(await (await plainInitBlob(stored.blob)).arrayBuffer());
+}
+
+/** HLS：按键读取 index 0 的初始化分片 */
+async function readInit(
+  taskId: string,
+  type: StoredHlsSegmentType,
+  uri: string | undefined,
+  label: string
+): Promise<Uint8Array> {
+  return initBytes(await getSegment(taskId, type, 0), taskId, type, uri, label);
+}
+
+/** 取出一轨媒体分片并校验数量、序号连续与字节数；返回按序号升序的列表。 */
+function trackMedia(
+  segments: StoredHlsSegment[],
+  type: StoredHlsSegmentType,
+  total: number,
+  uris: readonly string[] | undefined,
+  label: string,
+): StoredHlsSegment[] {
+  const media = segments
+    .filter((segment) => segment.type === type)
+    .sort((a, b) => Number(a.index) - Number(b.index));
+  if (media.length !== total || (uris && uris.length !== total)) {
+    throw new Error(`${label}分片不完整，无法流式复用`);
+  }
+  media.forEach((segment, index) => {
+    if (segment.index !== index || (uris && segment.uri !== uris[index])) {
+      throw new Error(`${label}分片序号或地址与计划不符，无法流式复用`);
+    }
+    if (!positiveInteger(segment.size) || segment.blob?.size !== segment.size) {
+      throw new Error(`存储的${label}分片字节数不符`);
+    }
+  });
+  return media;
+}
+
+/**
+ * 由重组头部与两轨媒体分片列表组成流式复用来源。
+ *
+ * 生成器逐片读取：视频分片按顶层 box 原样切分（视图，不拷贝），音频分片改写
+ * track_ID 后切分；任意时刻只驻留单个分片，峰值内存与分片大小相关，
+ * 与总时长/总容量无关。
+ */
+function remuxSource(
+  head: Uint8Array,
+  idMap: Map<number, number>,
+  videoMedia: StoredHlsSegment[],
+  audioMedia: StoredHlsSegment[],
+): StreamFmp4Source {
+  const sum = (list: StoredHlsSegment[]) => list.reduce((total, segment) => total + segment.size, 0);
+  const expectedBytes = head.byteLength + sum(videoMedia) + sum(audioMedia);
+  if (!positiveInteger(expectedBytes)) throw new Error("fMP4 预期字节数无效");
+  const read = async (segment: StoredHlsSegment, label: string) => {
+    const data = new Uint8Array(await segment.blob!.arrayBuffer());
+    if (data.byteLength !== segment.size) throw new Error(`存储的${label}分片字节数不符`);
+    return data;
+  };
+  return {
+    init: head,
+    expectedBytes,
+    expectedCount: videoMedia.length + audioMedia.length,
+    parts: {
+      async *[Symbol.asyncIterator]() {
+        for (const segment of videoMedia) yield splitVideoSegment(await read(segment, "视频"));
+        for (const segment of audioMedia) yield rewriteAudioSegment(await read(segment, "音轨"), idMap);
+      },
+    },
+  };
+}
+
+/**
+ * HLS 双 fMP4 轨（视频 + EXT-X-MEDIA 音轨）的流式复用来源（V0.5 阶段 2）。
+ *
+ * 头部由两轨初始化段重组后先写入，再逐片追加媒体数据。TS 音轨不在本路径内
+ * （维持「不合并外置轨」现状）。
+ */
+export async function prepareVodRemux(record: HlsStorageTask): Promise<StreamFmp4Source> {
+  const { taskId, plan, totalSegments, completedSegments, audio } = record;
+  if (record.status !== "completed" || record.format !== "fmp4" || audio?.format !== "fmp4") {
+    throw new Error("仅支持音轨为 fMP4 的已完成 HLS 任务");
+  }
+  const audioPlan = audio.plan;
+  if (!plan?.init || !audioPlan?.init) throw new Error("fMP4 缺少初始化段，无法流式复用");
+  if (plan.hasTimelineBreaks || audioPlan.hasTimelineBreaks) throw new Error("VOD 播放列表存在时间线断点");
+  if (!plan.segments.length || plan.segments.length !== totalSegments || totalSegments !== completedSegments ||
+      !audioPlan.segments.length || audioPlan.segments.length !== audio.totalSegments ||
+      audio.totalSegments !== audio.completedSegments) {
+    throw new Error("VOD 分片计划与下载进度不一致");
+  }
+  const { bytes: head, idMap } = planRemuxHead(
+    await readInit(taskId, "init", plan.init.uri, "视频"),
+    await readInit(taskId, "audio-init", audioPlan.init.uri, "音轨"),
+  );
+  const stored = await getSegments(taskId);
+  return remuxSource(
+    head,
+    idMap,
+    trackMedia(stored, "media", totalSegments, plan.segments.map((segment) => segment.uri), "视频"),
+    trackMedia(stored, "audio", audio.totalSegments, audioPlan.segments.map((segment) => segment.uri), "音轨"),
+  );
+}
+
+/** DASH 双 fMP4 轨（视频 + 音频）的流式复用来源（V0.5 阶段 2）。 */
+export async function prepareDashRemux(record: StoredDashTask): Promise<StreamFmp4Source> {
+  if (record.status !== "completed") throw new Error("仅支持已完成的 DASH 任务");
+  if (!(record.video.total > 0) || !record.audio || !(record.audio.total > 0)) {
+    throw new Error("仅支持双轨 DASH 流式复用");
+  }
+  const { taskId } = record;
+  const stored = await getSegments(taskId);
+  const { bytes: head, idMap } = planRemuxHead(
+    await initBytes(stored.find((segment) => segment.type === "init"), taskId, "init", undefined, "视频"),
+    await initBytes(stored.find((segment) => segment.type === "audio-init"), taskId, "audio-init", undefined, "音轨"),
+  );
+  return remuxSource(
+    head,
+    idMap,
+    trackMedia(stored, "media", record.video.total, undefined, "视频"),
+    trackMedia(stored, "audio", record.audio.total, undefined, "音轨"),
+  );
+}
+
 /** 扫描块内可见的顶层 box 类型；块尾截断的 box 留给下一块，不视为错误。 */
 function fmp4HeadTypes(bytes: Uint8Array): string[] {
   const types: string[] = [];
@@ -233,14 +376,44 @@ function fmp4HeadTypes(bytes: Uint8Array): string[] {
   return types;
 }
 
-function isFmp4InitHead(bytes: Uint8Array): boolean {
-  const types = fmp4HeadTypes(bytes);
+function isFmp4InitHead(types: string[]): boolean {
   return types[0] === "ftyp" || types[0] === "styp";
 }
 
-function isFmp4MediaHead(bytes: Uint8Array): boolean {
-  const types = fmp4HeadTypes(bytes);
+function isFmp4MediaHead(types: string[]): boolean {
   return types.includes("moof") || types.includes("styp");
+}
+
+function isViewList(part: StreamFmp4Part): part is readonly Uint8Array[] {
+  return Array.isArray(part);
+}
+
+function partBytes(part: StreamFmp4Part): number {
+  if (part instanceof Blob) return part.size;
+  if (isViewList(part)) return part.reduce((sum, view) => sum + view.byteLength, 0);
+  return part.byteLength;
+}
+
+/** 分片开头可见的顶层 box 类型；按 box 切分的视图列表直接取前几个视图的类型。 */
+function partHeadTypes(part: StreamFmp4Part, firstChunk: Uint8Array): string[] {
+  if (isViewList(part)) return part.slice(0, 8).map((view) => boxType(view, 4));
+  return fmp4HeadTypes(firstChunk);
+}
+
+/** 把一个分片切成不超过 4 MiB 的块；内存字节与视图只切片不拷贝。 */
+async function* partChunks(part: StreamFmp4Part): AsyncIterable<Uint8Array> {
+  if (part instanceof Blob) {
+    for (let offset = 0; offset < part.size; offset += FMP4_CHUNK_BYTES) {
+      const end = Math.min(offset + FMP4_CHUNK_BYTES, part.size);
+      yield new Uint8Array(await part.slice(offset, end).arrayBuffer());
+    }
+  } else if (isViewList(part)) {
+    for (const view of part) yield* partChunks(view);
+  } else {
+    for (let offset = 0; offset < part.length; offset += FMP4_CHUNK_BYTES) {
+      yield part.subarray(offset, Math.min(offset + FMP4_CHUNK_BYTES, part.length));
+    }
+  }
 }
 
 /** 调用方必须先持久化 stageName，并负责清理失败的临时文件。 */
@@ -253,7 +426,7 @@ export async function writeStreamFmp4(
   signal.throwIfAborted();
   const { init, expectedBytes, expectedCount, parts } = source;
   if (!positiveInteger(expectedBytes) || !positiveInteger(expectedCount) ||
-      !init.size || init.size > expectedBytes) {
+      !partBytes(init) || partBytes(init) > expectedBytes) {
     throw new Error("fMP4 预期字节数或分片数无效");
   }
   const handle = await root.getFileHandle(stageName, { create: true });
@@ -262,15 +435,14 @@ export async function writeStreamFmp4(
   try {
     let count = 0;
     let written = 0;
-    const writePart = async (part: Blob, validate: (bytes: Uint8Array) => boolean, label: string) => {
+    const writePart = async (part: StreamFmp4Part, validate: (types: string[]) => boolean, label: string) => {
       let first = true;
-      for (let offset = 0; offset < part.size; offset += FMP4_CHUNK_BYTES) {
-        const end = Math.min(offset + FMP4_CHUNK_BYTES, part.size);
-        const chunk = await part.slice(offset, end).arrayBuffer();
+      for await (const chunk of partChunks(part)) {
         signal.throwIfAborted();
-        if (first && !validate(new Uint8Array(chunk))) throw new Error(`${label}容器签名无效`);
+        if (first && !validate(partHeadTypes(part, chunk))) throw new Error(`${label}容器签名无效`);
         first = false;
-        await stream.write(chunk);
+        // Blob 切片与 subarray 视图都由 ArrayBuffer 支撑；类型层面收窄以满足写入接口
+        await stream.write(chunk as Uint8Array<ArrayBuffer>);
         signal.throwIfAborted();
         written += chunk.byteLength;
       }
@@ -279,10 +451,11 @@ export async function writeStreamFmp4(
     await writePart(init, isFmp4InitHead, "fMP4 初始化段");
     for await (const part of parts) {
       signal.throwIfAborted();
-      if (++count > expectedCount || part.size > expectedBytes - written) {
+      const size = partBytes(part);
+      if (++count > expectedCount || size > expectedBytes - written) {
         throw new Error("fMP4 分片数或字节数超出计划");
       }
-      if (!part.size) throw new Error("fMP4 分片为空");
+      if (!size) throw new Error("fMP4 分片为空");
       await writePart(part, isFmp4MediaHead, "fMP4 分片");
     }
     signal.throwIfAborted();

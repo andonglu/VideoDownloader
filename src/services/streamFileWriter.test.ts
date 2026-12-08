@@ -5,8 +5,10 @@ import type { StoredDashTask } from "../types/dashStorage";
 import { identityKey } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import {
-  prepareDashFmp4, prepareLiveTs, prepareVodFmp4, prepareVodTs, writeStreamFmp4, writeStreamTs,
+  prepareDashFmp4, prepareDashRemux, prepareLiveTs, prepareVodFmp4, prepareVodRemux, prepareVodTs,
+  writeStreamFmp4, writeStreamTs, type StreamFmp4Part,
 } from "./streamFileWriter";
+import { remuxFmp4 } from "./mp4Remux";
 
 // 不提供批量读取 API：若实现误用 getAll 路径，测试便会失败。
 vi.mock("./hlsStorage", () => ({ getSegment: vi.fn(), getSegments: vi.fn() }));
@@ -401,5 +403,199 @@ describe("fMP4 流式保存", () => {
     } as StoredDashTask;
     await expect(prepareDashFmp4(dual)).rejects.toThrow("单轨");
     expect(readAll).not.toHaveBeenCalled();
+  });
+});
+
+describe("fMP4 双轨流式复用（阶段 2）", () => {
+  function u32(value: number): Uint8Array {
+    const out = new Uint8Array(4);
+    new DataView(out.buffer).setUint32(0, value);
+    return out;
+  }
+  const text = (value: string) => new TextEncoder().encode(value);
+  function cat(parts: Uint8Array[]): Uint8Array {
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let offset = 0;
+    for (const part of parts) { out.set(part, offset); offset += part.length; }
+    return out;
+  }
+  function bmff(type: string, payload: Uint8Array): Uint8Array {
+    return cat([u32(8 + payload.length), text(type), payload]);
+  }
+  /** 合成初始化段：单轨 fMP4（mvhd.timescale、trak/tkhd、mvex/trex） */
+  function trackInit(trackId: number, marker: string, timescale: number): Uint8Array {
+    const mvhd = new Uint8Array(100); mvhd.set(u32(timescale), 12); mvhd.set(u32(trackId + 1), 96);
+    const tkhd = new Uint8Array(84); tkhd.set(u32(trackId), 12);
+    const trex = new Uint8Array(24); trex.set(u32(trackId), 4);
+    return cat([
+      bmff("ftyp", cat([text("iso5"), u32(512)])),
+      bmff("moov", cat([
+        bmff("mvhd", mvhd),
+        bmff("trak", cat([bmff("tkhd", tkhd), bmff("mdia", text(marker))])),
+        bmff("mvex", bmff("trex", trex)),
+      ])),
+    ]);
+  }
+  /** 合成媒体分片：moof(mfhd + traf(tfhd + trun)) + mdat */
+  function trackMedia(trackId: number, tag: string): Uint8Array {
+    const tfhd = new Uint8Array(8); tfhd.set(u32(trackId), 4);
+    return cat([
+      bmff("moof", cat([
+        bmff("mfhd", cat([u32(0), u32(1)])),
+        bmff("traf", cat([bmff("tfhd", tfhd), bmff("trun", text("run"))])),
+      ])),
+      bmff("mdat", text(tag)),
+    ]);
+  }
+  function seg(taskId: string, type: StoredHlsSegment["type"], index: number, data: Uint8Array, url = `${index}.m4s`): StoredHlsSegment {
+    const blob = new Blob([new Uint8Array(data)]);
+    return { taskId, type, index, uri: url, blob, size: blob.size, downloadedAt: 0 };
+  }
+  const videoInit = trackInit(1, "video", 1000);
+  const audioInit = trackInit(1, "audio", 48000);
+  const v0 = trackMedia(1, "v0");
+  const a0 = trackMedia(1, "a0");
+  const a1 = trackMedia(1, "a1");
+  const dualVod = (): HlsStorageTask => {
+    const record = fmp4Vod();
+    record.plan!.segments = [{ uri: "v0.m4s" }];
+    record.totalSegments = 1; record.completedSegments = 1;
+    record.audio = {
+      format: "fmp4", totalSegments: 2, completedSegments: 2, totalBytes: 0,
+      plan: { init: { uri: "ainit.mp4" }, segments: [{ uri: "a0.m4s" }, { uri: "a1.m4s" }] },
+    };
+    return record;
+  };
+
+  /** 配置 IDB 读取：两轨初始化段按 key 读取，媒体分片乱序混放 */
+  function mockDual(taskId = "fmp4") {
+    read.mockResolvedValueOnce(seg(taskId, "init", 0, videoInit, taskId === "fmp4" ? "init.mp4" : undefined))
+      .mockResolvedValueOnce(seg(taskId, "audio-init", 0, audioInit, taskId === "fmp4" ? "ainit.mp4" : undefined));
+    readAll.mockResolvedValueOnce([
+      seg(taskId, "audio", 1, a1, "a1.m4s"),
+      seg(taskId, "media", 0, v0, "v0.m4s"),
+      seg(taskId, "audio", 0, a0, "a0.m4s"),
+    ]);
+  }
+
+  it("HLS 双 fMP4 轨：重组头部后逐片写入，产物与全量 remuxFmp4 逐字节一致", async () => {
+    mockDual();
+    const source = await prepareVodRemux(dualVod());
+    const expected = remuxFmp4(cat([videoInit, v0]), cat([audioInit, a0, a1]));
+    expect(source.expectedCount).toBe(3);
+    // 预期字节数 = 重组头部 + 各分片；头部因并入音轨 trak 而大于视频初始化段
+    expect(source.expectedBytes).toBe(expected.length);
+    expect(source.expectedBytes - v0.length - a0.length - a1.length).toBeGreaterThan(videoInit.length);
+
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", source, new AbortController().signal);
+    expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(expected))).toBe(true);
+    expect(file.size).toBe(source.expectedBytes);
+    expect(fs.abort).not.toHaveBeenCalled();
+  });
+
+  it("音轨分片被改写为顺延的 track_ID，视频分片原样保留", async () => {
+    mockDual();
+    const source = await prepareVodRemux(dualVod());
+    const written: Uint8Array[] = [];
+    for await (const part of source.parts) {
+      written.push(...(Array.isArray(part) ? part : [part as Uint8Array]));
+    }
+    const joined = cat(written);
+    expect(joined.length).toBe(v0.length + a0.length + a1.length);
+    expect(Buffer.from(joined.subarray(0, v0.length)).equals(Buffer.from(v0))).toBe(true);
+    expect(Buffer.from(joined.subarray(v0.length, v0.length + a0.length)).equals(Buffer.from(a0))).toBe(false);
+    // moof 头(8) + mfhd(16) + traf 头(8) + tfhd 头(8) + version/flags(4) → track_ID
+    expect(joined[v0.length + 44]).toBe(0);
+    expect(joined[v0.length + 47]).toBe(2);
+  });
+
+  it.each<[string, (record: HlsStorageTask) => void]>([
+    ["TS 音轨", (record) => { record.audio!.format = "ts"; }],
+    ["音轨缺 init", (record) => { record.audio!.plan!.init = undefined; }],
+    ["音轨时间线断点", (record) => { record.audio!.plan!.hasTimelineBreaks = true; }],
+    ["音轨未下载完成", (record) => { record.audio!.completedSegments = 1; }],
+    ["视频未下载完成", (record) => { record.completedSegments = 0; }],
+  ])("拒绝 HLS %s", async (_label, mutate) => {
+    const record = dualVod();
+    mutate(record);
+    await expect(prepareVodRemux(record)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    expect(readAll).not.toHaveBeenCalled();
+  });
+
+  it("音轨初始化段缺失或地址不符时拒绝", async () => {
+    read.mockResolvedValueOnce(seg("fmp4", "init", 0, videoInit, "init.mp4"))
+      .mockResolvedValueOnce(seg("fmp4", "audio-init", 0, audioInit, "other.mp4"));
+    await expect(prepareVodRemux(dualVod())).rejects.toThrow("音轨初始化段");
+    expect(readAll).not.toHaveBeenCalled();
+
+    read.mockReset();
+    read.mockResolvedValueOnce(seg("fmp4", "init", 0, videoInit, "init.mp4"));
+    await expect(prepareVodRemux(dualVod())).rejects.toThrow("音轨初始化段");
+  });
+
+  it("媒体分片残缺时中止写入并回滚", async () => {
+    read.mockResolvedValueOnce(seg("fmp4", "init", 0, videoInit, "init.mp4"))
+      .mockResolvedValueOnce(seg("fmp4", "audio-init", 0, audioInit, "ainit.mp4"));
+    readAll.mockResolvedValueOnce([
+      seg("fmp4", "media", 0, v0.slice(0, v0.length - 3), "v0.m4s"),
+      seg("fmp4", "audio", 0, a0, "a0.m4s"),
+      seg("fmp4", "audio", 1, a1, "a1.m4s"),
+    ]);
+    const fs = disk();
+    await expect(writeStreamFmp4(fs.root, "stage.mp4", await prepareVodRemux(dualVod()), new AbortController().signal))
+      .rejects.toThrow("视频分片不是完整的 box 序列");
+    expect(fs.abort).toHaveBeenCalledOnce();
+  });
+
+  it("DASH 双轨：init/audio-init 与 media/audio 重组，产物与全量 remuxFmp4 一致", async () => {
+    const record = {
+      taskId: "dash-dual", id: "dash-dual", tabId: 1, sourceUrl: "https://example.com/m.mpd", status: "completed",
+      video: { total: 1, completed: 1, failed: 0, bytes: 999 },
+      audio: { total: 2, completed: 2, failed: 0, bytes: 999 }, retries: 0, startedAt: 0, updatedAt: 0,
+    } as StoredDashTask;
+    readAll.mockResolvedValueOnce([
+      seg("dash-dual", "audio-init", 0, audioInit),
+      seg("dash-dual", "init", 0, videoInit),
+      seg("dash-dual", "audio", 1, a1),
+      seg("dash-dual", "media", 0, v0),
+      seg("dash-dual", "audio", 0, a0),
+    ]);
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", await prepareDashRemux(record), new AbortController().signal);
+    const expected = remuxFmp4(cat([videoInit, v0]), cat([audioInit, a0, a1]));
+    expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(expected))).toBe(true);
+    // 字节数以分片记录为准，不采信可能含重试累加的 video/audio.bytes
+    expect(file.size).toBe(expected.length);
+    expect(read).not.toHaveBeenCalled();
+    expect(readAll).toHaveBeenCalledWith("dash-dual");
+  });
+
+  it("拒绝 DASH 单轨或缺音频分片", async () => {
+    const single = {
+      taskId: "dash-1", id: "dash-1", tabId: 1, sourceUrl: "m.mpd", status: "completed",
+      video: { total: 1, completed: 1, failed: 0, bytes: 10 }, retries: 0, startedAt: 0, updatedAt: 0,
+    } as StoredDashTask;
+    await expect(prepareDashRemux(single)).rejects.toThrow("双轨");
+    expect(readAll).not.toHaveBeenCalled();
+
+    const dual = { ...single, taskId: "dash-2", id: "dash-2", audio: { total: 1, completed: 1, failed: 0, bytes: 10 } } as StoredDashTask;
+    readAll.mockResolvedValueOnce([seg("dash-2", "init", 0, videoInit), seg("dash-2", "audio-init", 0, audioInit), seg("dash-2", "media", 0, v0)]);
+    await expect(prepareDashRemux(dual)).rejects.toThrow("音轨分片不完整");
+  });
+
+  it("writeStreamFmp4 接受 Uint8Array 头与视图列表分片", async () => {
+    const head = cat([bmff("ftyp", u32(0)), bmff("moov", u32(0))]);
+    const parts: StreamFmp4Part[] = [[v0.subarray(0, 20), v0.subarray(20)], a0];
+    const source = {
+      init: head, expectedBytes: head.length + v0.length + a0.length, expectedCount: parts.length,
+      parts: (async function* () { yield* parts; })(),
+    };
+    const fs = disk();
+    const file = await writeStreamFmp4(fs.root, "stage.mp4", source, new AbortController().signal);
+    expect(Buffer.from(await file.arrayBuffer()).equals(Buffer.from(cat([head, v0, a0])))).toBe(true);
+    // 头 1 块 + 视图列表 2 块 + 整片 1 块
+    expect(fs.write).toHaveBeenCalledTimes(4);
   });
 });

@@ -28,6 +28,8 @@
     "e2e:v05:fmp4-baseline": "node e2e/v05-fmp4-baseline.mjs",
     "e2e:v05:fmp4-stream": "node e2e/v05-fmp4-stream.mjs --matrix",
     "e2e:v05:fmp4-capacity": "node e2e/v05-fmp4-stream.mjs --capacity",
+    "e2e:v05:remux-stream": "node e2e/v05-remux-stream.mjs --matrix",
+    "e2e:v05:remux-capacity": "node e2e/v05-remux-stream.mjs --capacity",
     "e2e:media:generate": "node e2e/media/generate.mjs",
     "e2e:media:verify": "node e2e/media/verify.mjs samples",
     "e2e:media": "node e2e/media/e2e.mjs",

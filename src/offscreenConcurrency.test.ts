@@ -15,6 +15,7 @@ import { queuedLiveStorageTask } from "./services/queuedTaskRecords";
 import type {
   HlsDownloadTask,
   HlsExportState,
+  HlsStorageTask,
   StoredHlsSegment,
   StoredHlsSegmentType,
 } from "./types/download";
@@ -136,6 +137,7 @@ vi.mock("./services/taskIoLock", async (importOriginal) => {
 import "./offscreen";
 import * as hlsStorage from "./services/hlsStorage";
 import * as tsTransmux from "./services/tsTransmux";
+import { remuxFmp4 } from "./services/mp4Remux";
 import {
   closeHlsStorage,
   putLiveTask,
@@ -2724,3 +2726,152 @@ describe("DASH 单轨流式导出的容器 MIME", () => {
     fetch.mockRestore();
   });
 });
+
+const DUAL_MPD = MINI_MPD.replace("  </Period>", `    <AdaptationSet mimeType="audio/mp4" contentType="audio">
+      <Representation id="a" bandwidth="1000" codecs="mp4a.40.2">
+        <BaseURL>${BASE}/dash/</BaseURL>
+        <SegmentList timescale="1000" duration="1000">
+          <Initialization sourceURL="audio-init.mp4"/>
+          <SegmentURL media="audio-0.m4s"/>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>`);
+
+describe("V0.5 阶段 2：双 fMP4 轨流式复用路由", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** 可捕获写入内容的 OPFS 替身 */
+  function stubDisk() {
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    vi.stubGlobal("navigator", { storage: { getDirectory: async () => ({
+      getDirectoryHandle: async () => ({
+        getFileHandle: async (name: string) => ({
+          createWritable: async () => ({
+            write: async (data: ArrayBuffer | ArrayBufferView) => {
+              // 拷贝为 ArrayBuffer 支撑的视图，便于 File/Blob 组装
+              chunks.push(Uint8Array.from(
+                data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+              ));
+            },
+            close: async () => {},
+            abort: async () => {},
+          }),
+          getFile: async () => new File(chunks, name),
+        }),
+        removeEntry: async () => { chunks.length = 0; },
+      }),
+    }) } });
+    return chunks;
+  }
+
+  async function seedHlsDual(taskId: string, audioFormat: "fmp4" | "ts") {
+    const vInit = initSegment("v");
+    const aInit = initSegment("a");
+    const v0 = mediaSegment("m0");
+    const a0 = mediaSegment("a0");
+    await putTask({
+      taskId, tabId: 5, sourceUrl: `${BASE}/index.m3u8`, playlistUrl: `${BASE}/v/index.m3u8`,
+      status: "completed", format: "fmp4",
+      plan: { init: { uri: `${BASE}/v/init.mp4` }, segments: [{ uri: `${BASE}/v/seg-0.m4s` }] },
+      totalSegments: 1, completedSegments: 1, totalBytes: v0.length,
+      audio: {
+        format: audioFormat, totalSegments: 1, completedSegments: 1, totalBytes: a0.length, url: `${BASE}/a/index.m3u8`,
+        plan: {
+          init: audioFormat === "fmp4" ? { uri: `${BASE}/a/init.mp4` } : undefined,
+          segments: [{ uri: `${BASE}/a/seg-0.${audioFormat === "fmp4" ? "m4s" : "ts"}` }],
+        },
+      },
+    } as HlsStorageTask);
+    const stored = (type: StoredHlsSegmentType, index: number, uri: string, data: Uint8Array): StoredHlsSegment => {
+      const blob = new Blob([new Uint8Array(data)]);
+      return { taskId, type, index, uri, blob, size: blob.size, downloadedAt: 1 };
+    };
+    await saveSegments([
+      stored("init", 0, `${BASE}/v/init.mp4`, vInit),
+      stored("media", 0, `${BASE}/v/seg-0.m4s`, v0),
+      ...(audioFormat === "fmp4"
+        ? [stored("audio-init", 0, `${BASE}/a/init.mp4`, aInit), stored("audio", 0, `${BASE}/a/seg-0.m4s`, a0)]
+        : [stored("audio", 0, `${BASE}/a/seg-0.ts`, tsBytes(64))]),
+    ]);
+    return { expected: remuxFmp4(concat([vInit, v0]), concat([aInit, a0])) };
+  }
+
+  /** 捕获派发 Blob 的 URL 替身 */
+  function captureBlobs(): Blob[] {
+    const blobs: Blob[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation((object) => {
+      blobs.push(object as Blob);
+      return "blob:remux";
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    return blobs;
+  }
+
+  it("DASH 双轨：合并与导出走流式复用，产物与全量 remuxFmp4 逐字节一致", async () => {
+    const taskId = "dash-stream-remux";
+    const sourceUrl = `${BASE}/dash/manifest.mpd`;
+    const written = stubDisk();
+    const blobs = captureBlobs();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const target = String(input);
+      if (target === sourceUrl) return new Response(DUAL_MPD);
+      if (target.endsWith("audio-init.mp4")) return new Response(initSegment("a"));
+      if (target.endsWith("init.mp4")) return new Response(initSegment("v"));
+      if (target.endsWith("seg-0.m4s")) return new Response(mediaSegment("m0"));
+      return new Response(mediaSegment("a0"));
+    });
+    expect(await send({ type: "OFFSCREEN_START_DASH_TASK", taskId, tabId: 5, sourceUrl })).toEqual({ ok: true });
+    await waitUntil(() => lastDash(taskId)?.export?.status === "saved");
+    const expected = remuxFmp4(
+      concat([initSegment("v"), mediaSegment("m0")]),
+      concat([initSegment("a"), mediaSegment("a0")]),
+    );
+    expect(lastDash(taskId)).toMatchObject({
+      status: "completed",
+      merge: { status: "merged", format: "fmp4", remuxed: true, segmentCount: 2, bytes: expected.length },
+      export: { status: "saved", filename: "VideoDownloader/manifest.mp4" },
+    });
+    expect(Buffer.from(await blobs[0].arrayBuffer()).equals(Buffer.from(expected))).toBe(true);
+    // 暂存文件在保存完成后清理
+    expect(written.length).toBe(0);
+    fetch.mockRestore();
+  });
+
+  it("HLS 双 fMP4 轨：显式 remux 导出与全量 remuxFmp4 一致，旧单轨 fMP4 路径拒绝", async () => {
+    const taskId = "hls-stream-remux";
+    const { expected } = await seedHlsDual(taskId, "fmp4");
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
+    const written = stubDisk();
+    const blobs = captureBlobs();
+    const fetch = vi.spyOn(globalThis, "fetch");
+
+    const stream = (format: string) =>
+      send({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine: "hls", format });
+
+    expect(await stream("remux")).toEqual({ ok: true });
+    await vi.waitFor(async () => expect((await getTask(taskId))?.export?.status).toBe("saved"));
+    expect(await getTask(taskId)).toMatchObject({
+      merge: { status: "merged", format: "fmp4", remuxed: true, segmentCount: 2, bytes: expected.length },
+      export: { status: "saved", filename: "VideoDownloader/index.mp4" },
+    });
+    expect(Buffer.from(await blobs[0].arrayBuffer()).equals(Buffer.from(expected))).toBe(true);
+    expect(written.length).toBe(0);
+
+    // 旧单轨 fMP4 路径拒绝带独立音轨的任务，避免误产出无音频文件
+    const reply = await stream("fmp4");
+    expect(reply).toMatchObject({ ok: false });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("HLS 双轨且音轨为 TS 时拒绝流式复用", async () => {
+    const taskId = "hls-stream-remux-ts-audio";
+    await seedHlsDual(taskId, "ts");
+    await send({ type: "OFFSCREEN_RESUME_TASK", taskId: "missing-recovery-fixture" });
+    stubDisk();
+    expect(await send({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine: "hls", format: "remux" }))
+      .toMatchObject({ ok: false });
+    expect((await getTask(taskId))?.merge).toBeUndefined();
+  });
+});
+
