@@ -214,9 +214,12 @@ Edge `2026-12-09T09-17-58-073Z-36048`）已被强化版运行取代，
 ### 交付与发布边界
 
 - 交付物：两个 0.5.0 商店 ZIP + 本验收报告；源码修复与升级 harness、
-  报告以**本地提交**入库（不 push）。
-- 按约束未执行：git push、打 tag、创建 GitHub Release、商店上架——
+  报告已提交入库并推送至 `origin/main`（验收提交 `6f05865`）。
+- 按约束未执行：打 tag、创建 GitHub Release、商店上架——
   均需单独授权后进行。
-- **远程 CI 待触发**：本次验收全部在本地完成，提交尚未推送，
-  远程 CI 将在获授权推送后触发，其结果不在本报告范围内。
+- **远程 CI 已通过**：验收提交 `6f05865` 推送至 `origin/main` 后自动触发
+  [CI run 48298013704](https://github.com/andonglu/VideoDownloader/actions/runs/48298013704)，
+  全部步骤通过（npm ci / 类型检查 / 单元测试 / 构建 / dist manifest 权限检查 /
+  e2e 脚本语法校验）。仅有一条与本次改动无关的平台公告
+  （GitHub 将 checkout/setup-node v4 强制运行于 Node 24 runner），不影响结果。
 - 历史包（0.3.x / 0.4.0 ZIP）、旧报告与本次新 ZIP 均不入 Git。
