@@ -201,6 +201,33 @@ segment002.m4s
     expect(result.segments[1].key?.method).toBe("AES-128");
   });
 
+  it("只在同一资源的连续 MAP 间推导隐式偏移，显式偏移仍可切回", () => {
+    const maps = ['"init.mp4",BYTERANGE="8@4"', '"./init.mp4",BYTERANGE="8"',
+      '"init.mp4",BYTERANGE="8@4"', '"other.mp4",BYTERANGE="3@0"', '"full.mp4"'];
+    const body = maps.map((map, i) => `#EXT-X-MAP:URI=${map}\n#EXTINF:1,\ns${i}.m4s`).join("\n");
+    const result = parseHlsPlaylist(`#EXTM3U\n#EXT-X-TARGETDURATION:1\n${body}\n#EXT-X-ENDLIST`, BASE_URL);
+    if (result.type !== "media") throw new Error("预期媒体清单");
+    expect(result.segments.map((segment) => segment.map?.byteRange)).toEqual([
+      { length: 8, offset: 4 }, { length: 8, offset: 12 }, { length: 8, offset: 4 },
+      { length: 3, offset: 0 }, undefined,
+    ]);
+    expect(result.segments[3].map?.uri).toBe(new URL("other.mp4", BASE_URL).href);
+  });
+
+  it.each([
+    ['"init.mp4",BYTERANGE="8"'],
+    ['"other.mp4",BYTERANGE="8@0"', '"init.mp4",BYTERANGE="8"'],
+    ['"init.mp4",BYTERANGE="8@0"', '"other.mp4",BYTERANGE="8@0"', '"init.mp4",BYTERANGE="8"'],
+    ['"init.mp4",BYTERANGE="8@0"', '"init.mp4"', '"init.mp4",BYTERANGE="8"'],
+    ['"init.mp4",BYTERANGE=""'],
+    ['"init.mp4",BYTERANGE="0@0"'],
+    ['"init.mp4",BYTERANGE="2@9007199254740991"'],
+    ['"init.mp4",BYTERANGE="1@9007199254740991"', '"init.mp4",BYTERANGE="1"'],
+  ].map((maps) => [maps]))("拒绝无法确定或非法的 MAP 范围 %j", (maps) => {
+    const body = maps.map((map, i) => `#EXT-X-MAP:URI=${map}\n#EXTINF:1,\ns${i}.m4s`).join("\n");
+    expect(() => parseHlsPlaylist(`#EXTM3U\n#EXT-X-TARGETDURATION:1\n${body}`, BASE_URL)).toThrow(/BYTERANGE/);
+  });
+
   it("解析 BYTERANGE", () => {
     const content = `#EXTM3U
 #EXT-X-TARGETDURATION:10

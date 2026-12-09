@@ -128,7 +128,11 @@ function planSegment(
 }
 
 export function planHlsMap(map: HlsMap): HlsFragment {
-  return { uri: map.uri, range: map.byteRange ? toRange(map.byteRange, 0) : undefined };
+  const range = map.byteRange;
+  if (!range) return { uri: map.uri, range: undefined };
+  const start = range.offset;
+  if (start === undefined) throw new Error("EXT-X-MAP 的 BYTERANGE 缺少已解析的偏移");
+  return { uri: map.uri, range: { start, end: start + (range.length - 1) } };
 }
 
 /**

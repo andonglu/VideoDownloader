@@ -702,6 +702,18 @@ describe("直播分卷流式保存（阶段 3）", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it("旧任务中缺省偏移的卷仍按原存储索引导出，不改写历史引用", async () => {
+    const record = fmp4Live();
+    const init = fmp4Init();
+    for (const item of record.video.index.records) item.segment.map!.byteRange = { length: init.size };
+    const index = `map:["init.mp4",0,${init.size}]`;
+    read.mockResolvedValueOnce(initStored(init, index));
+    const source = await prepareLiveVolumeFmp4(record, volumeOf(record, { initIndex: index }));
+    expect(read).toHaveBeenCalledWith("live", "init", index);
+    expect(source.init).toBe(init);
+    expect(record.video.index.records[0].segment.map?.byteRange?.offset).toBeUndefined();
+  });
+
   it("fMP4 分卷拒绝同 URI 但范围与卷引用不一致的 MAP", async () => {
     const record = fmp4Live();
     for (const item of record.video.index.records) item.segment.map!.byteRange = { offset: 16, length: 8 };

@@ -1,7 +1,7 @@
 import type { HlsStorageTask, StoredHlsSegment, StoredHlsSegmentType } from "../types/download";
 import type { StoredDashTask } from "../types/dashStorage";
 import type { StoredLiveTask } from "../types/liveStorage";
-import { liveVolumeInitIndex, type StoredLiveVolume } from "./liveVolumes";
+import { liveVolumeInitIndex, storedLiveVolumeMap, type StoredLiveVolume } from "./liveVolumes";
 import { identityKey, type HlsLiveSegmentIdentity } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import { boxType, readU32 } from "./mp4Box";
@@ -171,7 +171,8 @@ export async function prepareLiveVolumeFmp4(
   if (!volume.initIndex) throw new Error("fMP4 分卷缺少初始化段");
   const parts = volumeParts(record, volume);
   const keys = new Set(volume.segmentKeys);
-  const maps = video.index.records.filter((item) => keys.has(identityKey(item.identity))).map((item) => item.segment.map);
+  const maps = video.index.records.filter((item) => keys.has(identityKey(item.identity)))
+    .map((item) => storedLiveVolumeMap(item.segment.map));
   const expectedIndex = liveVolumeInitIndex(maps[0]);
   if (!expectedIndex || maps.some((map) => liveVolumeInitIndex(map) !== expectedIndex) ||
       (volume.initIndex !== "init" && volume.initIndex !== expectedIndex)) {
@@ -182,7 +183,8 @@ export async function prepareLiveVolumeFmp4(
       storedInit.index !== volume.initIndex || storedInit.uri !== maps[0]?.uri) {
     throw new Error("缺少与分卷一致的 fMP4 初始化段");
   }
-  if (!positiveInteger(storedInit.size) || storedInit.blob?.size !== storedInit.size) {
+  if (!positiveInteger(storedInit.size) || storedInit.blob?.size !== storedInit.size ||
+      (maps[0]?.byteRange && storedInit.size !== maps[0].byteRange.length)) {
     throw new Error("存储的 fMP4 初始化段字节数不符");
   }
   const init = await plainInitBlob(storedInit.blob);

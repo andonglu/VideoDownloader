@@ -283,18 +283,30 @@ function parseKey(
 
 function parseMap(
   attributes: Attributes,
-  baseUrl: string
+  baseUrl: string,
+  previous: HlsMap | undefined
 ): HlsMap {
   if (!attributes.URI) {
     throw new HlsParseError("EXT-X-MAP 缺少 URI");
   }
 
-  return {
-    uri: resolveUri(attributes.URI, baseUrl),
-    byteRange: attributes.BYTERANGE
-      ? parseByteRange(attributes.BYTERANGE)
-      : undefined,
-  };
+  const uri = resolveUri(attributes.URI, baseUrl);
+  if (attributes.BYTERANGE === undefined) return { uri };
+
+  const range = parseByteRange(attributes.BYTERANGE);
+  let offset = range.offset;
+  if (offset === undefined) {
+    // 兼容旧清单的隐式偏移；只接受当前清单中紧前一个同资源 MAP。
+    const priorRange = previous?.byteRange;
+    if (previous?.uri !== uri || priorRange?.offset === undefined) {
+      throw new HlsParseError("EXT-X-MAP 的隐式 BYTERANGE 缺少前序同资源范围");
+    }
+    offset = priorRange.offset + priorRange.length;
+  }
+  if (!Number.isSafeInteger(offset + (range.length - 1))) {
+    throw new HlsParseError("EXT-X-MAP 的 BYTERANGE 超出安全整数范围");
+  }
+  return { uri, byteRange: { offset, length: range.length } };
 }
 
 function parseVariant(
@@ -755,7 +767,7 @@ function parseMediaPlaylist(
         line.slice("#EXT-X-MAP:".length)
       );
 
-      currentMap = parseMap(attributes, baseUrl);
+      currentMap = parseMap(attributes, baseUrl, currentMap);
       continue;
     }
 

@@ -121,6 +121,7 @@ import {
   normalizeLiveVolumeSettings,
   sealLiveVolumeTail,
   trimLiveVolumes,
+  storedLiveVolumeMap,
   type LiveVolumeSettings,
   type StoredLiveVolume,
 } from "./services/liveVolumes";
@@ -4274,11 +4275,15 @@ async function restoreLiveTrack(
         }
       : undefined;
 
-  const index = restoreHlsLiveSegmentIndex(record.index);
+  const records = record.index.records.map((item) => {
+    const map = storedLiveVolumeMap(item.segment.map);
+    return map === item.segment.map ? item : { ...item, segment: { ...item.segment, map } };
+  });
+  const index = restoreHlsLiveSegmentIndex({ ...record.index, records });
   const saved = new Set(segments.filter((segment) => segment.type === record.mediaType && segment.blob)
     .map((segment) => segment.identityKey ?? segment.index));
   // 启动记录可能先写入索引、尚未下载任何分片。保留索引并补抓未落库项。
-  const pending = record.index.records.filter((item) => !saved.has(identityKey(item.identity)));
+  const pending = records.filter((item) => !saved.has(identityKey(item.identity)));
 
   return {
     label: record.label,

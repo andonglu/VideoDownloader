@@ -4,7 +4,7 @@
  *
  * 用法：
  *   node e2e/v05-live-volume.mjs --long     长录场景（TS / fMP4，约 190s 推流）
- *   node e2e/v05-live-volume.mjs --matrix   分卷与故障矩阵 M1..M13
+ *   node e2e/v05-live-volume.mjs --matrix   分卷与故障矩阵 M1..M14
  *   node e2e/v05-live-volume.mjs --compat   兼容场景 C0..C4
  *   缺省（无参数）跑全部；三个开关可组合。
  *
@@ -102,9 +102,13 @@ function sha256File(file) {
 }
 
 /** 按顺序拼接文件内容，得到字节数与 SHA-256（分卷产物对账基准）。 */
-function fingerprint(files) {
+function fingerprint(files, prefix) {
   const hash = createHash("sha256");
   let bytes = 0;
+  if (prefix) {
+    hash.update(prefix);
+    bytes += prefix.length;
+  }
   for (const file of files) {
     const data = fs.readFileSync(file);
     bytes += data.length;
@@ -630,6 +634,31 @@ function uniqueMediaSegmentHits(hits) {
  * - gapAt：仅对绝对序号恰等于 gapAt 的分片 EXTINF 后插 #EXT-X-GAP（HLS 规范无值）。
  */
 const CHANGED_INIT = "init-v2.mp4";
+const RANGED_INIT = "init-ranges.mp4";
+
+function makeRangedInit(streamDir, switches) {
+  const first = fs.readFileSync(path.join(streamDir, "init.mp4"));
+  // 两段都是可独立使用的 init；合法 free box 使第二段长度和哈希不同。
+  const second = Buffer.concat([first, Buffer.from("0000000866726565", "hex")]);
+  return { switches, first, second, resource: Buffer.concat([first, second]), responses: [] };
+}
+
+function injectRangedInitPlaylist(text, { switches: [secondAt, returnAt], first, second }) {
+  const uri = `#EXT-X-MAP:URI="${RANGED_INIT}",BYTERANGE=`;
+  const firstMap = `${uri}"${first.length}@0"`;
+  let sequence = 0;
+  return text.split(/\r?\n/).flatMap((line) => {
+    // 磁盘的 ENDLIST 用于等待夹具就绪；HTTP 保持直播状态，显式点击停止以封末卷。
+    if (line === "#EXT-X-ENDLIST") return [];
+    if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) sequence = Number(line.slice("#EXT-X-MEDIA-SEQUENCE:".length));
+    if (line.startsWith("#EXT-X-MAP:")) return firstMap;
+    if (!line.startsWith("#EXTINF:")) return line;
+    const seq = sequence++;
+    if (seq === secondAt) return [`${uri}"${second.length}"`, line];
+    if (seq === returnAt) return [firstMap, line];
+    return line;
+  }).join("\n");
+}
 
 function injectPlaylist(text, { cuts = [], gapAt = null, initAt = null } = {}) {
   if (!cuts.length && gapAt == null && initAt == null) return text;
@@ -665,7 +694,7 @@ function injectPlaylist(text, { cuts = [], gapAt = null, initAt = null } = {}) {
 }
 
 /** 推流参数：保留全部分片（去掉 delete_segments）供磁盘 SHA-256 对账。 */
-function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack = false, highBitrate = false }) {
+function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack = false, highBitrate = false, keepPlaylist = false }) {
   const g = String(Math.round(25 * keyframeSec));
   const args = [
     "-hide_banner", "-loglevel", "error", "-re",
@@ -676,7 +705,7 @@ function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack 
     "-g", g, "-keyint_min", g, "-sc_threshold", "0",
     "-c:a", "aac", "-b:a", "96k", "-ac", "2",
     ...(highBitrate ? ["-b:v", "36M", "-minrate", "36M", "-maxrate", "36M", "-bufsize", "36M", "-x264-params", "nal-hrd=cbr"] : []),
-    "-f", "hls", "-hls_time", "1", "-hls_list_size", "3",
+    "-f", "hls", "-hls_time", "1", "-hls_list_size", keepPlaylist ? "0" : "3",
   ];
   if (dualTrack) {
     args.push("-map", "0:v", "-map", "1:a",
@@ -696,7 +725,7 @@ function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack 
 // ---------- 场景服务器 / 浏览器 / UI ----------
 const TEST_HTML = fs.readFileSync(path.join(ROOT, "e2e", "v032f-test.html"), "utf8");
 
-async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, collector, requestHits }) {
+async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, rangedInit, collector, requestHits }) {
   const playlistDisk = path.join(streamDir, dualTrack ? "master.m3u8" : "stream.m3u8");
   return startStaticServer({
     root: streamDir,
@@ -707,16 +736,39 @@ async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, 
         handler(req, res) {
           if (!fs.existsSync(playlistDisk)) { res.writeHead(404).end("Not Found"); return; }
           const text = fs.readFileSync(playlistDisk, "utf8");
-          const body = dualTrack ? text : injectPlaylist(text, { cuts, gapAt, initAt });
+          const body = rangedInit ? injectRangedInitPlaylist(text, rangedInit)
+            : dualTrack ? text : injectPlaylist(text, { cuts, gapAt, initAt });
           res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
           res.end(body);
         },
       },
+      ...(rangedInit && { [`/${RANGED_INIT}`]: {
+        handler(req, res) {
+          const { resource } = rangedInit;
+          const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+          const start = Number(match?.[1]);
+          const end = Number(match?.[2]);
+          if (!match || start > end || end >= resource.length) {
+            res.writeHead(416, { "content-range": `bytes */${resource.length}`, "cache-control": "no-store" }).end();
+            return;
+          }
+          res.writeHead(206, {
+            "content-type": "video/mp4", "accept-ranges": "bytes", "cache-control": "no-store",
+            "content-range": `bytes ${start}-${end}/${resource.length}`, "content-length": end - start + 1,
+          });
+          res.end(resource.subarray(start, end + 1));
+        },
+      } }),
     },
     onRequest(req, clean) {
-      requestHits.push({ url: clean, fullUri: `${BASE}${clean}`, at: Date.now(), method: req.method });
+      const hit = { url: clean, fullUri: `${BASE}${clean}`, at: Date.now(), method: req.method };
+      if (rangedInit && clean === `/${RANGED_INIT}`) hit.range = req.headers.range ?? null;
+      requestHits.push(hit);
     },
-    onResponse({ url, status, bytes, sha256 }) {
+    onResponse({ req, url, status, bytes, sha256 }) {
+      if (rangedInit && url === `/${RANGED_INIT}`) {
+        rangedInit.responses.push({ range: req.headers.range ?? null, status, bytes, sha256 });
+      }
       collector.archiveFromHttp({ url, status, bytes, sha256 });
     },
   });
@@ -838,7 +890,13 @@ async function reconcileVolumes(env, rec, { strictUnion = false } = {}) {
     assert.ok(Date.parse(native.startTime) >= exportState.startedAt,
       `原生下载不得早于 intent：卷 ${vol.ordinal} native.startTime=${native.startTime} intent.startedAt=${exportState.startedAt}（${new Date(exportState.startedAt).toISOString()}）差值=${Date.parse(native.startTime) - exportState.startedAt}ms`);
     const initName = env.initAt != null && JSON.parse(vol.segmentKeys[0])[3] >= env.initAt ? CHANGED_INIT : "init.mp4";
-    const files = env.segmentType === "fmp4" ? [path.join(env.streamDir, initName)] : [];
+    let initBytes;
+    if (env.rangedInit) {
+      const { switches: [secondAt, returnAt], first, second } = env.rangedInit;
+      const seq = JSON.parse(vol.segmentKeys[0])[3];
+      initBytes = seq >= secondAt && seq < returnAt ? second : first;
+    }
+    const files = env.segmentType === "fmp4" && !initBytes ? [path.join(env.streamDir, initName)] : [];
     let prevSeq = -1;
     let mediaBytes = 0;
     for (const key of vol.segmentKeys) {
@@ -855,7 +913,7 @@ async function reconcileVolumes(env, rec, { strictUnion = false } = {}) {
       allSeqs.push(seq);
     }
     assert.equal(vol.bytes, mediaBytes, `卷 ${vol.ordinal} bytes 应等于分片字节和`);
-    const expected = fingerprint(files);
+    const expected = fingerprint(files, initBytes);
     assert.equal(exportState.bytes, expected.bytes, `卷 ${vol.ordinal} intent.bytes 应等于拼接字节`);
     assert.equal(native.totalBytes, expected.bytes, `卷 ${vol.ordinal} 原生 totalBytes 应一致`);
     const file = downloadedFile(env, expectedName);
@@ -912,7 +970,7 @@ function checkContinuity(packets, { maxGapSec = 0.5, backwardsToleranceSec = -0.
 }
 
 /** 每卷媒体校验：编码参数、音画同步、时长差、连续性、完整解码。 */
-function verifyVolumeMedia(file, label) {
+function verifyVolumeMedia(file, label, { strictDecode = false } = {}) {
   const probe = probeFile(file);
   const video = probe.streams.find((s) => s.codec_type === "video");
   const audio = probe.streams.find((s) => s.codec_type === "audio");
@@ -939,7 +997,9 @@ function verifyVolumeMedia(file, label) {
   const vSpan = last(vPackets) - first(vPackets);
   const aSpan = last(aPackets) - first(aPackets);
   assert.ok(Math.abs(vSpan - aSpan) <= 0.5, `${label} 音视频时长差应 ≤ 0.5s`);
-  execFileSync(FFMPEG, ["-v", "error", "-i", file, "-f", "null", "-"], { timeout: 300000, maxBuffer: 16 * 1048576 });
+  execFileSync(FFMPEG, ["-v", "error", ...(strictDecode ? ["-xerror"] : []), "-i", file,
+    ...(strictDecode ? ["-map", "0:v:0", "-map", "0:a:0"] : []), "-f", "null", "-"],
+  { timeout: 300000, maxBuffer: 16 * 1048576 });
   return { avStartDiff, durationDiff: Math.abs(vSpan - aSpan), videoPackets: vCont.packets, audioPackets: aCont.packets, maxVideoGap: vCont.maxGap, maxAudioGap: aCont.maxGap };
 }
 
@@ -1407,7 +1467,7 @@ async function verifyReviewVolumes(env, rec) {
   env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
   assert.equal((await nativeDownloads(env.popup)).length, rec.volumes.length, "不得有额外原生下载派发");
   env.evidence.media = env.evidence.downloads.map(({ ordinal, name }) => ({
-    ordinal, ...verifyVolumeMedia(downloadedFile(env, name), name),
+    ordinal, ...verifyVolumeMedia(downloadedFile(env, name), name, { strictDecode: Boolean(env.rangedInit) }),
   }));
 }
 
@@ -1473,6 +1533,56 @@ async function runM12(env) {
     assert.equal(init.requested, true);
   }
   assert.notEqual(before.initIndex, after.initIndex);
+  await verifyReviewVolumes(env, rec);
+}
+
+// M14：同一 URI 的显式 A → 隐式 B → 显式 A；切回必须复用已落库的 A。
+async function runM14(env) {
+  const { switches: [secondAt, returnAt], first, second, resource } = env.rangedInit;
+  const finalized = await waitForPlaylist(path.join(env.streamDir, "stream.m3u8"),
+    (text) => parseM3u8Segments(text).hasEndList, 40000);
+  const { segments } = parseM3u8Segments(finalized);
+  assert.ok(segments.length > returnAt, "夹具必须覆盖两次 MAP 切换");
+  await until("M14 完整录入夹具分片", async () => {
+    const rec = await persistedLiveTask(env.popup, env.taskId);
+    return rec?.segments >= segments.length ? rec : null;
+  }, 40000);
+  await waitVolumeExport(env, 1, ["saved"], 40000);
+  await waitVolumeExport(env, 2, ["saved"], 40000);
+  assert.equal((await persistedLiveTask(env.popup, env.taskId)).status, "recording");
+  await stopRecording(env);
+
+  const rec = await persistedLiveTask(env.popup, env.taskId);
+  assert.deepEqual(rec.volumes.map((v) => v.sealReason), ["init", "init", "stop"]);
+  const seqsByVolume = rec.volumes.map((v) => v.segmentKeys.map((key) => JSON.parse(key)[3]));
+  const seqs = segments.map((s) => s.mediaSequence);
+  assert.deepEqual(seqsByVolume, [seqs.slice(0, secondAt), seqs.slice(secondAt, returnAt), seqs.slice(returnAt)],
+    "每个源分片应恰好落入对应 MAP 的卷，且不重不漏");
+
+  const initUri = `${BASE}/${RANGED_INIT}`;
+  const expectedRanges = [`bytes=0-${first.length - 1}`, `bytes=${first.length}-${resource.length - 1}`];
+  env.evidence.initRequests = env.requestHits.filter(({ url }) => url === `/${RANGED_INIT}` || url === "/init.mp4");
+  assert.deepEqual(env.evidence.initRequests.map(({ fullUri, method, range }) => ({ fullUri, method, range })),
+    expectedRanges.map((range) => ({ fullUri: initUri, method: "GET", range })),
+    "初始化资源总共只应收到两次 GET，各范围恰一次，切回 A 不得重取");
+  const expectedInits = [first, second].map(hashBuffer);
+  assert.notEqual(expectedInits[0].sha256, expectedInits[1].sha256);
+  env.evidence.initResponses = env.rangedInit.responses;
+  assert.deepEqual(env.evidence.initResponses, expectedInits.map((init, i) => ({
+    range: expectedRanges[i], status: 206, ...init,
+  })));
+
+  const [a, b, aAgain] = rec.volumes.map((v) => v.initIndex);
+  assert.ok(a && b && a !== b, "同 URI 的不同字节范围必须有不同 init 索引");
+  assert.equal(aAgain, a, "末卷必须复用第一卷的 init 索引");
+  const stored = (await liveSegmentsMeta(env.popup, env.taskId)).filter((s) => s.type === "init");
+  assert.equal(stored.length, 2, "只应落库两份 init");
+  env.evidence.inits = [a, b].map((index, i) => {
+    const init = stored.find((s) => s.index === index);
+    assert.equal(init?.uri, initUri);
+    assert.equal(init.size, expectedInits[i].bytes);
+    return { index, uri: init.uri, ...expectedInits[i] };
+  });
   await verifyReviewVolumes(env, rec);
 }
 
@@ -1674,6 +1784,7 @@ const SCENARIOS = [
   { id: "M11", group: "matrix", segmentType: "mpegts", duration: 27, highBitrate: true, settings: { enabled: true, maxBytesMiB: 64, maxDurationMin: 1 }, run: runM11 },
   { id: "M12", group: "matrix", segmentType: "fmp4", duration: 22, initAt: 10, settings: MATRIX_SETTINGS, run: runM12 },
   { id: "M13", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8, 16], settings: MATRIX_SETTINGS, run: runM13 },
+  { id: "M14", group: "matrix", segmentType: "fmp4", duration: 22, mapRangeSwitches: [6, 12], settings: MATRIX_SETTINGS, run: runM14 },
   { id: "C0", group: "compat", segmentType: "mpegts", duration: 14, run: runC1 },
   { id: "C1", group: "compat", segmentType: "mpegts", duration: 14, settings: { enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 }, run: runC1 },
   { id: "C2", group: "compat", segmentType: "mpegts", duration: 14, dualTrack: true, settings: MATRIX_SETTINGS, run: runC2 },
@@ -1706,7 +1817,7 @@ async function runScenario(sc) {
       env.profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-profile-"));
       env.downloadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-downloads-"));
       tempDirs.push(env.streamDir, env.profileDir, env.downloadsDir);
-      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack, highBitrate: sc.highBitrate });
+      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack, highBitrate: sc.highBitrate, keepPlaylist: Boolean(sc.mapRangeSwitches) });
       ffmpeg = spawnFfmpeg(env.streamDir, args);
       const playlistRel = sc.dualTrack ? "0/index.m3u8" : "stream.m3u8";
       await waitForPlaylist(path.join(env.streamDir, playlistRel), (t) => parseM3u8Segments(t).segments.length > 0, 30000);
@@ -1715,13 +1826,17 @@ async function runScenario(sc) {
         const init = fs.readFileSync(path.join(env.streamDir, "init.mp4"));
         fs.writeFileSync(path.join(env.streamDir, CHANGED_INIT), Buffer.concat([init, Buffer.from("0000000866726565", "hex")]));
       }
+      if (sc.mapRangeSwitches) {
+        // 非滑动清单让每个含隐式 MAP 的快照都保有前序显式 MAP。
+        env.rangedInit = makeRangedInit(env.streamDir, sc.mapRangeSwitches);
+      }
       collector = startPlaylistCollector(path.join(env.streamDir, playlistRel), {
         baseUrl: `${BASE}/${playlistRel}`,
         streamDir: path.join(env.streamDir, sc.dualTrack ? "0" : ""),
       });
       env.collector = collector;
       env.requestHits = [];
-      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, initAt: sc.initAt, collector, requestHits: env.requestHits });
+      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, initAt: sc.initAt, rangedInit: env.rangedInit, collector, requestHits: env.requestHits });
       const launched = await launchBrowser(env.profileDir, env.downloadsDir);
       env.context = launched.context;
       env.popup = await openPopup(env.context, launched.extensionId);

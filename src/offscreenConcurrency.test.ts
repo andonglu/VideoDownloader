@@ -1287,10 +1287,10 @@ describe("Offscreen 直播停止提交屏障", () => {
     }
   }, 10_000);
 
-  it("同一快照内按 MAP 字节范围分卷，切回旧 MAP 时复用已落库的 init", async () => {
-    const taskId = "live-volume-map-range";
-    const mixed = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + [0, 8, 0].map((offset, i) =>
-      `#EXT-X-MAP:URI="init.mp4",BYTERANGE="8@${offset}"\n#EXTINF:1,\nmedia-${i}.m4s\n`
+  it.each([["8@8"], ["8"]])("MAP 范围 %s 与请求、入库内容一致，切回旧 MAP 时复用 init", async (secondRange) => {
+    const taskId = `live-volume-map-range-${secondRange}`;
+    const mixed = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + ["8@0", secondRange, "8@0"].map((range, i) =>
+      `#EXT-X-MAP:URI="init.mp4",BYTERANGE="${range}"\n#EXTINF:1,\nmedia-${i}.m4s\n`
     ).join("");
     const ranges: (string | null)[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {

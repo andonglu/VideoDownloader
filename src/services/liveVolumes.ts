@@ -79,7 +79,14 @@ export function liveVolumeSealReason(
 export function liveVolumeInitIndex(map: HlsMap | undefined): string | undefined {
   if (!map) return undefined;
   const range = map.byteRange;
-  return `map:${JSON.stringify([map.uri, range ? (range.offset ?? 0) : null, range?.length ?? null])}`;
+  if (range && range.offset === undefined) throw new Error("EXT-X-MAP 的 BYTERANGE 缺少已解析的偏移");
+  return `map:${JSON.stringify([map.uri, range?.offset ?? null, range?.length ?? null])}`;
+}
+
+/** 只用于解释旧版本已落库的卷：当时缺省偏移实际下载的是 0。 */
+export function storedLiveVolumeMap(map: HlsMap | undefined): HlsMap | undefined {
+  if (!map?.byteRange || map.byteRange.offset !== undefined) return map;
+  return { ...map, byteRange: { ...map.byteRange, offset: 0 } };
 }
 
 /** discontinuity 序号或 EXT-X-MAP 变化时强制切卷；gap 不切。 */
@@ -88,7 +95,7 @@ export function liveVolumeForcedCut(
   next: HlsLiveSegmentRecord
 ): "discontinuity" | "init" | undefined {
   if (!previous) return undefined;
-  if (liveVolumeInitIndex(previous.segment.map) !== liveVolumeInitIndex(next.segment.map)) return "init";
+  if (liveVolumeInitIndex(storedLiveVolumeMap(previous.segment.map)) !== liveVolumeInitIndex(next.segment.map)) return "init";
   if (previous.identity.discontinuitySequence !== next.identity.discontinuitySequence) return "discontinuity";
   return undefined;
 }
