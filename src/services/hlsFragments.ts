@@ -12,6 +12,7 @@
  */
 import type {
   HlsByteRange,
+  HlsMap,
   HlsMediaPlaylist,
   HlsSegment,
 } from "../types/hls";
@@ -126,6 +127,10 @@ function planSegment(
     : { uri: segment.uri, range };
 }
 
+export function planHlsMap(map: HlsMap): HlsFragment {
+  return { uri: map.uri, range: map.byteRange ? toRange(map.byteRange, 0) : undefined };
+}
+
 /**
  * 把媒体播放列表规划为初始化段与媒体分片。
  */
@@ -143,14 +148,7 @@ export function planHlsFragments(
     (segment) => segment.map
   )?.map;
 
-  const init: HlsFragment | undefined = map
-    ? {
-        uri: map.uri,
-        range: map.byteRange
-          ? toRange(map.byteRange, 0)
-          : undefined,
-      }
-    : undefined;
+  const init = map ? planHlsMap(map) : undefined;
 
   const hasTimelineBreaks = playlist.segments.some((segment, index, all) =>
     segment.gap || (index > 0 && segment.discontinuitySequence !== all[index - 1].discontinuitySequence)

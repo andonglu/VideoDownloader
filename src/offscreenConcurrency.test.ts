@@ -1287,6 +1287,45 @@ describe("Offscreen 直播停止提交屏障", () => {
     }
   }, 10_000);
 
+  it("同一快照内按 MAP 字节范围分卷，切回旧 MAP 时复用已落库的 init", async () => {
+    const taskId = "live-volume-map-range";
+    const mixed = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + [0, 8, 0].map((offset, i) =>
+      `#EXT-X-MAP:URI="init.mp4",BYTERANGE="8@${offset}"\n#EXTINF:1,\nmedia-${i}.m4s\n`
+    ).join("");
+    const ranges: (string | null)[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+      const url = String(input);
+      if (url.endsWith(".m3u8")) return new Response(mixed);
+      if (url.endsWith("init.mp4")) {
+        const range = new Headers(options?.headers).get("Range");
+        ranges.push(range);
+        const start = range === "bytes=0-7" ? 0 : 8;
+        return new Response(new Uint8Array(8).fill(start), { status: 206, headers: { "Content-Range": `bytes ${start}-${start + 7}/16` } });
+      }
+      return new Response(new Uint8Array(8));
+    });
+    try {
+      expect(await startLive(taskId, { enabled: true })).toEqual({ ok: true });
+      await waitUntil(() => lastLive(taskId)?.segments === 3);
+      expect(await stopLive(taskId)).toEqual({ ok: true });
+      const stored = await getLiveTask(taskId);
+      const indexes = stored?.volumes?.map((volume) => volume.initIndex);
+      expect(indexes).toEqual([`map:["${BASE}/init.mp4",0,8]`, `map:["${BASE}/init.mp4",8,8]`, `map:["${BASE}/init.mp4",0,8]`]);
+      expect(stored?.volumes?.map((volume) => volume.sealReason)).toEqual(["init", "init", "stop"]);
+      expect(stored?.bytes).toBe(40);
+      expect(ranges).toEqual(["bytes=0-7", "bytes=8-15"]);
+      const inits = (await hlsStorage.getSegments(taskId)).filter((item) => item.type === "init");
+      expect(inits).toHaveLength(2);
+      for (const [i, index] of indexes!.entries()) {
+        const init = inits.find((item) => item.index === index)!;
+        expect([...new Uint8Array(await init.blob.arrayBuffer())]).toEqual(Array(8).fill(i === 1 ? 8 : 0));
+      }
+    } finally {
+      await stopLive(taskId);
+      await waitUntil(() => !defaultTaskIoLock.isHeld(taskId));
+    }
+  });
+
   it("等待初始化元数据，即使旧写入失败也尝试提交；终态失败可重试且不放行新工作", async () => {
     const taskId = "stop-live-retry";
     const initialEntered = gate();

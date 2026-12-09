@@ -33,6 +33,7 @@ import { defaultTaskIoLock } from "./services/taskIoLock";
 import { pickAudioRendition } from "./services/hlsAudio";
 import {
   planHlsFragments,
+  planHlsMap,
   type HlsFragmentPlan,
 } from "./services/hlsFragments";
 import {
@@ -115,6 +116,7 @@ import {
   createLiveVolume,
   liveVolumeFilename,
   liveVolumeForcedCut,
+  liveVolumeInitIndex,
   liveVolumeSealReason,
   normalizeLiveVolumeSettings,
   sealLiveVolumeTail,
@@ -3551,6 +3553,34 @@ async function downloadLiveInit(
   });
 }
 
+async function loadLiveVolumeInit(
+  runtime: LiveRuntime,
+  track: LiveTrackRuntime,
+  map: NonNullable<HlsLiveSegmentRecord["segment"]["map"]>,
+  index: string,
+  signal: AbortSignal,
+  alive: () => boolean
+): Promise<SegmentDownloadResult | undefined> {
+  const stored = await getSegment(runtime.taskId, track.initType, index);
+  if (!alive()) return;
+  if (stored) {
+    if (stored.uri !== map.uri || !stored.blob?.size || stored.blob.size !== stored.size) {
+      throw new Error(`${track.label}分卷初始化段存储不一致`);
+    }
+    return { uri: stored.uri, ok: true, bytes: stored.size, blob: stored.blob, retries: 0, outcome: "success" };
+  }
+
+  const [result] = await downloadSegments([planHlsMap(map)], { concurrency: 1, maxRetries: MAX_RETRIES, signal });
+  if (!alive()) return;
+  if (!result.ok) throw segmentFailure(result, `${track.label}初始化段下载失败：`);
+  if (!result.blob?.size) throw new Error(`${track.label}初始化段为空`);
+  await trackLiveWrite(runtime, async () => {
+    await persistLiveSegment(runtime.taskId, track.initType, index, map.uri, result, true);
+    track.bytes += result.bytes;
+  });
+  return result;
+}
+
 function liveTrackSpec(
   track: LiveTrackRuntime,
   records: HlsLiveSegmentRecord[]
@@ -3576,13 +3606,7 @@ async function runLiveTrack(
   signal: AbortSignal,
   alive: () => boolean
 ): Promise<{ failed: number }> {
-  await downloadLiveInit(
-    runtime,
-    track,
-    playlist,
-    signal,
-    alive
-  );
+  if (!runtime.volumes) await downloadLiveInit(runtime, track, playlist, signal, alive);
 
   if (!alive()) return { failed: 0 };
 
@@ -3597,14 +3621,37 @@ async function runLiveTrack(
   const added = [...track.pending, ...refreshed];
   track.pending = [];
 
-  if (added.length === 0) return { failed: 0 };
+  let failed = 0;
+  for (let start = 0; start < added.length && alive(); ) {
+    const map = added[start].segment.map;
+    const initIndex = runtime.volumes ? liveVolumeInitIndex(map) : undefined;
+    // 一份快照可以包含多个 MAP；按媒体顺序分组，用各自的 init 解析 CENC。
+    let end = start + 1;
+    if (runtime.volumes) {
+      while (end < added.length && liveVolumeInitIndex(added[end].segment.map) === initIndex) end += 1;
+    } else {
+      end = added.length;
+    }
+    const group = added.slice(start, end);
+    start = end;
+    const init = map && initIndex ? await loadLiveVolumeInit(runtime, track, map, initIndex, signal, alive) : track.init;
+    if (!alive()) break;
+    failed += await downloadLiveMediaGroup(runtime, track, group, init, initIndex, signal, alive);
+  }
+  return { failed };
+}
 
-  const cenc = await cencTrackEncryption(
-    liveTrackSpec(track, added),
-    track.init
-  );
-
-  if (!alive()) return { failed: 0 };
+async function downloadLiveMediaGroup(
+  runtime: LiveRuntime,
+  track: LiveTrackRuntime,
+  added: HlsLiveSegmentRecord[],
+  init: SegmentDownloadResult | undefined,
+  initIndex: string | undefined,
+  signal: AbortSignal,
+  alive: () => boolean
+): Promise<number> {
+  const cenc = await cencTrackEncryption(liveTrackSpec(track, added), init);
+  if (!alive()) return 0;
 
   const specs = added.map((record) => record.fragment);
 
@@ -3631,7 +3678,7 @@ async function runLiveTrack(
         track.segments += 1;
         track.bytes += result.bytes;
         if (runtime.volumes && runtime.volumeSettings) {
-          appendLiveVolumeSegment(runtime, record, result.bytes);
+          appendLiveVolumeSegment(runtime, record, result.bytes, initIndex);
         }
       });
       if (runtime.volumes) enqueueLiveVolumeSaves(runtime.taskId);
@@ -3643,7 +3690,7 @@ async function runLiveTrack(
 
   const denied = accessDeniedSegment(results);
   if (alive() && denied) throw segmentFailure(denied, `${track.label}分片下载失败：`);
-  return { failed };
+  return failed;
 }
 
 /**
@@ -4171,7 +4218,7 @@ function stopLiveTask(taskId: string): Promise<LiveStopResult> {
         track.index.records = track.index.records.filter((item) => saved.has(identityKey(item.identity)));
         track.segments = track.index.records.length;
         track.bytes = track.index.records.reduce((sum, item) => sum + saved.get(identityKey(item.identity))!, 0)
-          + (segments.find((s) => s.type === track.initType && s.blob)?.size ?? 0);
+          + segments.reduce((sum, s) => sum + (s.type === track.initType && s.blob ? s.size : 0), 0);
       }
       record.segments = next.segments = record.video.segments;
       record.audioSegments = next.audioSegments = record.audio?.segments ?? 0;
@@ -4212,7 +4259,7 @@ async function restoreLiveTrack(
   const segments = await getSegments(taskId);
   const storedInit = segments.find(
     (segment) =>
-      segment.type === record.initType && segment.blob
+      segment.type === record.initType && segment.index === "init" && segment.blob
   );
 
   const init: SegmentDownloadResult | undefined =
@@ -4397,7 +4444,8 @@ async function updateStoredLiveTask(
 function appendLiveVolumeSegment(
   runtime: LiveRuntime,
   record: HlsLiveSegmentRecord,
-  bytes: number
+  bytes: number,
+  initIndex: string | undefined
 ): void {
   const volumes = runtime.volumes!;
   const settings = runtime.volumeSettings!;
@@ -4405,7 +4453,7 @@ function appendLiveVolumeSegment(
   if (tail && !tail.sealReason) {
     const lastKey = tail.segmentKeys[tail.segmentKeys.length - 1];
     const previous = lastKey ? runtime.video.index.byKey.get(lastKey) : undefined;
-    const forced = liveVolumeForcedCut(previous, record);
+    const forced = liveVolumeForcedCut(previous, record) ?? (tail.initIndex !== initIndex ? "init" : undefined);
     if (forced) {
       tail.sealReason = forced;
       tail = undefined;
@@ -4414,7 +4462,7 @@ function appendLiveVolumeSegment(
     tail = undefined;
   }
   if (!tail) {
-    tail = createLiveVolume(volumes.length + 1, record.segment.map ? "init" : undefined);
+    tail = createLiveVolume(volumes.length + 1, initIndex);
     volumes.push(tail);
   }
   tail.segmentKeys.push(identityKey(record.identity));

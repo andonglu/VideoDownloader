@@ -3,6 +3,7 @@
  * 停止收敛裁剪与落盘命名。不触碰 IndexedDB / chrome API，便于单测。
  */
 import type { HlsExportState } from "../types/download";
+import type { HlsMap } from "../types/hls";
 import { identityKey, type HlsLiveSegmentRecord } from "./hlsLiveSegments";
 
 export const LIVE_VOLUME_SETTINGS_KEY = "liveVolumeSettings";
@@ -74,13 +75,20 @@ export function liveVolumeSealReason(
   return undefined;
 }
 
+/** 分卷初始化段按资源和字节范围落库，不覆盖旧卷引用。 */
+export function liveVolumeInitIndex(map: HlsMap | undefined): string | undefined {
+  if (!map) return undefined;
+  const range = map.byteRange;
+  return `map:${JSON.stringify([map.uri, range ? (range.offset ?? 0) : null, range?.length ?? null])}`;
+}
+
 /** discontinuity 序号或 EXT-X-MAP 变化时强制切卷；gap 不切。 */
 export function liveVolumeForcedCut(
   previous: HlsLiveSegmentRecord | undefined,
   next: HlsLiveSegmentRecord
 ): "discontinuity" | "init" | undefined {
   if (!previous) return undefined;
-  if (JSON.stringify(previous.segment.map ?? null) !== JSON.stringify(next.segment.map ?? null)) return "init";
+  if (liveVolumeInitIndex(previous.segment.map) !== liveVolumeInitIndex(next.segment.map)) return "init";
   if (previous.identity.discontinuitySequence !== next.identity.discontinuitySequence) return "discontinuity";
   return undefined;
 }

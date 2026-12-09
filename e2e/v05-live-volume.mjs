@@ -4,8 +4,8 @@
  *
  * 用法：
  *   node e2e/v05-live-volume.mjs --long     长录场景（TS / fMP4，约 190s 推流）
- *   node e2e/v05-live-volume.mjs --matrix   故障矩阵 M1..M10
- *   node e2e/v05-live-volume.mjs --compat   兼容场景 C1..C4
+ *   node e2e/v05-live-volume.mjs --matrix   分卷与故障矩阵 M1..M13
+ *   node e2e/v05-live-volume.mjs --compat   兼容场景 C0..C4
  *   缺省（无参数）跑全部；三个开关可组合。
  *
  * 环境变量：
@@ -257,14 +257,14 @@ async function attachOffscreen(context, popup, documentUrl) {
  *   cleanup           暂存 removeEntry（reject 一次）
  * 直播分片进 IDB 不进 OPFS，录制期首个暂存写入即卷 1，按 ordinal 精确定位。
  */
-async function armLiveGate(env, { phase, action = "cancel", ordinal = 1 }) {
+async function armLiveGate(env, { phase, action = "cancel", ordinal = 1, journalFaults }) {
   const contexts = await offscreenContexts(env.popup);
   assert.ok(contexts.length, "缺少 Offscreen 文档");
   const target = await attachOffscreen(env.context, env.popup, contexts[0].documentUrl);
-  const config = { taskId: env.taskId, phase, action, ordinal };
+  const config = { taskId: env.taskId, phase, action, ordinal, journalFaults };
   try {
-    await target.evaluate(`(${(({ taskId, phase, action, ordinal }) => {
-      const gate = globalThis.__vdLiveGate = { aborts: 0 };
+    await target.evaluate(`(${(({ taskId, phase, action, ordinal, journalFaults }) => {
+      const gate = globalThis.__vdLiveGate = { hits: [] };
       const undo = [];
       let resume;
       const stageName = (name) => /^[a-f0-9-]{36}\.(ts|mp4)$/i.test(name);
@@ -273,12 +273,11 @@ async function armLiveGate(env, { phase, action = "cancel", ordinal = 1 }) {
         object[method] = wrapper(original);
         undo.push(() => { object[method] = original; });
       };
-      const enter = (detail = {}) => { gate.hit = { phase, ...detail }; };
+      const enter = (detail = {}) => { gate.hits.push(gate.hit = { phase, ...detail }); };
       const pause = (detail) => { enter(detail); return new Promise((resolve) => { resume = resolve; }); };
       gate.release = () => { resume?.(); return true; };
       gate.dispose = () => { while (undo.length) undo.pop()(); return gate.release(); };
-      const volumeExport = (record) =>
-        record?.volumes?.find((v) => v.ordinal === ordinal)?.export;
+      const faults = journalFaults ?? [{ phase, ordinal }];
       patch(FileSystemFileHandle.prototype, "createWritable", (original) => async function (...args) {
         const writable = await original.apply(this, args);
         if (!stageName(this.name)) return writable;
@@ -302,20 +301,25 @@ async function armLiveGate(env, { phase, action = "cancel", ordinal = 1 }) {
           },
         });
       };
-      if (phase === "staging-journal" || phase === "terminal-journal") {
+      if (faults.some((fault) => fault.phase.endsWith("-journal"))) {
         patch(IDBObjectStore.prototype, "put", (original) => function (record, ...args) {
           const request = original.call(this, record, ...args);
-          const state = volumeExport(record);
-          if (gate.hit || this.name !== "liveTasks" || record?.taskId !== taskId || !state?.streamStage) return request;
-          const boundary = state.status === "saved" ? "terminal-journal"
-            : state.status === "saving" && !state.attemptUrl ? "staging-journal" : null;
-          if (boundary !== phase) return request;
-          const detail = { stage: state.streamStage, url: state.attemptUrl };
-          if (action === "abort-idb") {
-            enter(detail);
-            this.transaction.abort();
-          } else {
-            deferCallback(this.transaction, IDBTransaction.prototype, "oncomplete", detail);
+          if (this.name !== "liveTasks" || record?.taskId !== taskId) return request;
+          for (const fault of faults) {
+            if (gate.hits.some((hit) => hit.ordinal === fault.ordinal && hit.phase === fault.phase)) continue;
+            const state = record.volumes?.find((v) => v.ordinal === fault.ordinal)?.export;
+            if (!state?.streamStage) continue;
+            const boundary = state.status === "saved" ? "terminal-journal"
+              : state.status === "saving" && !state.attemptUrl ? "staging-journal" : null;
+            if (boundary !== fault.phase) continue;
+            const detail = { phase: boundary, ordinal: fault.ordinal, stage: state.streamStage, url: state.attemptUrl };
+            if (action === "abort-idb") {
+              enter(detail);
+              this.transaction.abort();
+            } else {
+              deferCallback(this.transaction, IDBTransaction.prototype, "oncomplete", detail);
+            }
+            break;
           }
           return request;
         });
@@ -334,6 +338,7 @@ async function armLiveGate(env, { phase, action = "cancel", ordinal = 1 }) {
     return {
       target,
       hit: () => target.evaluate("globalThis.__vdLiveGate?.hit ?? null"),
+      hits: () => target.evaluate("globalThis.__vdLiveGate.hits"),
       release: () => target.evaluate("globalThis.__vdLiveGate?.release() ?? false"),
       async dispose() {
         await target.evaluate("globalThis.__vdLiveGate?.dispose() ?? false").catch(() => {});
@@ -624,13 +629,16 @@ function uniqueMediaSegmentHits(hits) {
  *   窗口整体滑过 cut 后仍插在窗口首片前，保证 discontinuitySequence 稳定。
  * - gapAt：仅对绝对序号恰等于 gapAt 的分片 EXTINF 后插 #EXT-X-GAP（HLS 规范无值）。
  */
-function injectPlaylist(text, { cuts = [], gapAt = null } = {}) {
-  if (!cuts.length && gapAt == null) return text;
+const CHANGED_INIT = "init-v2.mp4";
+
+function injectPlaylist(text, { cuts = [], gapAt = null, initAt = null } = {}) {
+  if (!cuts.length && gapAt == null && initAt == null) return text;
   const out = [];
   let mediaSequence = 0;
   let segIndex = 0;
   const inserted = new Set();
   let gapInserted = false;
+  let initInserted = false;
   for (const line of String(text).split(/\r?\n/)) {
     if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
       mediaSequence = Number(line.slice("#EXT-X-MEDIA-SEQUENCE:".length));
@@ -639,6 +647,10 @@ function injectPlaylist(text, { cuts = [], gapAt = null } = {}) {
     }
     if (line.startsWith("#EXTINF:")) {
       const absSeq = mediaSequence + segIndex;
+      if (initAt != null && absSeq >= initAt && !initInserted) {
+        out.push(`#EXT-X-MAP:URI="${CHANGED_INIT}"`);
+        initInserted = true;
+      }
       for (const cut of cuts) {
         if (absSeq >= cut && !inserted.has(cut)) { out.push("#EXT-X-DISCONTINUITY"); inserted.add(cut); }
       }
@@ -653,7 +665,7 @@ function injectPlaylist(text, { cuts = [], gapAt = null } = {}) {
 }
 
 /** 推流参数：保留全部分片（去掉 delete_segments）供磁盘 SHA-256 对账。 */
-function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack = false }) {
+function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack = false, highBitrate = false }) {
   const g = String(Math.round(25 * keyframeSec));
   const args = [
     "-hide_banner", "-loglevel", "error", "-re",
@@ -663,6 +675,7 @@ function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack 
     "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p",
     "-g", g, "-keyint_min", g, "-sc_threshold", "0",
     "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ...(highBitrate ? ["-b:v", "36M", "-minrate", "36M", "-maxrate", "36M", "-bufsize", "36M", "-x264-params", "nal-hrd=cbr"] : []),
     "-f", "hls", "-hls_time", "1", "-hls_list_size", "3",
   ];
   if (dualTrack) {
@@ -683,7 +696,7 @@ function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack 
 // ---------- 场景服务器 / 浏览器 / UI ----------
 const TEST_HTML = fs.readFileSync(path.join(ROOT, "e2e", "v032f-test.html"), "utf8");
 
-async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, collector, requestHits }) {
+async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, collector, requestHits }) {
   const playlistDisk = path.join(streamDir, dualTrack ? "master.m3u8" : "stream.m3u8");
   return startStaticServer({
     root: streamDir,
@@ -694,7 +707,7 @@ async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, collecto
         handler(req, res) {
           if (!fs.existsSync(playlistDisk)) { res.writeHead(404).end("Not Found"); return; }
           const text = fs.readFileSync(playlistDisk, "utf8");
-          const body = dualTrack ? text : injectPlaylist(text, { cuts, gapAt });
+          const body = dualTrack ? text : injectPlaylist(text, { cuts, gapAt, initAt });
           res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
           res.end(body);
         },
@@ -810,7 +823,6 @@ async function reconcileVolumes(env, rec, { strictUnion = false } = {}) {
   assert.equal(completed.length, rec.volumes.length, "已完成原生下载数应等于卷数");
   const snapshot = env.collector.snapshot();
   const bySeq = new Map(snapshot.segments.map((s) => [s.mediaSequence, s]));
-  const initFile = env.segmentType === "fmp4" ? path.join(env.streamDir, "init.mp4") : null;
   const allSeqs = [];
   const evidence = [];
   for (const vol of rec.volumes) {
@@ -825,7 +837,8 @@ async function reconcileVolumes(env, rec, { strictUnion = false } = {}) {
     assert.equal(exportState.chromeDownloadId, native.id, "chromeDownloadId 应一致");
     assert.ok(Date.parse(native.startTime) >= exportState.startedAt,
       `原生下载不得早于 intent：卷 ${vol.ordinal} native.startTime=${native.startTime} intent.startedAt=${exportState.startedAt}（${new Date(exportState.startedAt).toISOString()}）差值=${Date.parse(native.startTime) - exportState.startedAt}ms`);
-    const files = initFile ? [initFile] : [];
+    const initName = env.initAt != null && JSON.parse(vol.segmentKeys[0])[3] >= env.initAt ? CHANGED_INIT : "init.mp4";
+    const files = env.segmentType === "fmp4" ? [path.join(env.streamDir, initName)] : [];
     let prevSeq = -1;
     let mediaBytes = 0;
     for (const key of vol.segmentKeys) {
@@ -1390,6 +1403,115 @@ async function runM10(env) {
   env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
 }
 
+async function verifyReviewVolumes(env, rec) {
+  env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
+  assert.equal((await nativeDownloads(env.popup)).length, rec.volumes.length, "不得有额外原生下载派发");
+  env.evidence.media = env.evidence.downloads.map(({ ordinal, name }) => ({
+    ordinal, ...verifyVolumeMedia(downloadedFile(env, name), name),
+  }));
+}
+
+// M11：以真实的高码率 TS 达到 UI 支持的最低字节阈值，不降低生产下限。
+async function runM11(env) {
+  await waitVolumeExport(env, 1, ["saved"], 40000);
+  const active = await persistedLiveTask(env.popup, env.taskId);
+  assert.equal(active.status, "recording");
+  assert.equal(active.volumes[0].sealReason, "bytes");
+  await waitStopped(env);
+  const rec = await persistedLiveTask(env.popup, env.taskId);
+  assert.equal(rec.volumeSettings.maxBytesMiB, 64);
+  const threshold = 64 * 1024 * 1024;
+  assert.deepEqual(rec.volumes.map((v) => v.sealReason), ["bytes", "stop"]);
+  const [first, tail] = rec.volumes;
+  const segment = (await liveSegmentsMeta(env.popup, env.taskId)).find((s) => s.identityKey === first.segmentKeys.at(-1));
+  assert.ok(segment?.size > 0, "必须找到触发封卷的末片");
+  assert.ok(first.bytes >= threshold && first.bytes - segment.size < threshold, "达到字节阈值的首片应结束本卷");
+  assert.ok(first.duration < rec.volumeSettings.maxDurationMin * 60 && tail.bytes < threshold);
+  env.evidence.threshold = { bytes: threshold, beforeLastSegment: first.bytes - segment.size, afterLastSegment: first.bytes, duration: first.duration };
+  await verifyReviewVolumes(env, rec);
+}
+
+// M12：仅切换 EXT-X-MAP，不注入 discontinuity；按卷验证对应 init 的真实字节。
+async function runM12(env) {
+  await waitVolumeExport(env, 1, ["saved"], 40000);
+  const active = await persistedLiveTask(env.popup, env.taskId);
+  assert.equal(active.status, "recording");
+  assert.equal(active.volumes[0].sealReason, "init");
+  await waitStopped(env);
+  const rec = await persistedLiveTask(env.popup, env.taskId);
+  assert.deepEqual(rec.volumes.map((v) => v.sealReason), ["init", "stop"]);
+  const [before, after] = rec.volumes;
+  const sequence = (key) => JSON.parse(key)[3];
+  assert.equal(sequence(before.segmentKeys.at(-1)), env.initAt - 1);
+  assert.equal(sequence(after.segmentKeys[0]), env.initAt);
+  const stored = await liveSegmentsMeta(env.popup, env.taskId);
+  const natives = await nativeDownloads(env.popup);
+  const bySeq = new Map(env.collector.snapshot().segments.map((s) => [s.mediaSequence, s]));
+  env.evidence.inits = rec.volumes.map((vol, i) => {
+    const name = i === 0 ? "init.mp4" : CHANGED_INIT;
+    const init = stored.find((s) => s.index === vol.initIndex);
+    const expectedUri = `${BASE}/${name}`;
+    const { bytes, sha256 } = fingerprint([path.join(env.streamDir, name)]);
+    const expectedFile = fingerprint([name, ...vol.segmentKeys.map((key) => bySeq.get(sequence(key)).uri)]
+      .map((relative) => path.join(env.streamDir, relative)));
+    const native = natives.find((n) => n.id === vol.export.chromeDownloadId);
+    const output = downloadedFile(env, `${env.stem}-v${vol.ordinal}.mp4`);
+    return {
+      ordinal: vol.ordinal, sealReason: vol.sealReason, index: vol.initIndex,
+      firstSequence: sequence(vol.segmentKeys[0]), lastSequence: sequence(vol.segmentKeys.at(-1)),
+      expectedUri, expectedInitBytes: bytes, expectedInitSha256: sha256, storedUri: init?.uri, storedBytes: init?.size,
+      requested: env.requestHits.some((hit) => hit.fullUri === expectedUri && hit.method === "GET"),
+      nativeId: native?.id, nativeState: native?.state, expectedFile,
+      actualFile: { bytes: fs.statSync(output).size, sha256: sha256File(output) },
+    };
+  });
+  assert.notEqual(env.evidence.inits[0].expectedInitSha256, env.evidence.inits[1].expectedInitSha256);
+  for (const init of env.evidence.inits) {
+    assert.deepEqual(init.actualFile, init.expectedFile, `卷 ${init.ordinal} 的落盘字节必须含对应的初始化段`);
+    assert.equal(init.storedUri, init.expectedUri);
+    assert.equal(init.storedBytes, init.expectedInitBytes);
+    assert.equal(init.requested, true);
+  }
+  assert.notEqual(before.initIndex, after.initIndex);
+  await verifyReviewVolumes(env, rec);
+}
+
+// M13：相邻两卷分别在派发前、派发后中断 journal，独立重试/确认。
+async function runM13(env) {
+  const journalFaults = [{ phase: "staging-journal", ordinal: 1 }, { phase: "terminal-journal", ordinal: 2 }];
+  const gate = env.gate = await armLiveGate(env, { action: "abort-idb", journalFaults });
+  const failed = await waitVolumeExport(env, 1, ["failed"], 40000);
+  const unknown = await waitVolumeExport(env, 2, ["unknown"], 40000);
+  const hits = await gate.hits();
+  env.evidence.beforeRecovery = { hits, first: failed.export, second: unknown.export };
+  assert.deepEqual(hits.map(({ ordinal, phase }) => ({ ordinal, phase })), journalFaults);
+  assert.ok(!failed.export.attemptUrl && unknown.export.attemptUrl === hits[1].url);
+  const before = await nativeDownloads(env.popup);
+  assert.equal(before.length, 1, "卷 1 未派发；卷 2 应已派发一次");
+  assert.equal(before[0].state, "complete");
+  assert.equal(before[0].url, unknown.export.attemptUrl);
+  assert.equal(path.basename(before[0].filename), `${env.stem}-v2.ts`);
+  await gate.dispose(); env.gate = null;
+  await env.card.getByRole("button", { name: "重试保存卷 1", exact: true }).click();
+  const retried = await waitVolumeExport(env, 1, ["saved"]);
+  const stillUnknown = await persistedLiveTask(env.popup, env.taskId);
+  assert.equal(stillUnknown.status, "recording");
+  assert.deepEqual(stillUnknown.volumes[1].export, unknown.export, "重试卷 1 不改变卷 2 的回执");
+  const afterRetry = await nativeDownloads(env.popup);
+  assert.deepEqual(afterRetry.map((n) => n.id).sort(), [before[0].id, retried.export.chromeDownloadId].sort());
+  await env.card.getByRole("button", { name: "确认卷 2 保存结果", exact: true }).click();
+  const confirmed = await waitVolumeExport(env, 2, ["saved"]);
+  assert.equal(confirmed.export.chromeDownloadId, before[0].id);
+  assert.deepEqual(await nativeDownloads(env.popup), afterRetry, "确认卷 2 不得再次派发");
+  env.evidence.recovery = { originalDownloadId: before[0].id, retried: retried.export, confirmed: confirmed.export };
+  await stopRecording(env);
+  const rec = await persistedLiveTask(env.popup, env.taskId);
+  assert.deepEqual(rec.volumes.map((vol) => vol.sealReason), ["discontinuity", "discontinuity", "stop"]);
+  assert.equal(rec.volumes[0].export.chromeDownloadId, retried.export.chromeDownloadId);
+  assert.equal(rec.volumes[1].export.chromeDownloadId, before[0].id);
+  await verifyReviewVolumes(env, rec);
+}
+
 // ---------- 长录场景 ----------
 async function runLong(env) {
   await waitStopped(env, (env.duration + 90) * 1000);
@@ -1549,6 +1671,9 @@ const SCENARIOS = [
   { id: "M8", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8], settings: MATRIX_SETTINGS, run: runM8 },
   { id: "M9", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8], settings: MATRIX_SETTINGS, run: runM9 },
   { id: "M10", group: "matrix", segmentType: "mpegts", duration: 18, gapAt: 10, settings: MATRIX_SETTINGS, run: runM10 },
+  { id: "M11", group: "matrix", segmentType: "mpegts", duration: 27, highBitrate: true, settings: { enabled: true, maxBytesMiB: 64, maxDurationMin: 1 }, run: runM11 },
+  { id: "M12", group: "matrix", segmentType: "fmp4", duration: 22, initAt: 10, settings: MATRIX_SETTINGS, run: runM12 },
+  { id: "M13", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8, 16], settings: MATRIX_SETTINGS, run: runM13 },
   { id: "C0", group: "compat", segmentType: "mpegts", duration: 14, run: runC1 },
   { id: "C1", group: "compat", segmentType: "mpegts", duration: 14, settings: { enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 }, run: runC1 },
   { id: "C2", group: "compat", segmentType: "mpegts", duration: 14, dualTrack: true, settings: MATRIX_SETTINGS, run: runC2 },
@@ -1568,7 +1693,7 @@ async function withTimeout(promise, timeout, label) {
 async function runScenario(sc) {
   const env = {
     id: sc.id, segmentType: sc.segmentType, duration: sc.duration,
-    stem: `v05vol-${sc.id.toLowerCase()}`, gapAt: sc.gapAt ?? null, evidence: {},
+    stem: `v05vol-${sc.id.toLowerCase()}`, gapAt: sc.gapAt ?? null, initAt: sc.initAt, evidence: {},
   };
   const report = { scenario: sc.id, channel, runId, distVersion, port: PORT, startedAt: new Date().toISOString(), ok: false };
   const tempDirs = [];
@@ -1581,17 +1706,22 @@ async function runScenario(sc) {
       env.profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-profile-"));
       env.downloadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-downloads-"));
       tempDirs.push(env.streamDir, env.profileDir, env.downloadsDir);
-      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack });
+      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack, highBitrate: sc.highBitrate });
       ffmpeg = spawnFfmpeg(env.streamDir, args);
       const playlistRel = sc.dualTrack ? "0/index.m3u8" : "stream.m3u8";
       await waitForPlaylist(path.join(env.streamDir, playlistRel), (t) => parseM3u8Segments(t).segments.length > 0, 30000);
+      if (sc.initAt != null) {
+        // 添加合法 free box，使第二个 init 的字节不同且仍兼容同一批媒体片段。
+        const init = fs.readFileSync(path.join(env.streamDir, "init.mp4"));
+        fs.writeFileSync(path.join(env.streamDir, CHANGED_INIT), Buffer.concat([init, Buffer.from("0000000866726565", "hex")]));
+      }
       collector = startPlaylistCollector(path.join(env.streamDir, playlistRel), {
         baseUrl: `${BASE}/${playlistRel}`,
         streamDir: path.join(env.streamDir, sc.dualTrack ? "0" : ""),
       });
       env.collector = collector;
       env.requestHits = [];
-      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, collector, requestHits: env.requestHits });
+      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, initAt: sc.initAt, collector, requestHits: env.requestHits });
       const launched = await launchBrowser(env.profileDir, env.downloadsDir);
       env.context = launched.context;
       env.popup = await openPopup(env.context, launched.extensionId);

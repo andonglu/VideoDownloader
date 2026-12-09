@@ -1,7 +1,7 @@
 import type { HlsStorageTask, StoredHlsSegment, StoredHlsSegmentType } from "../types/download";
 import type { StoredDashTask } from "../types/dashStorage";
 import type { StoredLiveTask } from "../types/liveStorage";
-import type { StoredLiveVolume } from "./liveVolumes";
+import { liveVolumeInitIndex, type StoredLiveVolume } from "./liveVolumes";
 import { identityKey, type HlsLiveSegmentIdentity } from "./hlsLiveSegments";
 import { getSegment, getSegments } from "./hlsStorage";
 import { boxType, readU32 } from "./mp4Box";
@@ -170,9 +170,16 @@ export async function prepareLiveVolumeFmp4(
   const { taskId, video } = record;
   if (!volume.initIndex) throw new Error("fMP4 分卷缺少初始化段");
   const parts = volumeParts(record, volume);
+  const keys = new Set(volume.segmentKeys);
+  const maps = video.index.records.filter((item) => keys.has(identityKey(item.identity))).map((item) => item.segment.map);
+  const expectedIndex = liveVolumeInitIndex(maps[0]);
+  if (!expectedIndex || maps.some((map) => liveVolumeInitIndex(map) !== expectedIndex) ||
+      (volume.initIndex !== "init" && volume.initIndex !== expectedIndex)) {
+    throw new Error("分卷初始化段引用与播放列表不一致");
+  }
   const storedInit = await getSegment(taskId, video.initType, volume.initIndex);
   if (!storedInit || storedInit.taskId !== taskId || storedInit.type !== video.initType ||
-      storedInit.index !== volume.initIndex) {
+      storedInit.index !== volume.initIndex || storedInit.uri !== maps[0]?.uri) {
     throw new Error("缺少与分卷一致的 fMP4 初始化段");
   }
   if (!positiveInteger(storedInit.size) || storedInit.blob?.size !== storedInit.size) {

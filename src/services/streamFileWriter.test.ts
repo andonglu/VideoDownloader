@@ -702,6 +702,14 @@ describe("直播分卷流式保存（阶段 3）", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it("fMP4 分卷拒绝同 URI 但范围与卷引用不一致的 MAP", async () => {
+    const record = fmp4Live();
+    for (const item of record.video.index.records) item.segment.map!.byteRange = { offset: 16, length: 8 };
+    const volume = volumeOf(record, { initIndex: 'map:["init.mp4",0,8]' });
+    await expect(prepareLiveVolumeFmp4(record, volume)).rejects.toThrow("初始化段引用与播放列表不一致");
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it.each<[string, () => StoredHlsSegment | undefined, string]>([
     ["init 缺失", () => undefined, "缺少与分卷一致的 fMP4 初始化段"],
     ["init 索引不符", () => initStored(fmp4Init(), "other"), "缺少与分卷一致的 fMP4 初始化段"],
