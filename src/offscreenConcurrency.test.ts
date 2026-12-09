@@ -1258,7 +1258,7 @@ describe("Offscreen 直播停止提交屏障", () => {
       }),
     }) } } });
     try {
-      expect(await startLive(taskId, { maxDurationMin: 1 })).toEqual({ ok: true });
+      expect(await startLive(taskId, { enabled: true, maxDurationMin: 1 })).toEqual({ ok: true });
       // 已封卷在录制中自动保存，无需用户操作。
       await waitUntil(() => lastLive(taskId)?.volumes?.[0]?.export?.status === "saved");
       expect(lastLive(taskId)?.volumes?.[0]).toMatchObject({ ordinal: 1, sealReason: "duration" });

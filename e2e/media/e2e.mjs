@@ -19,8 +19,8 @@
  * 断言维度：
  *   1. 测试页请求真实播放列表后，Popup 出现可下载的 HLS 卡片；
  *   2. 分片全部下载完成（completed/total；独立音轨另计）；
- *   3. 点击合并后自动导出成功，且恢复/合并/导出不重复下载分片
- *      （依据 `GET /__stats` 的逐路径命中计数）；
+ *   3. 保存原格式：单轨 fMP4 直接流式保存，其他样本合并或复用后导出；
+ *      导出不重复下载分片（依据 `GET /__stats` 的逐路径命中计数）；
  *   4. 经 `chrome.downloads.search()` 取产物**绝对路径**（按内容区分视频/音轨），
  *      交给 D3-A 的 `compareMedia()` / 音轨校验，断言媒体属性 + 完整解码。
  *
@@ -497,7 +497,9 @@ try {
       path.join(ARTIFACTS, `d3-${sample.id}-completed${SHOT_SUFFIX}.png`)
     );
 
-    // 3) 合并 + 自动导出
+    // 3) 保存原格式：单轨 fMP4 不产生合并状态；双轨复用仍产生 merged。
+    const streamsOriginal = sample.videoExt === "mp4" && sample.audioMode === "in-band";
+    const expectedMergeStatus = streamsOriginal ? "" : "merged";
     const mergeClick = await popup.evaluate(clickCardMergeFn, frag);
     const saved = await waitForCardAttr(
       popup,
@@ -524,7 +526,7 @@ try {
       audioSaved &&
       !!card2 &&
       card2.status === "completed" &&
-      card2.mergeStatus === "merged" &&
+      card2.mergeStatus === expectedMergeStatus &&
       card2.exportStatus === "saved" &&
       (card2.exportFilename ?? "").endsWith(`.${sample.videoExt}`) &&
       noRedownload;
@@ -539,10 +541,12 @@ try {
           : card2?.mergeRemuxed !== "true";
 
     check(
-      `${sample.id} 合并导出`,
-      "点击合并后自动导出成功，且恢复/合并/导出不重复下载分片",
+      `${sample.id} 原格式保存`,
+      streamsOriginal
+        ? "原格式流式保存成功，不产生合并状态，也不重复下载分片"
+        : "合并或复用后自动导出成功，且不重复下载分片",
       mergeOk && modeOk,
-      JSON.stringify({ mergeClick, saved, audioSaved, card: card2, noRedownload })
+      JSON.stringify({ mergeClick, saved, audioSaved, expectedMergeStatus, card: card2, noRedownload })
     );
 
     await shoot(
@@ -667,6 +671,7 @@ try {
       expectedSegments: expected,
       download: { click, completed, card: card1 },
       mergeExport: {
+        streamsOriginal,
         mergeClick,
         saved,
         audioSaved,
@@ -802,7 +807,7 @@ function writeReport(report) {
       "| --- | --- |",
       `| 下载是否成功 | ${sample.download.card?.status === "completed" ? "是" : "否"} |`,
       `| 分片完成情况 | ${sample.download.card?.text ?? "-"} |`,
-      `| 合并是否成功 | ${sample.mergeExport.card?.mergeStatus === "merged" ? "是" : "否"} |`,
+      `| 合并是否成功 | ${sample.mergeExport.streamsOriginal ? "不适用（流式保存）" : sample.mergeExport.card?.mergeStatus === "merged" ? "是" : "否"} |`,
       `| 是否复用为单 MP4 | ${sample.mergeExport.card?.mergeRemuxed === "true" ? "是" : "否"} |`,
       `| 导出是否成功 | ${sample.mergeExport.card?.exportStatus === "saved" ? "是" : "否"} |`,
       `| 视频产物名 | \`${sample.mergeExport.card?.exportFilename ?? "-"}\` |`,

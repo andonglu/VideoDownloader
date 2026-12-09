@@ -1549,6 +1549,7 @@ const SCENARIOS = [
   { id: "M8", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8], settings: MATRIX_SETTINGS, run: runM8 },
   { id: "M9", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8], settings: MATRIX_SETTINGS, run: runM9 },
   { id: "M10", group: "matrix", segmentType: "mpegts", duration: 18, gapAt: 10, settings: MATRIX_SETTINGS, run: runM10 },
+  { id: "C0", group: "compat", segmentType: "mpegts", duration: 14, run: runC1 },
   { id: "C1", group: "compat", segmentType: "mpegts", duration: 14, settings: { enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 }, run: runC1 },
   { id: "C2", group: "compat", segmentType: "mpegts", duration: 14, dualTrack: true, settings: MATRIX_SETTINGS, run: runC2 },
   { id: "C3", group: "compat", segmentType: "mpegts", duration: 14, timeout: 300000, settings: { enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 }, run: runC3 },
@@ -1597,7 +1598,16 @@ async function runScenario(sc) {
       await setDownloadBehavior(env.context, env.popup, env.downloadsDir);
       env.page = await env.context.newPage();
       await env.page.goto(`${BASE}/e2e/v032f-test.html`, { waitUntil: "load" });
-      await setVolumeSettings(env, sc.settings);
+      if (sc.settings) {
+        await setVolumeSettings(env, sc.settings);
+      } else {
+        const settingsPanel = env.popup.locator("[data-live-volume-settings]");
+        await settingsPanel.locator("summary").click();
+        const enabled = settingsPanel.getByRole("checkbox", { name: "启用直播自动分卷" });
+        await enabled.waitFor({ state: "visible" });
+        assert.equal(await enabled.isChecked(), false, "全新配置默认不勾选分卷");
+        assert.match(await settingsPanel.innerText(), /仅支持无独立音轨/);
+      }
       env.card = await startRecording(env);
       env.taskId = await until("直播任务 id", () => getLiveTaskId(env.popup), 20000);
       env.immutability = Boolean(sc.immutability);

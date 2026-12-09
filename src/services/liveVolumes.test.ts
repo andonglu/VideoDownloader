@@ -37,9 +37,9 @@ function segmentRecord(sequence: number, options: {
 }
 
 describe("normalizeLiveVolumeSettings", () => {
-  it("缺省启用，默认 2GiB / 30min", () => {
-    expect(normalizeLiveVolumeSettings(undefined)).toEqual({ enabled: true, maxBytesMiB: 2048, maxDurationMin: 30 });
-    expect(normalizeLiveVolumeSettings({})).toEqual({ enabled: true, maxBytesMiB: 2048, maxDurationMin: 30 });
+  it("缺省关闭，保留 2GiB / 30min 默认阈值", () => {
+    expect(normalizeLiveVolumeSettings(undefined)).toEqual({ enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 });
+    expect(normalizeLiveVolumeSettings({})).toEqual({ enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 });
   });
 
   it("阈值钳位到 64MiB–8GiB 与 1–180min，非法值回退默认", () => {
@@ -52,9 +52,11 @@ describe("normalizeLiveVolumeSettings", () => {
     expect(normalizeLiveVolumeSettings({ maxBytesMiB: 100.6 })).toMatchObject({ maxBytesMiB: 101 });
   });
 
-  it("仅显式 false 关闭分卷", () => {
+  it("仅显式 true 启用分卷", () => {
     expect(normalizeLiveVolumeSettings({ enabled: false }).enabled).toBe(false);
     expect(normalizeLiveVolumeSettings({ enabled: true }).enabled).toBe(true);
+    expect(normalizeLiveVolumeSettings({ enabled: "true" }).enabled).toBe(false);
+    expect(normalizeLiveVolumeSettings({ maxDurationMin: 1 }).enabled).toBe(false);
   });
 });
 

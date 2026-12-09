@@ -46,7 +46,7 @@ export function normalizeLiveVolumeSettings(value: unknown): LiveVolumeSettings 
     return Math.min(max, Math.max(min, parsed));
   };
   return {
-    enabled: raw.enabled !== false,
+    enabled: raw.enabled === true,
     maxBytesMiB: clampInt(raw.maxBytesMiB, 64, 8192, 2048),
     maxDurationMin: clampInt(raw.maxDurationMin, 1, 180, 30),
   };

@@ -132,7 +132,8 @@ function LiveVolumeSettings() {
   return (
     <details data-live-volume-settings>
       <summary>高级：直播自动分卷</summary>
-      <p>仅对单轨（无独立音轨）直播生效；达到任一阈值即封卷并自动原格式保存，下一次录制生效。</p>
+      <p>默认关闭，沿用单文件录制。勾选启用并保存后，从下一次录制生效。</p>
+      <p>仅支持无独立音轨的 HLS TS／fMP4 直播（同一轨可含音视频）；有独立音轨的直播仍走原有单文件流程。达到任一阈值后，在分片边界封卷并自动保存原格式。</p>
       {settings && <form onSubmit={async (event) => {
         event.preventDefault();
         if (saving) return;
