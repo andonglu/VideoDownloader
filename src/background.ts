@@ -3333,7 +3333,9 @@ async function controlLiveRecording(
       }
     }
 
-    if (action === "confirm-save" || action === "save-original-ts" || action === "retry-volume-save" || action === "confirm-volume-save") await ensureOffscreenDocument();
+    // 冷重启后 Offscreen 不存在：派发到 Offscreen 前必须确保文档存在（与 VOD 路径一致），
+    // 否则 merge / retry-save 的消息无人接收，导出会静默失败。
+    await ensureOffscreenDocument();
     const type =
       action === "save-original-ts"
         ? "OFFSCREEN_SAVE_LIVE_ORIGINAL_TS"

@@ -1,6 +1,6 @@
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { defineConfig } from "vite";
+import { configDefaults, defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import { crx } from "@crxjs/vite-plugin";
 import manifest from "./manifest.json";
@@ -55,6 +55,10 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
     __APP_GIT_SHA__: JSON.stringify(appGitSha),
+  },
+  test: {
+    // e2e/artifacts 内有基线 tag 的 worktree 副本，避免把旧版测试扫进全量单测。
+    exclude: [...configDefaults.exclude, "e2e/artifacts/**"],
   },
   build: {
     outDir: "dist",

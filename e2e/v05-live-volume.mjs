@@ -6,7 +6,8 @@
  *   node e2e/v05-live-volume.mjs --long     长录场景（TS / fMP4，约 190s 推流）
  *   node e2e/v05-live-volume.mjs --matrix   分卷与故障矩阵 M1..M14
  *   node e2e/v05-live-volume.mjs --compat   兼容场景 C0..C4
- *   缺省（无参数）跑全部；三个开关可组合。
+ *   node e2e/v05-live-volume.mjs --p0       MAP 刷新拒绝及显式刷新对照
+ *   缺省（无参数）跑全部；开关可组合。
  *
  * 环境变量：
  *   E2E_CHANNEL=chrome|msedge  缺省用 Playwright 自带 Chromium
@@ -52,7 +53,8 @@ const channel = selected === "edge" ? "msedge" : selected;
 const wantLong = process.argv.includes("--long");
 const wantMatrix = process.argv.includes("--matrix");
 const wantCompat = process.argv.includes("--compat");
-const wantAll = !wantLong && !wantMatrix && !wantCompat;
+const wantP0 = process.argv.includes("--p0");
+const wantAll = !wantLong && !wantMatrix && !wantCompat && !wantP0;
 
 const PORT = Number(process.env.VD_LIVE_PORT || 8099);
 const BASE = `http://localhost:${PORT}`;
@@ -134,8 +136,8 @@ function persistedLiveTask(popup, taskId) {
 }
 
 /** 直播分片元数据（不搬 Blob 本体）：type / index(identityKey) / size / uri。 */
-function liveSegmentsMeta(popup, taskId) {
-  return popup.evaluate((id) => new Promise((resolve, reject) => {
+function liveSegmentsMeta(popup, taskId, withHash = false) {
+  return popup.evaluate(({ id, withHash }) => new Promise((resolve, reject) => {
     const open = indexedDB.open("video-downloader-hls");
     open.onerror = () => reject(open.error);
     open.onupgradeneeded = () => open.transaction.abort();
@@ -144,13 +146,18 @@ function liveSegmentsMeta(popup, taskId) {
       const tx = db.transaction("segments", "readonly");
       const read = tx.objectStore("segments").index("taskId").getAll(id);
       tx.onabort = () => { db.close(); reject(tx.error); };
-      tx.oncomplete = () => {
+      tx.oncomplete = async () => {
         db.close();
-        resolve(read.result.map(({ type, index, blob, uri, identityKey }) =>
-          ({ type, index, size: blob.size, uri, identityKey })));
+        try {
+          resolve(await Promise.all(read.result.map(async ({ type, index, blob, uri, identityKey }) => ({
+            type, index, size: blob.size, uri, identityKey,
+            ...(withHash && { sha256: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())),
+              (byte) => byte.toString(16).padStart(2, "0")).join("") }),
+          }))));
+        } catch (error) { reject(error); }
       };
     };
-  }), taskId);
+  }), { id: taskId, withHash });
 }
 
 function nativeDownloads(popup) {
@@ -660,6 +667,24 @@ function injectRangedInitPlaylist(text, { switches: [secondAt, returnAt], first,
   }).join("\n");
 }
 
+function makeMapRefresh(text, rangedInit, explicit) {
+  const { segments, targetDuration } = parseM3u8Segments(text);
+  assert.ok(segments.length >= 5, "MAP 刷新需要至少五个真实分片");
+  const [before, after] = [segments.slice(0, 3), segments.slice(3, 5)];
+  const playlist = (entries, range) => [
+    "#EXTM3U", "#EXT-X-VERSION:7", `#EXT-X-TARGETDURATION:${targetDuration}`,
+    `#EXT-X-MEDIA-SEQUENCE:${entries[0].mediaSequence}`,
+    `#EXT-X-MAP:URI="${RANGED_INIT}",BYTERANGE="${range}"`,
+    ...entries.flatMap(({ extinf, uri }) => [`#EXTINF:${extinf},`, uri]), "",
+  ].join("\n");
+  return {
+    explicit, phase: "startup", before, after, targetDuration, responses: [],
+    initial: playlist(before.slice(0, 2), `${rangedInit.first.length}@0`),
+    startup: playlist(before.slice(1), `${rangedInit.first.length}@0`),
+    refresh: playlist(after, `${rangedInit.second.length}${explicit ? `@${rangedInit.first.length}` : ""}`),
+  };
+}
+
 function injectPlaylist(text, { cuts = [], gapAt = null, initAt = null } = {}) {
   if (!cuts.length && gapAt == null && initAt == null) return text;
   const out = [];
@@ -725,7 +750,7 @@ function buildVolumeArgs({ segmentType, durationSec, keyframeSec = 1, dualTrack 
 // ---------- 场景服务器 / 浏览器 / UI ----------
 const TEST_HTML = fs.readFileSync(path.join(ROOT, "e2e", "v032f-test.html"), "utf8");
 
-async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, rangedInit, collector, requestHits }) {
+async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, rangedInit, mapRefresh, collector, requestHits }) {
   const playlistDisk = path.join(streamDir, dualTrack ? "master.m3u8" : "stream.m3u8");
   return startStaticServer({
     root: streamDir,
@@ -736,7 +761,11 @@ async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, 
         handler(req, res) {
           if (!fs.existsSync(playlistDisk)) { res.writeHead(404).end("Not Found"); return; }
           const text = fs.readFileSync(playlistDisk, "utf8");
-          const body = rangedInit ? injectRangedInitPlaylist(text, rangedInit)
+          // Start with a real sliding window so the recorder identifies LIVE, not a static observation.
+          const hasInitialMedia = mapRefresh && mapRefresh.before.slice(0, 2).every(({ uri }) =>
+            requestHits.some(({ url }) => url === `/${uri}`));
+          const body = mapRefresh ? (hasInitialMedia ? mapRefresh[mapRefresh.phase] : mapRefresh.initial)
+            : rangedInit ? injectRangedInitPlaylist(text, rangedInit)
             : dualTrack ? text : injectPlaylist(text, { cuts, gapAt, initAt });
           res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
           res.end(body);
@@ -763,9 +792,13 @@ async function startScenarioServer({ streamDir, dualTrack, cuts, gapAt, initAt, 
     onRequest(req, clean) {
       const hit = { url: clean, fullUri: `${BASE}${clean}`, at: Date.now(), method: req.method };
       if (rangedInit && clean === `/${RANGED_INIT}`) hit.range = req.headers.range ?? null;
+      if (mapRefresh) Object.assign(hit, { phase: mapRefresh.phase, rawUrl: req.url, range: req.headers.range ?? null });
       requestHits.push(hit);
     },
     onResponse({ req, url, status, bytes, sha256 }) {
+      if (mapRefresh && url === "/stream.m3u8") {
+        mapRefresh.responses.push({ at: Date.now(), status, bytes, sha256 });
+      }
       if (rangedInit && url === `/${RANGED_INIT}`) {
         rangedInit.responses.push({ range: req.headers.range ?? null, status, bytes, sha256 });
       }
@@ -932,6 +965,11 @@ async function reconcileVolumes(env, rec, { strictUnion = false } = {}) {
     assert.deepEqual(allSeqs, expectedSeqs, "分卷分片并集应覆盖扩展实际下载的全部源分片且保序");
   }
   assert.deepEqual(await listStreamStages(env.popup), [], "结束后不得残留 OPFS 暂存");
+  // P2 计划要求逐卷严格解码 + 首尾音视频包 PTS 实测。导出字节与源分片拼接
+  // 逐字节一致（上方 SHA-256 断言），故实测偏移即源自身偏移，扩展附加漂移为 0。
+  env.evidence.media = evidence.map(({ ordinal, name }) => ({
+    ordinal, ...verifyVolumeMedia(downloadedFile(env, name), `${env.id}-v${ordinal}`),
+  }));
   return evidence;
 }
 
@@ -969,8 +1007,8 @@ function checkContinuity(packets, { maxGapSec = 0.5, backwardsToleranceSec = -0.
   return { packets: packets.length, maxGap, issues };
 }
 
-/** 每卷媒体校验：编码参数、音画同步、时长差、连续性、完整解码。 */
-function verifyVolumeMedia(file, label, { strictDecode = false } = {}) {
+/** 每卷媒体校验：编码参数、音画同步、时长差、连续性、完整严格解码。 */
+function verifyVolumeMedia(file, label, { strictDecode = true } = {}) {
   const probe = probeFile(file);
   const video = probe.streams.find((s) => s.codec_type === "video");
   const audio = probe.streams.find((s) => s.codec_type === "audio");
@@ -997,10 +1035,11 @@ function verifyVolumeMedia(file, label, { strictDecode = false } = {}) {
   const vSpan = last(vPackets) - first(vPackets);
   const aSpan = last(aPackets) - first(aPackets);
   assert.ok(Math.abs(vSpan - aSpan) <= 0.5, `${label} 音视频时长差应 ≤ 0.5s`);
+  const avEndDiff = Math.abs(last(vPackets) - last(aPackets));
   execFileSync(FFMPEG, ["-v", "error", ...(strictDecode ? ["-xerror"] : []), "-i", file,
     ...(strictDecode ? ["-map", "0:v:0", "-map", "0:a:0"] : []), "-f", "null", "-"],
   { timeout: 300000, maxBuffer: 16 * 1048576 });
-  return { avStartDiff, durationDiff: Math.abs(vSpan - aSpan), videoPackets: vCont.packets, audioPackets: aCont.packets, maxVideoGap: vCont.maxGap, maxAudioGap: aCont.maxGap };
+  return { avStartDiff, avEndDiff, durationDiff: Math.abs(vSpan - aSpan), videoPackets: vCont.packets, audioPackets: aCont.packets, maxVideoGap: vCont.maxGap, maxAudioGap: aCont.maxGap };
 }
 
 // ---------- 每秒采样（NDJSON）与已封卷不可变检查 ----------
@@ -1466,9 +1505,6 @@ async function runM10(env) {
 async function verifyReviewVolumes(env, rec) {
   env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
   assert.equal((await nativeDownloads(env.popup)).length, rec.volumes.length, "不得有额外原生下载派发");
-  env.evidence.media = env.evidence.downloads.map(({ ordinal, name }) => ({
-    ordinal, ...verifyVolumeMedia(downloadedFile(env, name), name, { strictDecode: Boolean(env.rangedInit) }),
-  }));
 }
 
 // M11：以真实的高码率 TS 达到 UI 支持的最低字节阈值，不降低生产下限。
@@ -1586,6 +1622,117 @@ async function runM14(env) {
   await verifyReviewVolumes(env, rec);
 }
 
+const MAP_REFRESH_ERROR = "EXT-X-MAP 的隐式 BYTERANGE 缺少前序同资源范围";
+
+async function runMapRefresh(env) {
+  const refresh = env.mapRefresh;
+  const { first, second, responses: initResponses } = env.rangedInit;
+  const initUri = `${BASE}/${RANGED_INIT}`;
+  const ranges = [`bytes=0-${first.length - 1}`, `bytes=${first.length}-${first.length + second.length - 1}`];
+  const expectedInits = [first, second].map(hashBuffer);
+  const boundMs = 8000;
+  const quietMs = Math.max(5000, refresh.targetDuration * 3000);
+  const ui = env.card.locator(`[data-live-task="${env.taskId}"]`);
+  const summarize = async () => {
+    const task = await persistedLiveTask(env.popup, env.taskId);
+    return {
+      task: task && { status: task.status, recording: task.recording, error: task.error ?? null,
+        stopReason: task.stopReason ?? null, segments: task.segments, retries: task.retries, volumes: task.volumes },
+      popup: { url: env.popup.url(), status: await ui.getAttribute("data-live-status", { timeout: 2000 }),
+        visible: await ui.isVisible(), text: await ui.innerText({ timeout: 2000 }) },
+      stored: await liveSegmentsMeta(env.popup, env.taskId, true),
+    };
+  };
+  const assertStored = (stored, entries, count) => {
+    const inits = stored.filter((item) => item.type === "init");
+    assert.deepEqual(inits.map(({ uri, size, sha256 }) => ({ uri, bytes: size, sha256 }))
+      .sort((a, b) => a.bytes - b.bytes), expectedInits.slice(0, count).map((init) => ({ uri: initUri, ...init })));
+    const media = stored.filter((item) => item.type !== "init");
+    assert.deepEqual(media.map(({ uri, size, sha256 }) => ({ uri, bytes: size, sha256 })).sort((a, b) => a.uri.localeCompare(b.uri)),
+      entries.map(({ uri, fullUri }) => ({ uri: fullUri, ...hashBuffer(fs.readFileSync(path.join(env.streamDir, uri))) })));
+  };
+  const assertMediaRequests = (phase, entries, range) => {
+    const actual = env.requestHits.filter((hit) => hit.phase === phase && !["/stream.m3u8", "/e2e/v032f-test.html", "/favicon.ico"].includes(hit.url));
+    const expected = [...(range ? [{ rawUrl: `/${RANGED_INIT}`, range, method: "GET" }] : []),
+      ...entries.map(({ uri }) => ({ rawUrl: `/${uri}`, range: null, method: "GET" }))];
+    const byUrl = (a, b) => a.rawUrl.localeCompare(b.rawUrl);
+    assert.deepEqual(actual.map(({ rawUrl, range, method }) => ({ rawUrl, range, method })).sort(byUrl), expected.sort(byUrl));
+  };
+  const evidence = env.evidence.mapRefresh = {
+    taskId: env.taskId, explicit: refresh.explicit, boundMs, quietMs, expectedInits, ranges,
+    initial: refresh.initial, startup: refresh.startup, refresh: refresh.refresh, requests: env.requestHits,
+    playlistResponses: refresh.responses, initResponses,
+  };
+  try {
+    await until("显式 MAP 首窗口及滑动窗口的分片已落库", async () => {
+      const task = await persistedLiveTask(env.popup, env.taskId);
+      return task?.status === "recording" && task.segments === refresh.before.length;
+    });
+    const before = evidence.before = await summarize();
+    assert.equal(before.task.status, "recording");
+    assert.equal(before.popup.status, "recording");
+    assert.equal(before.popup.visible, true);
+    const withUris = (entries) => entries.map((entry) => ({ ...entry, fullUri: `${BASE}/${entry.uri}` }));
+    assertStored(before.stored, withUris(refresh.before), 1);
+    assertMediaRequests("startup", refresh.before, ranges[0]);
+    assert.deepEqual(initResponses, [{ range: ranges[0], status: 206, ...expectedInits[0] }]);
+
+    // 固定首窗口直至验证落库；仅此处推进窗口，随后持续提供同一刷新响应。
+    const switchedAt = evidence.switchedAt = Date.now();
+    refresh.phase = "refresh";
+    const refreshed = hashBuffer(refresh.refresh);
+    const response = evidence.firstRefresh = await until("服务器实际发出刷新清单", () => refresh.responses.find(
+      ({ at, sha256, status }) => at >= switchedAt && sha256 === refreshed.sha256 && status === 200), boundMs);
+    if (refresh.explicit) {
+      await until("显式刷新仍录制并写入新分片", async () => {
+        const task = await persistedLiveTask(env.popup, env.taskId);
+        return task?.status === "recording" && task.segments === refresh.before.length + refresh.after.length;
+      }, boundMs);
+      await until("显式刷新分片数显示在弹窗", async () => Number(await ui.getAttribute("data-live-segments")) === refresh.before.length + refresh.after.length, boundMs);
+      const after = evidence.after = await summarize();
+      assert.equal(after.popup.status, "recording");
+      assert.equal(after.popup.visible, true);
+      assert.equal(after.task.error, null);
+      assertStored(after.stored, withUris([...refresh.before, ...refresh.after]), 2);
+      assertMediaRequests("refresh", refresh.after, ranges[1]);
+      assert.deepEqual(initResponses, expectedInits.map((init, i) => ({ range: ranges[i], status: 206, ...init })));
+      await stopRecording(env);
+    } else {
+      // 即使未停止（或弹窗未显示原因），也保留整个观察窗内的请求和最终状态。
+      const terminal = await until("刷新后任务与可见弹窗离开录制", async () => {
+        const task = await persistedLiveTask(env.popup, env.taskId);
+        const status = await ui.getAttribute("data-live-status", { timeout: 2000 });
+        return ["failed", "stopped"].includes(task?.status) && status === task.status && await ui.isVisible();
+      }, boundMs).catch((error) => { evidence.terminalWaitError = String(error); });
+      const observedAt = Date.now();
+      const after = evidence.after = await summarize();
+      evidence.exitMs = terminal ? observedAt - response.at : null;
+      const count = env.requestHits.length;
+      const quietStartedAt = Date.now();
+      await delay(quietMs); // 观察窗必须跨越多个正常刷新周期。
+      evidence.quiet = { startedAt: quietStartedAt, elapsedMs: Date.now() - quietStartedAt, hits: env.requestHits.slice(count) };
+      evidence.final = await summarize();
+      await env.popup.screenshot({ path: evidence.screenshot = path.join(REPORT_ROOT, `live-volume-popup-${env.id}-${channel}-${runId}.png`) });
+      assert.ok(terminal && evidence.exitMs <= boundMs, `刷新后须在 ${boundMs}ms 内退出录制；证据：${JSON.stringify(evidence.terminalWaitError ?? evidence.exitMs)}`);
+      assert.equal(after.task.recording.phase, "failed");
+      assert.equal(after.task.error, MAP_REFRESH_ERROR);
+      assert.equal(after.task.retries, before.task.retries, "确定性的偏移解析错误不得计入重试");
+      const reason = ui.getByText(`录制失败：${MAP_REFRESH_ERROR}`, { exact: true });
+      assert.equal(await reason.isVisible(), true, "实际弹窗应显示准确且可见的 MAP 失败原因");
+      evidence.visibleReason = await reason.innerText();
+      assert.deepEqual(evidence.final.stored, before.stored);
+      assert.equal(evidence.final.task.status, after.task.status);
+      assert.equal(evidence.final.task.segments, before.task.segments);
+      assertMediaRequests("refresh", [], null);
+      assert.deepEqual(initResponses, [{ range: ranges[0], status: 206, ...expectedInits[0] }]);
+      assert.equal(env.requestHits.filter(({ phase, url }) => phase === "refresh" && url === "/stream.m3u8").length, 1);
+      assert.deepEqual(evidence.quiet.hits, [], "退出后不得继续请求夹具");
+    }
+  } finally {
+    evidence.last = await summarize().catch((error) => ({ readError: String(error) }));
+  }
+}
+
 // M13：相邻两卷分别在派发前、派发后中断 journal，独立重试/确认。
 async function runM13(env) {
   const journalFaults = [{ phase: "staging-journal", ordinal: 1 }, { phase: "terminal-journal", ordinal: 2 }];
@@ -1649,13 +1796,6 @@ async function runLong(env) {
   env.evidence.samples = { count: samples.count, file: samples.file };
   env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
   fs.mkdirSync(ARTIFACTS, { recursive: true });
-  const ext = env.segmentType === "fmp4" ? "mp4" : "ts";
-  const media = [];
-  for (const vol of volumes) {
-    const file = downloadedFile(env, `${env.stem}-v${vol.ordinal}.${ext}`);
-    media.push({ ordinal: vol.ordinal, ...verifyVolumeMedia(file, `${env.id}-v${vol.ordinal}`) });
-  }
-  env.evidence.media = media;
   await env.popup.screenshot({ path: path.join(ARTIFACTS, `v05-live-volume-${env.id}-${channel}-${runId}.png`), fullPage: true });
 }
 
@@ -1764,6 +1904,7 @@ async function runC4(env) {
   assert.ok(rec.volumes.length >= 2);
   assert.ok(rec.volumes.every((v) => v.export?.status === "saved"), "守卫拒绝不得破坏已保存卷");
   env.evidence.guard = { merge: merge.error, save: save.error };
+  env.evidence.downloads = await reconcileVolumes(env, rec, { strictUnion: true });
 }
 
 // ---------- 场景表与主流程 ----------
@@ -1785,6 +1926,8 @@ const SCENARIOS = [
   { id: "M12", group: "matrix", segmentType: "fmp4", duration: 22, initAt: 10, settings: MATRIX_SETTINGS, run: runM12 },
   { id: "M13", group: "matrix", segmentType: "mpegts", duration: 30, cuts: [8, 16], settings: MATRIX_SETTINGS, run: runM13 },
   { id: "M14", group: "matrix", segmentType: "fmp4", duration: 22, mapRangeSwitches: [6, 12], settings: MATRIX_SETTINGS, run: runM14 },
+  { id: "P0-implicit", group: "p0", segmentType: "fmp4", duration: 5, mapRefresh: "implicit", settings: MATRIX_SETTINGS, run: runMapRefresh },
+  { id: "P0-explicit", group: "p0", segmentType: "fmp4", duration: 5, mapRefresh: "explicit", settings: MATRIX_SETTINGS, run: runMapRefresh },
   { id: "C0", group: "compat", segmentType: "mpegts", duration: 14, run: runC1 },
   { id: "C1", group: "compat", segmentType: "mpegts", duration: 14, settings: { enabled: false, maxBytesMiB: 2048, maxDurationMin: 30 }, run: runC1 },
   { id: "C2", group: "compat", segmentType: "mpegts", duration: 14, dualTrack: true, settings: MATRIX_SETTINGS, run: runC2 },
@@ -1817,7 +1960,7 @@ async function runScenario(sc) {
       env.profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-profile-"));
       env.downloadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "vd-live-vol-downloads-"));
       tempDirs.push(env.streamDir, env.profileDir, env.downloadsDir);
-      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack, highBitrate: sc.highBitrate, keepPlaylist: Boolean(sc.mapRangeSwitches) });
+      const args = buildVolumeArgs({ segmentType: sc.segmentType, durationSec: sc.duration, keyframeSec: sc.keyframeSec ?? 1, dualTrack: sc.dualTrack, highBitrate: sc.highBitrate, keepPlaylist: Boolean(sc.mapRangeSwitches || sc.mapRefresh) });
       ffmpeg = spawnFfmpeg(env.streamDir, args);
       const playlistRel = sc.dualTrack ? "0/index.m3u8" : "stream.m3u8";
       await waitForPlaylist(path.join(env.streamDir, playlistRel), (t) => parseM3u8Segments(t).segments.length > 0, 30000);
@@ -1830,13 +1973,19 @@ async function runScenario(sc) {
         // 非滑动清单让每个含隐式 MAP 的快照都保有前序显式 MAP。
         env.rangedInit = makeRangedInit(env.streamDir, sc.mapRangeSwitches);
       }
+      if (sc.mapRefresh) {
+        const text = await waitForPlaylist(path.join(env.streamDir, playlistRel),
+          (value) => parseM3u8Segments(value).hasEndList, 30000);
+        env.rangedInit = makeRangedInit(env.streamDir);
+        env.mapRefresh = makeMapRefresh(text, env.rangedInit, sc.mapRefresh === "explicit");
+      }
       collector = startPlaylistCollector(path.join(env.streamDir, playlistRel), {
         baseUrl: `${BASE}/${playlistRel}`,
         streamDir: path.join(env.streamDir, sc.dualTrack ? "0" : ""),
       });
       env.collector = collector;
       env.requestHits = [];
-      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, initAt: sc.initAt, rangedInit: env.rangedInit, collector, requestHits: env.requestHits });
+      server = await startScenarioServer({ streamDir: env.streamDir, dualTrack: sc.dualTrack, cuts: sc.cuts ?? [], gapAt: sc.gapAt ?? null, initAt: sc.initAt, rangedInit: env.rangedInit, mapRefresh: env.mapRefresh, collector, requestHits: env.requestHits });
       const launched = await launchBrowser(env.profileDir, env.downloadsDir);
       env.context = launched.context;
       env.popup = await openPopup(env.context, launched.extensionId);
@@ -1863,6 +2012,13 @@ async function runScenario(sc) {
       check(`${sc.id}/scenario`, `场景 ${sc.id}`, true, JSON.stringify(env.evidence).slice(0, 4000));
     })(), sc.timeout ?? 180000, `场景 ${sc.id}`);
   } catch (error) {
+    if (sc.mapRefresh && !env.evidence.mapRefresh && env.mapRefresh) {
+      env.evidence.startupFailure = { initial: env.mapRefresh.initial, startup: env.mapRefresh.startup,
+        requests: env.requestHits, playlistResponses: env.mapRefresh.responses, initResponses: env.rangedInit.responses };
+      if (env.popup) {
+        env.evidence.startupFailure.popup = await env.popup.locator("body").innerText({ timeout: 2000 }).catch(String);
+      }
+    }
     report.error = String(error?.stack ?? error);
     check(`${sc.id}/scenario`, `场景 ${sc.id}`, false, String(error?.message ?? error));
   } finally {
@@ -1883,7 +2039,7 @@ async function runScenario(sc) {
     try { collector?.stop(); } catch { /* ignore */ }
     report.evidence = env.evidence;
     report.finishedAt = new Date().toISOString();
-    report.ffmpegLog = ffmpeg?.getLog?.().slice(-4000) ?? "";
+    report.ffmpegLog = sc.mapRefresh ? ffmpeg?.getLog?.() ?? "" : ffmpeg?.getLog?.().slice(-4000) ?? "";
     await cleanupLiveResources({ ffmpeg: ffmpeg?.child, server, context: env.context, tempDirs });
     const reportPath = path.join(REPORT_ROOT, `live-volume-${sc.id}-${channel}-${runId}.json`);
     fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
@@ -1895,8 +2051,9 @@ const groups = [];
 if (wantAll || wantLong) groups.push("long");
 if (wantAll || wantMatrix) groups.push("matrix");
 if (wantAll || wantCompat) groups.push("compat");
+if (wantAll || wantP0) groups.push("p0");
 const selectedScenarios = SCENARIOS.filter((sc) => groups.includes(sc.group) && (!ONLY.length || ONLY.includes(sc.id)));
-assert.ok(selectedScenarios.length, "没有匹配的场景（检查 --long/--matrix/--compat 与 VD_LIVE_ONLY）");
+assert.ok(selectedScenarios.length, "没有匹配的场景（检查 --long/--matrix/--compat/--p0 与 VD_LIVE_ONLY）");
 console.log(JSON.stringify({ runId, channel, distVersion, port: PORT, scenarios: selectedScenarios.map((s) => s.id) }));
 for (const sc of selectedScenarios) await runScenario(sc);
 const failures = finish(path.join(REPORT_ROOT, `live-volume-summary-${channel}-${runId}.json`));

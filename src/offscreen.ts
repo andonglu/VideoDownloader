@@ -9,7 +9,7 @@
  * 分片在下载完成时增量写入 IndexedDB，写入成功后立即释放内存中的 Blob，
  * 因此大文件不会把全部分片常驻内存；合并与文件落盘由后续版本处理。
  */
-import { parseHlsPlaylist } from "./services/hlsParser";
+import { HlsImplicitMapOffsetError, parseHlsPlaylist } from "./services/hlsParser";
 import {
   createRecordingState,
   reduceRecordingState,
@@ -3725,7 +3725,8 @@ async function fetchLivePlaylist(
 
       return playlist;
     } catch (error) {
-      if (!alive() || isMediaAccessDenied(mediaHttpStatus(error))) throw error;
+      // A leading implicit MAP cannot be resolved from a previous response.
+      if (!alive() || error instanceof HlsImplicitMapOffsetError || isMediaAccessDenied(mediaHttpStatus(error))) throw error;
 
       lastError = error;
 
@@ -3861,10 +3862,12 @@ async function runLiveLoop(runtime: LiveRuntime): Promise<void> {
   } catch (error) {
     if (!alive()) return;
 
+    const message = errorText(error);
+    runtime.state = reduceRecordingState(runtime.state, { type: "ERROR", error: message });
     if (runtime.volumes) sealLiveVolumeTail(runtime.volumes);
     updateLive(runtime.taskId, {
       status: "failed",
-      error: errorText(error),
+      error: message,
       ...(runtime.volumes ? { volumes: cloneLiveVolumes(runtime.volumes) } : {}),
     });
     await persistLiveTask(runtime).catch((persistError) => {

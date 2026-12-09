@@ -18,6 +18,13 @@ export class HlsParseError extends Error {
   }
 }
 
+export class HlsImplicitMapOffsetError extends HlsParseError {
+  constructor() {
+    super("EXT-X-MAP 的隐式 BYTERANGE 缺少前序同资源范围");
+    this.name = "HlsImplicitMapOffsetError";
+  }
+}
+
 type Attributes = Record<string, string>;
 
 function parseInteger(
@@ -299,7 +306,7 @@ function parseMap(
     // 兼容旧清单的隐式偏移；只接受当前清单中紧前一个同资源 MAP。
     const priorRange = previous?.byteRange;
     if (previous?.uri !== uri || priorRange?.offset === undefined) {
-      throw new HlsParseError("EXT-X-MAP 的隐式 BYTERANGE 缺少前序同资源范围");
+      throw new HlsImplicitMapOffsetError();
     }
     offset = priorRange.offset + priorRange.length;
   }

@@ -1093,6 +1093,16 @@ describe.each([
     expect(await send({ type: retry, taskId, outputFormat: "mp4" })).toMatchObject({ ok: true });
     expect(env.sendMessage.mock.lastCall?.[0]).toStrictEqual({ type: offscreenRetry, taskId });
   });
+
+  it("冷重启无 Offscreen 时合并与重试保存先创建文档再派发", async () => {
+    expect(env.chromeMock.offscreen.createDocument).not.toHaveBeenCalled();
+    expect(await send({ type: merge, taskId })).toMatchObject({ ok: true });
+    expect(env.chromeMock.offscreen.createDocument).toHaveBeenCalledTimes(1);
+    env.chromeMock.runtime.getContexts.mockResolvedValue([]);
+    env.chromeMock.offscreen.createDocument.mockClear();
+    expect(await send({ type: retry, taskId })).toMatchObject({ ok: true });
+    expect(env.chromeMock.offscreen.createDocument).toHaveBeenCalledTimes(1);
+  });
 });
 
 it.each([
