@@ -1486,7 +1486,9 @@ async function runBrowserRestartCase({ context, popup, scenario, replace }) {
     replace({ context: nextContext, popup: nextPopup });
     await setDownloadBehavior(nextContext, nextPopup);
     nextPage = await nextContext.newPage();
-    await nextPage.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    // 新 UI：夹具页自动 fetch 会让同 URL 卡片重现，恢复任务被绑定进卡片、
+    // 移出全局列表；改用无媒体页面，保持「重启后任务留在全局列表」的断言意图。
+    await nextPage.goto("about:blank", { waitUntil: "load" });
     await refreshFrom(nextPopup, nextPage);
     const readRestored = () => persistedTask(nextPopup, taskId);
     const waitRestored = (label, predicate) => until(`${id} ${label}`, async () => {
@@ -1537,8 +1539,8 @@ async function runBrowserRestartCase({ context, popup, scenario, replace }) {
       const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, matrixExpected);
       await nextPopup.reload({ waitUntil: "load" });
       await refreshFrom(nextPopup, nextPage);
-      // 浏览器重启后 Tab ID 变化，恢复任务按设计保留原 tabId 并出现在
-      // 「下载任务（全部）」全局列表（见 v025d21），不绑定新标签页的检测卡片。
+      // 浏览器重启后 Tab ID 变化，恢复任务按设计保留原 tabId；nextPage 为
+      // 无媒体页面，任务未绑定卡片，仍显示在「其他下载任务」全局列表（见 v025d21）。
       const savedInList = await nextPopup.waitForFunction(
         (id) => {
           const item = [...document.querySelectorAll(".download-task")]

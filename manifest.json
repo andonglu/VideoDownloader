@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Video Downloader",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Detect and download video resources from web pages.",
   "permissions": [
     "activeTab",

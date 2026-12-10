@@ -1047,19 +1047,16 @@ async function runNoAudCase({ context, popup, scenario }) {
 }
 
 async function setTsBudget(popup, field, value) {
-  const summary = popup.getByText("高级：TS 转封装预算", { exact: true });
-  const settings = popup.locator("details").filter({ has: summary });
-  if ((await settings.getAttribute("open")) === null) await summary.click();
-  const input = settings.locator(`input[name="${field}"]`);
-  await input.fill(String(value));
-  const saved = settings.getByRole("status").filter({ hasText: "已保存转封装预算。" });
-  await settings.getByRole("button", { name: "保存预算", exact: true }).click();
-  await saved.waitFor();
-  // 重载后由设置界面读回，避免把表单的临时值当成已保存。
+  // v0.5.1 已删除预算面板；旧面板的保存逻辑就是直接写 chrome.storage.local。
+  await popup.evaluate(async ({ field, value }) => {
+    const { tsExportBudgetMiB } = await chrome.storage.local.get("tsExportBudgetMiB");
+    const next = { segment: 64, input: 512, output: 1024, ...tsExportBudgetMiB, [field]: value };
+    await chrome.storage.local.set({ tsExportBudgetMiB: next });
+  }, { field, value });
+  // 重载后从 storage 读回，避免把内存中的临时值当成已保存。
   await popup.reload({ waitUntil: "load" });
-  await summary.click();
-  await input.waitFor();
-  assert.equal(await input.inputValue(), String(value));
+  const budget = await popup.evaluate(async () => (await chrome.storage.local.get("tsExportBudgetMiB")).tsExportBudgetMiB);
+  assert.equal(budget?.[field], value);
 }
 
 function persistedParts(popup, taskId, hash) {
@@ -2120,7 +2117,9 @@ async function runStreamTsBrowserRestartCase({ context, popup, scenario, replace
       await downloadCdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloadsPath });
     } finally { await downloadCdp.detach(); }
     nextPage = await nextContext.newPage();
-    await nextPage.goto(`${BASE}/e2e/${filename}.html`, { waitUntil: "load" });
+    // 新 UI 按 URL 绑定任务：重开夹具页会让旧任务绑进卡片而离开全局列表。
+    // 导航到无媒体页面，保持任务未绑定、留在全局列表。
+    await nextPage.goto("about:blank", { waitUntil: "load" });
     await refreshFrom(nextPopup, nextPage);
     const readRestored = () => persistedTask(nextPopup, taskId, live);
     const waitRestored = (label, predicate) => until(`${id} ${label}`, async () => {
@@ -2169,8 +2168,8 @@ async function runStreamTsBrowserRestartCase({ context, popup, scenario, replace
       const file = verifyNewFile(beforeDisk, await streamDiskSnapshot(), native, expected);
       await nextPopup.reload({ waitUntil: "load" });
       await refreshFrom(nextPopup, nextPage);
-      // 浏览器重启后 Tab ID 变化，恢复任务按设计保留原 tabId 并出现在
-      // 「下载任务（全部）」全局列表（见 v025d21），不绑定新标签页的检测卡片。
+      // 重启后标签页为无媒体的 about:blank，任务未绑定任何可见视频 URL，
+      // 按设计留在「其他下载任务」全局列表，不进入检测卡片。
       const savedInList = await nextPopup.waitForFunction(
         (id) => {
           const item = [...document.querySelectorAll(".download-task")]

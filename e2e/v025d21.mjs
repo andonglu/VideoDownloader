@@ -61,6 +61,9 @@ const DIR = "/hls-fixtures/v025d21";
 const VIDEO_URL = `${DIR}/video.m3u8`;
 const FRAG = "/v025d21/video.m3u8";
 const TEST_PAGE = "/hls-network-test.html";
+// 重启后使用的无媒体纯页面：新 UI 下同 URL 卡片重现会把任务绑定进卡片、
+// 移出全局列表，故重启后不再打开夹具页，保证任务留在「其他下载任务」列表。
+const BLANK_PAGE = "/v025d21-blank.html";
 
 fs.mkdirSync(ARTIFACTS, { recursive: true });
 
@@ -103,6 +106,10 @@ function segmentRoute(buffer) {
 }
 
 const routes = {
+  [BLANK_PAGE]: {
+    headers: { "content-type": "text/html" },
+    body: '<!doctype html><meta charset="utf-8"><title>blank</title>',
+  },
   [VIDEO_URL]: {
     headers: { "content-type": M3U8 },
     body: videoPlaylist,
@@ -158,13 +165,12 @@ function readCard(frag) {
 }
 
 /** 测试页所属的标签页 ID */
-function activeTabIdFn() {
+function activeTabIdFn(frag) {
   return chrome.tabs
     .query({})
     .then(
       (tabs) =>
-        tabs.find((t) => (t.url ?? "").includes("/hls-network-test.html"))
-          ?.id ?? null
+        tabs.find((t) => (t.url ?? "").includes(frag))?.id ?? null
     );
 }
 
@@ -357,7 +363,7 @@ const completed = await waitForState(popup, FRAG, "data-task-status", "completed
 const firstCard = await popup.evaluate(readCard, FRAG);
 
 // 重启前记录任务所属的原 Tab ID（浏览器重启后会变化）
-const tabIdBefore = await popup.evaluate(activeTabIdFn);
+const tabIdBefore = await popup.evaluate(activeTabIdFn, TEST_PAGE);
 
 check(
   "D2.1 基线",
@@ -386,10 +392,11 @@ await new Promise((resolve) => setTimeout(resolve, 800));
 session = await launch();
 console.log("extension id (restarted):", session.extensionId);
 
-const page2 = await openTestPage(session.context);
+const page2 = await session.context.newPage();
+await page2.goto(`${BASE}${BLANK_PAGE}`, { waitUntil: "load" });
 const popup2 = await openPopup(session.context, session.extensionId);
 
-// 让当前页检测结果也渲染出来（验证与全局列表分区隔离）
+// 刷新一次：纯页面无检测结果，任务未绑定卡片，验证全局列表分区隔离
 await refreshFrom(popup2, page2);
 
 // 后台全局任务查询（不依赖当前 Tab）
@@ -407,7 +414,7 @@ if (restored) {
   layout = await popup2.evaluate(sectionLayoutFn);
 }
 
-const newTabId = await popup2.evaluate(activeTabIdFn);
+const newTabId = await popup2.evaluate(activeTabIdFn, BLANK_PAGE);
 const globalList = await popup2.evaluate(readGlobalListFn);
 const domTask = globalList.find((t) => t.id === restored?.id) ?? null;
 

@@ -934,10 +934,18 @@ export async function runLiveRecording({
       await refreshFrom(popup, testPage);
       try {
         await popup.waitForFunction(
-          () =>
-            [...document.querySelectorAll(".download-task")].some(
-              (el) => el.getAttribute("data-task-kind") === "hls-live"
-            ),
+          () => {
+            const inList = [
+              ...document.querySelectorAll(".download-task"),
+            ].some((el) => el.getAttribute("data-task-kind") === "hls-live");
+            const card = [...document.querySelectorAll(".video-card")].find(
+              (item) =>
+                item
+                  .querySelector(".video-url")
+                  ?.textContent?.includes("/stream.m3u8")
+            );
+            return inList || Boolean(card?.querySelector("[data-live-status]"));
+          },
           { timeout: 15_000 }
         );
       } catch {
@@ -948,9 +956,8 @@ export async function runLiveRecording({
         (row) => row.kind === "hls-live"
       );
       const liveRow = liveRows[0] ?? null;
-      const globalOk = Boolean(
-        globalList?.hasSection &&
-          liveRow &&
+      const rowOk = Boolean(
+        liveRow &&
           liveRow.id &&
           liveRow.liveStatus &&
           liveRow.kindLabel === "直播" &&
@@ -958,11 +965,22 @@ export async function runLiveRecording({
           !String(liveRow.text).includes("剩余") &&
           !liveRow.eta
       );
+      // 新 UI：任务绑定进 /stream.m3u8 卡片后不再出现在全局列表，卡片内可见也算通过
+      const cardLive = await popup.evaluate(readCard);
+      const cardOk = Boolean(
+        cardLive?.present &&
+          cardLive.status === "stopped" &&
+          cardLive.segments > 0 &&
+          !String(cardLive.text).includes("下载中") &&
+          !String(cardLive.text).includes("剩余") &&
+          !cardLive.eta
+      );
+      const globalOk = Boolean(globalList?.hasSection && (rowOk || cardOk));
       check(
         checks.globalList.id,
         checks.globalList.name,
         globalOk,
-        JSON.stringify({ globalList, liveRow })
+        JSON.stringify({ globalList, liveRow, cardLive })
       );
     }
 

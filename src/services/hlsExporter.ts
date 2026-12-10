@@ -10,6 +10,8 @@
  * 属 V0.2.5）、AES-128 解密。
  */
 
+import { cleanFilenameStem } from "../types/video";
+
 /** 下载目录下的子目录，避免测试产物与用户文件混杂 */
 const DOWNLOAD_DIR = "VideoDownloader";
 
@@ -49,12 +51,8 @@ export function buildExportFilename(
     base = "";
   }
 
-  base = base
-    // DASH 清单同样要去掉扩展名，否则会得到 manifest.mpd.mp4
-    .replace(/\.(m3u8|mpd|m4s|mp4|ts|m4a)$/i, "")
-    .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 80);
+  // 与任务基名同一套清洗规则：去媒体扩展名、替换非法字符，保留中文与空格。
+  base = cleanFilenameStem(base);
 
   if (!base) {
     base = kind === "audio" ? `audio-${fallbackId}` : `video-${fallbackId}`;

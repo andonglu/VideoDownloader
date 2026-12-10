@@ -194,13 +194,6 @@ const cardLoc = (frag) => ({
   frag,
 });
 
-/** 「下载任务（全部）」列表条目 */
-const globalLoc = (frag) => ({
-  sel: ".download-task",
-  urlSel: ".download-task-url",
-  frag,
-});
-
 // ---------- Node 侧等待工具 ----------
 
 async function waitForAttr(popup, loc, attribute, value, timeout = DOWNLOAD_TIMEOUT) {
@@ -617,17 +610,17 @@ try {
     await testPage.goto(`${STATIC_BASE}${TEST_PAGE}`, { waitUntil: "load" });
     popup = await openPopup(session.context, session.extensionId);
 
-    // 触发 Popup 拉取「下载任务（全部）」
+    // 重开夹具页后任务绑定进对应视频卡片，不再出现在全局列表
     await detect(mediaUrl);
 
     const restored = await waitForAttr(
       popup,
-      globalLoc(frag),
+      cardLoc(frag),
       "data-task-status",
       "paused",
       DOWNLOAD_TIMEOUT
     );
-    const pausedState = await popup.evaluate(readStateFn, globalLoc(frag));
+    const pausedState = await popup.evaluate(readStateFn, cardLoc(frag));
     const hitsAfterRestart = snapshotHits(media.stats.hits, segUrls);
 
     check(
@@ -651,15 +644,15 @@ try {
 
     // 清除故障 → 点「继续」，只补缺片
     clearFault(media, scenario.faultUrl);
-    const resumeClick = await popup.evaluate(clickResumeFn, globalLoc(frag));
+    const resumeClick = await popup.evaluate(clickResumeFn, cardLoc(frag));
     const completed = await waitForAttr(
       popup,
-      globalLoc(frag),
+      cardLoc(frag),
       "data-task-status",
       "completed",
       DOWNLOAD_TIMEOUT
     );
-    const doneState = await popup.evaluate(readStateFn, globalLoc(frag));
+    const doneState = await popup.evaluate(readStateFn, cardLoc(frag));
     const hitsAfterResume = snapshotHits(media.stats.hits, segUrls);
 
     const othersUnchanged = segUrls

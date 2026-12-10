@@ -56,8 +56,6 @@ import {
   findTrack,
   isEncryptedManifest,
   pickAutoRepresentation,
-  resolveRepresentation,
-  summarizeRepresentation,
 } from "../services/dashSelection";
 
 export type HlsTaskActionHandler = (
@@ -215,23 +213,6 @@ function HlsDetails({
   );
 }
 
-/**
- * 取地址的末两级路径。
- *
- * 只取文件名会让不同轨道的分片看起来完全一样（都是 `seg-00001.m4s`），
- * 保留上一级目录（`v720/seg-00001.m4s`）才能一眼分辨轨道。
- */
-function shortPathOf(uri: string): string {
-  const parts = uri.split("?")[0].split("/").filter(Boolean);
-  const tail = parts.slice(-2).join("/") || uri;
-
-  try {
-    return decodeURIComponent(tail);
-  } catch {
-    return tail;
-  }
-}
-
 function DashTrack({
   kind,
   adaptation,
@@ -287,8 +268,6 @@ function DashTrack({
         </label>
 
         {adaptation.representations.map((representation) => {
-          const summary = summarizeRepresentation(representation);
-
           return (
             <label
               className={
@@ -311,100 +290,18 @@ function DashTrack({
               <div className="dash-track-body">
                 <div className="dash-track-top">
                   <strong>{describe(representation)}</strong>
-                  <span>
-                    {representation.segmentBase && summary.segments === 0
-                      ? "待解析索引"
-                      : `${summary.segments} 个分片`}
-                  </span>
                 </div>
 
-                {representation.codecs && (
-                  <div className="dash-codecs">
-                    编码：{representation.codecs}
+                {adaptation.language && (
+                  <div className="dash-track-meta">
+                    <span>{adaptation.language}</span>
                   </div>
                 )}
-
-                <div className="dash-track-meta">
-                  {kind === "video" && representation.frameRate !== undefined && (
-                    <span>{representation.frameRate} FPS</span>
-                  )}
-                  {adaptation.language && (
-                    <span>{adaptation.language}</span>
-                  )}
-                  {summary.encrypted && (
-                    <span className="dash-tag">已加密</span>
-                  )}
-                </div>
               </div>
             </label>
           );
         })}
       </div>
-    </>
-  );
-}
-
-/** 分片列表：只渲染前 20 条，避免上千条 DOM 拖慢 Popup */
-const DASH_SEGMENT_PREVIEW = 20;
-
-function DashSegments({
-  adaptation,
-  selectedId,
-}: {
-  adaptation: DashAdaptationSet;
-  selectedId: string | null;
-}) {
-  const representation = resolveRepresentation(
-    adaptation,
-    selectedId
-  );
-
-  if (!representation) return null;
-
-  if (representation.segmentBase && representation.segments.length === 0) {
-    return <div className="dash-section-label">分片（待解析索引）</div>;
-  }
-
-  const summary = summarizeRepresentation(representation);
-  const shown = representation.segments.slice(
-    0,
-    DASH_SEGMENT_PREVIEW
-  );
-
-  return (
-    <>
-      <div className="dash-section-label">
-        分片（{summary.segments}，累计{" "}
-        {formatPlaylistDuration(summary.duration)}）
-      </div>
-
-      {summary.initUri && (
-        <div className="dash-init" title={summary.initUri}>
-          初始化段：{shortPathOf(summary.initUri)}
-        </div>
-      )}
-
-      <div className="dash-segments">
-        {shown.map((segment) => (
-          <div className="dash-segment" key={segment.number}>
-            <span>#{segment.number}</span>
-            <span>
-              {segment.time.toFixed(2)}s +{" "}
-              {segment.duration.toFixed(2)}s
-            </span>
-            <code title={segment.uri}>
-              {shortPathOf(segment.uri)}
-            </code>
-          </div>
-        ))}
-      </div>
-
-      {representation.segments.length > shown.length && (
-        <div className="dash-empty">
-          共 {representation.segments.length} 条，仅显示前{" "}
-          {DASH_SEGMENT_PREVIEW} 条
-        </div>
-      )}
     </>
   );
 }
@@ -448,9 +345,6 @@ function DashDetails({
   const audioTrack = findTrack(manifest, "audio");
   const audioOnly = !videoTrack && !!audioTrack;
   const encrypted = isEncryptedManifest(manifest);
-
-  // 分片列表跟主轨道走：优先视频，纯音频流则用音轨
-  const primary = videoTrack ?? audioTrack;
 
   const selectedVideoId =
     selectedRepresentations.get(`${videoUrl}|video`) ?? null;
@@ -500,15 +394,6 @@ function DashDetails({
           adaptation={audioTrack}
           selectedId={selectedAudioId}
           onSelect={(id) => onSelectRepresentation("audio", id)}
-        />
-      )}
-
-      {primary && (
-        <DashSegments
-          adaptation={primary}
-          selectedId={
-            primary === videoTrack ? selectedVideoId : selectedAudioId
-          }
         />
       )}
     </div>
@@ -627,30 +512,6 @@ function MasterDetails({
                       {formatBandwidth(variant.averageBandwidth)}
                     </div>
                   )}
-
-                  {variant.frameRate !== undefined && (
-                    <div className="hls-variant-meta">
-                      帧率：{variant.frameRate} FPS
-                    </div>
-                  )}
-
-                  {variant.codecs && (
-                    <div className="hls-codecs">
-                      编码：{variant.codecs}
-                    </div>
-                  )}
-
-                  {variant.audioGroup && (
-                    <div className="hls-variant-meta">
-                      音轨组：{variant.audioGroup}
-                    </div>
-                  )}
-
-                  {variant.iframeOnly && (
-                    <div className="hls-variant-meta">
-                      I-Frame 预览变体
-                    </div>
-                  )}
                 </div>
               </label>
             );
@@ -691,10 +552,6 @@ function MasterDetails({
           </div>
         ))
       )}
-
-      <div className="hls-variant-meta">
-        播放列表版本：{playlist.version ?? "未知"}
-      </div>
     </>
   );
 }
@@ -755,85 +612,11 @@ function shortUri(uri: string): string {
   }
 }
 
-/**
- * 分片列表：序号、时长、URI、加密信息、初始化段信息。
- */
-function SegmentList({
-  playlist,
-}: {
-  playlist: Extract<HlsPlaylist, { type: "media" }>;
-}) {
-  return (
-    <>
-      <div className="hls-section-label">
-        分片列表（{playlist.segments.length}）
-      </div>
-
-      {playlist.segments.length === 0 ? (
-        <div className="hls-empty">没有分片</div>
-      ) : (
-        <div className="hls-segments">
-          {playlist.segments.map((segment) => (
-            <div
-              className="hls-segment"
-              key={`${segment.sequence}-${segment.uri}`}
-              data-sequence={segment.sequence}
-            >
-              <div className="hls-segment-head">
-                <span className="hls-segment-seq">
-                  #{segment.sequence}
-                </span>
-                <span className="hls-segment-duration">
-                  {formatPlaylistDuration(segment.duration)}
-                </span>
-              </div>
-
-              <div className="hls-segment-uri" title={segment.uri}>
-                {shortUri(segment.uri)}
-              </div>
-
-              {segment.key && (
-                <div className="hls-segment-meta">
-                  加密：{segment.key.method}
-                  {segment.key.uri
-                    ? ` · ${shortUri(segment.key.uri)}`
-                    : ""}
-                  {segment.key.iv ? ` · IV ${segment.key.iv}` : ""}
-                </div>
-              )}
-
-              {segment.map && (
-                <div className="hls-segment-meta">
-                  初始化段：{shortUri(segment.map.uri)}
-                </div>
-              )}
-
-              {segment.byteRange && (
-                <div className="hls-segment-meta">
-                  字节范围：
-                  {segment.byteRange.offset !== undefined
-                    ? `${segment.byteRange.offset}+${segment.byteRange.length}`
-                    : `${segment.byteRange.length}`}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
-
 function MediaDetails({
   playlist,
 }: {
   playlist: Extract<HlsPlaylist, { type: "media" }>;
 }) {
-  const totalDuration = playlist.segments.reduce(
-    (sum, segment) => sum + segment.duration,
-    0
-  );
-
   let status: string;
   if (playlist.playlistType === "VOD") {
     status = "VOD · 点播";
@@ -854,38 +637,6 @@ function MediaDetails({
       </div>
 
       <div className="hls-media-status">{status}</div>
-
-      <div className="hls-media-grid">
-        <div>
-          <strong>{playlist.segments.length}</strong>
-          <span>分片数量</span>
-        </div>
-        <div>
-          <strong>
-            {formatPlaylistDuration(totalDuration)}
-          </strong>
-          <span>累计时长</span>
-        </div>
-        <div>
-          <strong>
-            {playlist.targetDuration ?? "未知"}
-          </strong>
-          <span>目标分片时长（秒）</span>
-        </div>
-        <div>
-          <strong>{playlist.mediaSequence}</strong>
-          <span>起始序列号</span>
-        </div>
-      </div>
-
-      <div className="hls-variant-meta">
-        播放列表类型：{playlist.playlistType ?? "未声明"}
-      </div>
-      <div className="hls-variant-meta">
-        ENDLIST：{playlist.endList ? "是" : "否"}
-      </div>
-
-      <SegmentList playlist={playlist} />
     </>
   );
 }
@@ -1629,12 +1380,10 @@ export function LiveRecordingStatus({
               data-volume-export={volume.export?.status ?? null}
             >
               <div className="hls-download-text">
-                卷 {volume.ordinal} · {volume.segmentKeys.length} 片 · {formatBytes(volume.bytes)} · {Math.round(volume.duration)} 秒
-                {volume.sealReason
-                  ? ` · 已封卷（${{ bytes: "字节", duration: "时长", discontinuity: "断点", init: "初始化段变化", stop: "停止" }[volume.sealReason]}）`
-                  : " · 录制中"}
+                卷 {volume.ordinal} · {formatBytes(volume.bytes)} · {volume.sealReason ? "已封卷" : "录制中"}
               </div>
-              {volume.export && (
+              {/* 成功卷不再展示产物行；失败/待确认卷保留详情与恢复入口。 */}
+              {volume.export && volume.export.status !== "saved" && (
                 <SaveProductRow track="video" product={volume.export} summary={`卷 ${volume.ordinal}`} fallbackBytes={volume.bytes} />
               )}
               {volume.export?.status === "failed" && (
@@ -1954,12 +1703,6 @@ export function VideoCard({
           ? `约 ${sizeText}`
           : sizeText;
 
-  const sourceLabel = video.sources
-    .map((source) =>
-      source === "video-element" ? "网页视频" : "网络资源"
-    )
-    .join(" + ");
-
   const supported =
     video.kind === "file" ||
     video.kind === "unknown" ||
@@ -2057,10 +1800,6 @@ export function VideoCard({
           </div>
         )}
 
-      <div className="video-source">
-        来源：{sourceLabel}
-      </div>
-
       {video.kind === "hls" && (
         <HlsDetails
           result={hlsResult}
@@ -2079,7 +1818,8 @@ export function VideoCard({
         />
       )}
 
-      <div className="video-url" title={video.url}>
+      {/* 节点保留供 E2E 以 .video-url 定位卡片；完整 URL 不再展示给用户。 */}
+      <div className="video-url" title={video.url} style={{ display: "none" }}>
         {video.url}
       </div>
 

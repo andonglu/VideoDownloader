@@ -381,21 +381,36 @@ describe("后台媒体聚合", () => {
     expect(await dispatch({ type: "GET_TAB_MEDIA", tabId: 999 })).toEqual({ response: null });
   });
 
-  it("同一资源标题冲突时不猜；单条资源只使用可归属且无分歧的页面标题", async () => {
+  it("无自身标题的资源统一归属顶层页面标题，含标题冲突与多视频", async () => {
     await push(main, report(main, [video(signed)], "同一页面标题"));
     await push(child, report(child, [video(`${signed}#t=1`)], "同一页面标题"));
     expect((await query()).response?.videos).toMatchObject([{ url: signed, filenamePageTitle: "同一页面标题" }]);
 
+    // 子帧标题不同不再影响归属：始终以顶层标题为准
     await push(child, report(child, [video(signed)], "不同页面标题"));
-    expect((await query()).response?.videos[0].filenamePageTitle).toBeUndefined();
+    expect((await query()).response?.videos[0].filenamePageTitle).toBe("同一页面标题");
 
     await push(main, report(main, [video(signed, { videoTitle: "顶层视频标题" })], "同一页面标题"));
     expect((await query()).response?.videos[0].videoTitle).toBe("顶层视频标题");
     await push(child, report(child, [video(signed, { videoTitle: "嵌入视频标题" })], "同一页面标题"));
-    expect((await query()).response?.videos).toMatchObject([{ url: signed, videoTitle: null, filenamePageTitle: undefined }]);
+    // 标题冲突（null）同样回退页面标题
+    expect((await query()).response?.videos).toMatchObject([{ url: signed, videoTitle: null, filenamePageTitle: "同一页面标题" }]);
 
+    // 同页多视频也逐条归属（先清除子帧自身标题，使两条均无自身标题）
+    await push(child, report(child, [video(signed)], "同一页面标题"));
     await push(main, report(main, [video(signed), video(`${BASE}/other.mp4`)], "同一页面标题"));
-    expect((await query()).response?.videos.every((entry) => entry.filenamePageTitle === undefined)).toBe(true);
+    expect((await query()).response?.videos.every((entry) => entry.filenamePageTitle === "同一页面标题")).toBe(true);
+  });
+
+  it("顶层未报告时用浏览器标签页标题兜底归属", async () => {
+    await push(child, report(child, [video(signed)], "子帧标题"));
+    expect((await query()).response?.videos).toMatchObject([{ url: signed, filenamePageTitle: "浏览器顶层标题" }]);
+  });
+
+  it("VIDEOS_UPDATED 携带的标签页标题可作为命名兜底", async () => {
+    await push(child, report(child, [video(signed)], "子帧标题"), { tab: { id: tabId, title: "标签页视频标题" } });
+    env.chromeMock.tabs.get.mockResolvedValueOnce({ url: mainUrl, title: "" });
+    expect((await query()).response?.videos).toMatchObject([{ url: signed, filenamePageTitle: "标签页视频标题" }]);
   });
 
   it("直链优先手改名；空值以后台聚合标题回退并保留资源扩展名", async () => {

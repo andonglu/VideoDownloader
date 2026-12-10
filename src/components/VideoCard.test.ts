@@ -298,17 +298,16 @@ describe("纯音频 DASH", () => {
     expect(clearedMarkup).toContain('placeholder="推荐标题"');
   });
 
-  it("纯音频卡片保留 DASH、音轨选择和分片预览，不显示视频轨或分辨率", () => {
+  it("纯音频卡片保留 DASH 与音轨选择，不显示视频轨或分辨率", () => {
     const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest });
     expect(markup).toContain('class="video-kind">DASH');
     expect(markup).toContain('class="video-meta">纯音频');
     expect(markup).toContain('data-dash-track="audio" data-representation-id="__auto__"');
     expect(markup).toContain('class="dash-track is-selected" data-dash-track="audio" data-representation-id="audio-1"');
-    expect(markup).toContain('title="https://example.test/audio-1.m4s"');
     expect(markup).not.toMatch(/分辨率未知|视频 0|没有视频轨道|data-dash-track="video"/);
   });
 
-  it.each(["audio", "video"])("%s SegmentBase 轨道与预览显示待解析索引而不是零分片", (kind) => {
+  it.each(["audio", "video"])("%s SegmentBase 轨道仍渲染轨道行，不再展示分片明细", (kind) => {
     const uri = "https://example.test/track.mp4";
     const initializationRange = { start: 0, end: 99 };
     const pendingManifest = {
@@ -324,9 +323,7 @@ describe("纯音频 DASH", () => {
     };
     const markup = renderCard({ ok: true, url, fetchedAt: 2, manifest: pendingManifest });
     expect(markup).toContain(`data-dash-track="${kind}"`);
-    expect(markup).toContain("<span>待解析索引</span>");
-    expect(markup).toContain("分片（待解析索引）");
-    expect(markup).not.toMatch(/0 个分片|分片（0/);
+    expect(markup).not.toMatch(/个分片|待解析索引|分片（/);
   });
 
   it("没有清单时仍可从持久化任务显示纯音频和音轨进度", () => {

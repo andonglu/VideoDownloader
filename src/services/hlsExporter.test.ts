@@ -67,14 +67,24 @@ describe("导出文件名", () => {
     );
   });
 
-  it("过滤文件系统中的非法字符", () => {
+  it("过滤文件系统中的非法字符，保留空格", () => {
     expect(
       buildExportFilename(
         "https://host/a%20b:c*d.m3u8",
         "ts",
         "task-1"
       )
-    ).toBe("VideoDownloader/a_b_c_d.ts");
+    ).toBe("VideoDownloader/a b_c_d.ts");
+  });
+
+  it("URL 中文基名不再被丢成任务 ID", () => {
+    expect(
+      buildExportFilename(
+        "https://host/%E8%A7%86%E9%A2%91%E5%90%8D%E7%A7%B0.m3u8",
+        "fmp4",
+        "task-1"
+      )
+    ).toBe("VideoDownloader/视频名称.mp4");
   });
 
   it("音轨与视频共用基名，以 .audio 区分（TS）", () => {

@@ -163,8 +163,19 @@ function urlFilenamePart(url: string): string {
   }
 }
 
+/** 页面标题尾部的「分隔符 + 站点名」后缀，如 `_哔哩哔哩_bilibili`、` - YouTube`。 */
+const PAGE_TITLE_SITE_SUFFIX =
+  /\s*[-_|–—/·]\s*(?:哔哩哔哩(?:_bilibili)?|bilibili|YouTube|抖音|微博|西瓜视频|好看视频|腾讯视频|爱奇艺|优酷|知乎|小红书|Vimeo|Twitch|TikTok|X)\s*$/i;
+
+/** 去掉页面标题尾部的网站后缀；未命中或去除后为空时保留原样。 */
+export function stripPageTitleSuffix(title: string): string {
+  const stripped = title.replace(PAGE_TITLE_SITE_SUFFIX, "").trim();
+  return stripped || title.trim();
+}
+
 export function suggestedFilenameStem(video: Pick<DetectedVideo, "url" | "videoTitle" | "filenamePageTitle">): string {
-  return cleanFilenameStem(video.videoTitle) || cleanFilenameStem(video.filenamePageTitle) ||
+  return cleanFilenameStem(video.videoTitle) ||
+    cleanFilenameStem(video.filenamePageTitle ? stripPageTitleSuffix(video.filenamePageTitle) : video.filenamePageTitle) ||
     cleanFilenameStem(urlFilenamePart(video.url)) || "video";
 }
 

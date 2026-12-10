@@ -157,7 +157,6 @@ async function acceptTaskManagement(tabId) {
     return id;
   };
   const section = popup.getByRole("region", { name: "全局下载任务" });
-  const filter = section.getByLabel("状态筛选");
   const rows = section.locator(".download-task");
   const row = id => rows.and(section.locator(`[data-task-id="${id}"]`));
   const clear = section.getByRole("button", { name: /^清理已完成记录/ });
@@ -170,18 +169,15 @@ async function acceptTaskManagement(tabId) {
       return JSON.stringify(actual) === JSON.stringify(target) && actual;
     });
   };
-  const select = async (value, expected, clearCount) => {
-    await filter.selectOption(value);
-    const ids = await waitForIds(value, expected);
+  const expectList = async (label, expected, clearCount) => {
+    const ids = await waitForIds(label, expected);
     const button = await clear.innerText();
     const disabled = await clear.isDisabled();
-    const count = await section.getByText(`显示 ${ids.length} 项`, { exact: true }).count();
-    requireCheck(`p2-filter-${value}`, "实际 UI 筛选的任务 ID、显示数量与可清理数正确", count === 1 && button === `清理已完成记录（${clearCount}）` && disabled === (clearCount === 0), { ids, button, disabled });
+    requireCheck(`p2-list-${label}`, "全局列表任务 ID、可清理数与禁用态正确", button === `清理已完成记录（${clearCount}）` && disabled === (clearCount === 0), { ids, button, disabled });
   };
-  const save = async (id, switchToCompleted = false) => {
+  const save = async (id) => {
     await row(id).getByLabel("输出格式").selectOption("original", { timeout: 15000 });
     await row(id).locator(".hls-download-merge").click();
-    if (switchToCompleted) await filter.selectOption("completed");
     await row(id).locator('[data-export-status="saved"]').waitFor({ timeout: 20000 });
   };
   const nativeProducts = async () => {
@@ -220,29 +216,23 @@ async function acceptTaskManagement(tabId) {
   const unsavedCache = await snapshot(unsaved, "hls");
   requireCheck("p2-cache-before", "两条 HLS 均已真实缓存分片", savedCache.segments.length === 1 && unsavedCache.segments.length === 1, { saved: savedCache.segments, unsaved: unsavedCache.segments });
 
-  await select("all", all, 2);
-  await select("in-progress", [running], 0);
-  await select("pending-save", [unsaved], 0);
-  await select("failed", [failed], 0);
-  await select("completed", [direct, saved], 2);
+  await expectList("all", all, 2);
   await clear.click();
   const text = await confirm.innerText();
   const beforeCancel = await listIds();
-  requireCheck("p2-confirm", "确认区展示范围、数量、分片和文件／原生记录的影响，确认前不删除", text.includes("「已完成」") && text.includes("2 项任务") && text.includes("分片缓存") && text.includes("不会删除已保存的文件，也不会清除浏览器下载历史") && beforeCancel.length === 2, { text, ids: beforeCancel });
+  requireCheck("p2-confirm", "确认区展示范围、数量、分片和文件／原生记录的影响，确认前不删除", text.includes("范围：打开确认时符合条件的 2 项任务。") && text.includes("分片缓存") && text.includes("不会删除已保存的文件，也不会清除浏览器下载历史") && beforeCancel.length === 5, { text, ids: beforeCancel });
   await confirm.getByRole("button", { name: "取消", exact: true }).click();
   await confirm.waitFor({ state: "hidden" });
-  await select("all", all, 2);
+  await expectList("all-after-cancel", all, 2);
   requireCheck("p2-cancel", "取消确认后 5 项任务均保留", (await listIds()).length === 5);
 
   await clear.click();
-  await filter.selectOption("pending-save");
-  await waitForIds("pending filter during confirmation", [unsaved]);
   const locked = await confirm.innerText();
-  requireCheck("p2-locked-scope", "确认期间切换筛选不改变原批次", locked.includes("「全部」") && locked.includes("2 项任务"), locked);
+  requireCheck("p2-locked-scope", "确认批次锁定为打开确认时符合条件的 2 项任务", locked.includes("范围：打开确认时符合条件的 2 项任务。"), locked);
   await confirm.getByRole("button", { name: "确认清理", exact: true }).click();
   const summary = section.getByText("清理完成：成功 2 项，跳过 0 项，失败 0 项。", { exact: true });
   await summary.waitFor({ timeout: 20000 });
-  await select("all", survivors, 0);
+  await expectList("survivors", survivors, 0);
   const remaining = (await tasks()).map(task => task.id).sort();
   requireCheck("p2-clear", "后台和 UI 均只清除 2 条合格记录", JSON.stringify(remaining) === JSON.stringify([...survivors].sort()), { summary: await summary.innerText(), remaining });
   await popup.reload();
@@ -253,9 +243,8 @@ async function acceptTaskManagement(tabId) {
   const after = await nativeProducts();
   requireCheck("p2-retain-native", "两份已落盘文件哈希及两条原生下载记录在批清后均不变", JSON.stringify(before) === JSON.stringify(after), { before, after });
 
-  await select("pending-save", [unsaved], 0);
-  await save(unsaved, true);
-  await select("completed", [unsaved], 1);
+  await save(unsaved);
+  await expectList("after-final-save", survivors, 1);
   const final = await nativeProducts();
   const added = final.filter(file => !before.some(prior => prior.id === file.id));
   requireCheck("p2-export-after-clear", "未保存 HLS 可从实际 UI 导出；新增 1 个文件和原生记录，原有两份不变", final.length === 3 && added.length === 1 && added[0].sha256 === expectedHash && JSON.stringify(final.filter(file => file.id !== added[0].id)) === JSON.stringify(before), { added, final });

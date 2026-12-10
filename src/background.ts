@@ -118,6 +118,8 @@ interface TabMediaState {
   sizes: Map<string, VideoSizeProbeResult>;
   sizeInFlight: Map<string, Promise<VideoSizeProbeResult>>;
   readingFrames?: Promise<TabMediaState | null>;
+  /** 最近一次已知的标签页标题；纯网络嗅探条目用它兜底命名。 */
+  lastTabTitle?: string;
 }
 
 const tabMedia = new Map<number, TabMediaState>();
@@ -418,8 +420,9 @@ function storeFrameReport(
 function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQueryResponse {
   const top = state.reports.get(0);
   const pageTitle = top?.pageTitle ?? fallbackTitle;
+  // 页面标题兜底链：top frame 报告 > 浏览器标签页标题 > 调用方兜底。
+  const filenameTitle = top?.pageTitle?.trim() || state.lastTabTitle?.trim() || fallbackTitle.trim();
   const videos = new Map<string, DetectedVideo>();
-  const filenamePageTitles = new Set<string>();
   let updatedAt = 0;
   const sizeRank = { unknown: 0, estimated: 1, known: 2 };
 
@@ -461,15 +464,12 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
     if (!report) continue;
     updatedAt = Math.max(updatedAt, report.updatedAt);
     report.videos.forEach(add);
-    if (report.videos.some((video) => mediaUrl(video?.url) && Array.isArray(video.sources)) &&
-        typeof report.pageTitle === "string" && report.pageTitle.trim()) {
-      filenamePageTitles.add(report.pageTitle.trim());
-    }
   }
   for (const frameId of frameIds) state.network.get(frameId)?.forEach(add);
   const list = [...videos.values()];
-  if (list.length === 1 && list[0].videoTitle !== null && filenamePageTitles.size === 1) {
-    list[0].filenamePageTitle = filenamePageTitles.values().next().value;
+  // 无自身标题（含标题冲突 null）的资源统一归属页面标题，不再限定整页单视频。
+  for (const video of list) {
+    if (!video.videoTitle) video.filenamePageTitle = filenameTitle || undefined;
   }
   return {
     type: "VIDEOS_FOUND",
@@ -545,7 +545,9 @@ async function queryTabMedia(tabId: number): Promise<VideoQueryResponse | null> 
       storeFrameReport(state, { tabId, frameId: frame.frameId, documentId: frame.documentId }, report);
     }
   }
-  return aggregateTabMedia(state, tab && tab.url === state.frames.get(0)?.url ? tab.title : undefined);
+  const tabTitle = tab && tab.url === state.frames.get(0)?.url ? tab.title : undefined;
+  if (tabTitle?.trim()) state.lastTabTitle = tabTitle.trim();
+  return aggregateTabMedia(state, tabTitle);
 }
 
 function clearTabMedia(tabId: number) {
@@ -4271,6 +4273,7 @@ chrome.runtime.onMessage.addListener(
       void refreshMediaFrames(identity.tabId).then((state) => {
         const report = message.response as VideoQueryResponse;
         if (state && storeFrameReport(state, identity, report)) {
+          if (sender.tab?.title?.trim()) state.lastTabTitle = sender.tab.title.trim();
           broadcastTabVideos(identity.tabId, aggregateTabMedia(state));
         }
         sendResponse();

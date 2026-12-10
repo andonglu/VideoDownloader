@@ -19,7 +19,7 @@ import {
 import {
   acceptUnifiedTasks,
   filterTaskManagementTasks,
-  type TaskManagementFilter,
+  latestDirectTasksForTab,
   unifiedTaskBindingKey,
   unifiedTaskKindLabel,
   unifiedTaskListKey,
@@ -70,53 +70,7 @@ import {
   type UnifiedDownloadTask,
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
-import { normalizeTsExportBudget, TS_EXPORT_BUDGET_KEY, TS_EXPORT_MAX_MIB } from "./services/tsTransmux";
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
-
-const TS_BUDGET_FIELDS = [
-  ["segment", "单个 TS 分片"], ["input", "累计 TS 输入"], ["output", "累计 MP4 输出"],
-] as const;
-
-function TsExportSettings() {
-  const [budget, setBudget] = useState<ReturnType<typeof normalizeTsExportBudget> | null>(null);
-  const [message, setMessage] = useState("");
-  const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    void chrome.storage.local.get(TS_EXPORT_BUDGET_KEY).then(
-      (saved) => setBudget(normalizeTsExportBudget(saved[TS_EXPORT_BUDGET_KEY])),
-      () => setMessage("无法读取转封装设置。")
-    );
-  }, []);
-
-  return (
-    <details>
-      <summary>高级：TS 转封装预算</summary>
-      <p>单位 MiB，仅在下一次转封装时生效，不是内存占用上限。</p>
-      {budget && <form onSubmit={async (event) => {
-        event.preventDefault();
-        if (saving) return;
-        const form = new FormData(event.currentTarget);
-        const value = Object.fromEntries(TS_BUDGET_FIELDS.map(([key]) => [key, Number(form.get(key))]));
-        setSaving(true);
-        setMessage("");
-        try {
-          await chrome.storage.local.set({ [TS_EXPORT_BUDGET_KEY]: normalizeTsExportBudget(value) });
-          setMessage("已保存转封装预算。");
-        } catch {
-          setMessage("无法保存转封装预算。");
-        } finally {
-          setSaving(false);
-        }
-      }}>
-        {TS_BUDGET_FIELDS.map(([key, label]) => <div key={key}><label>{label}{" "}
-          <input name={key} type="number" defaultValue={budget[key]} min={1} max={TS_EXPORT_MAX_MIB[key]} step={1} required />
-        </label></div>)}
-        <button type="submit" disabled={saving}>保存预算</button>
-      </form>}
-      {message && <p role="status">{message}</p>}
-    </details>
-  );
-}
 
 function LiveVolumeSettings() {
   const [settings, setSettings] = useState<ReturnType<typeof normalizeLiveVolumeSettings> | null>(null);
@@ -169,16 +123,6 @@ function LiveVolumeSettings() {
 }
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.1";
-const APP_GIT_SHA = typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "";
-const APP_BUILD_LABEL = APP_GIT_SHA ? `${APP_VERSION} · ${APP_GIT_SHA}` : APP_VERSION;
-
-const TASK_FILTER_LABELS: Record<TaskManagementFilter, string> = {
-  all: "全部",
-  "in-progress": "进行中",
-  "pending-save": "待保存／确认",
-  completed: "已完成",
-  failed: "失败／取消",
-};
 
 type BulkClearTarget = { kind: DownloadEngineKind; taskId: string };
 type BulkClearResult =
@@ -297,9 +241,7 @@ export default function App() {
     UnifiedDownloadTask[]
   >([]);
 
-  const [taskFilter, setTaskFilter] = useState<TaskManagementFilter>("all");
   const [bulkClearConfirmation, setBulkClearConfirmation] = useState<{
-    filter: TaskManagementFilter;
     tasks: BulkClearTarget[];
   } | null>(null);
   const [isBulkClearing, setIsBulkClearing] = useState(false);
@@ -1060,7 +1002,7 @@ export default function App() {
         } else if (result.queued) {
           setStatus("已加入下载队列，点播空位出来后会自动开始。");
         } else {
-          setStatus("已开始下载，可在下方「下载任务（全部）」中查看进度。");
+          setStatus("已开始下载，可在视频卡片中查看进度。");
         }
       } catch (err) {
         setStatus(`下载失败：${String(err)}`);
@@ -1325,7 +1267,22 @@ export default function App() {
     []
   );
 
-  const visibleTasks = filterTaskManagementTasks(globalTasks, taskFilter);
+  // 全局区只显示未绑定到当前页可见卡片的任务，避免同一任务出现两份进度面板。
+  const boundTaskIds = new Set<string>();
+  const visibleUrls = new Set(videos.map((video) => video.url));
+  for (const video of videos) {
+    const hls = downloadTasks.get(video.url);
+    if (hls) boundTaskIds.add(`hls:${hls.id}`);
+    const dash = dashTasks.get(video.url);
+    if (dash) boundTaskIds.add(`dash:${dash.id}`);
+    const live = liveTasks.get(video.url);
+    if (live) boundTaskIds.add(`hls-live:${live.id}`);
+  }
+  for (const [url, task] of latestDirectTasksForTab(globalTasks, currentTabId)) {
+    if (visibleUrls.has(url)) boundTaskIds.add(`direct:${task.id}`);
+  }
+  const visibleTasks = filterTaskManagementTasks(globalTasks, "all")
+    .filter((item) => !boundTaskIds.has(unifiedTaskListKey(item)));
   const tsExportBusy = (item: UnifiedDownloadTask) => {
     if (item.kind !== "hls" && item.kind !== "hls-live") return false;
     const key = `${item.kind === "hls" ? "hls" : "live"}:${item.task.id}`;
@@ -1336,9 +1293,8 @@ export default function App() {
   const openBulkClearConfirmation = () => {
     if (!clearableTasks.length || bulkClearConfirmation || isBulkClearing) return;
     setBulkClearMessage(null);
-    // 打开确认时锁定范围和身份，之后的筛选或状态变化不扩充此批次。
+    // 打开确认时锁定范围和身份，之后的状态变化不扩充此批次。
     setBulkClearConfirmation({
-      filter: taskFilter,
       tasks: clearableTasks.map((item) => ({ kind: item.kind, taskId: unifiedTaskId(item) })),
     });
   };
@@ -1390,9 +1346,6 @@ export default function App() {
       <header className="app-header">
         <div>
           <h1>Video Downloader</h1>
-          <p className="app-version" title={`当前构建 ${APP_BUILD_LABEL}`}>
-            {APP_BUILD_LABEL}
-          </p>
           <p className="page-url" title={pageUrl}>
             {hostname}
           </p>
@@ -1427,7 +1380,6 @@ export default function App() {
         </button>
       </div>
       {networkError && <p className="status" role="status">{networkError}</p>}
-      <TsExportSettings />
       <LiveVolumeSettings />
 
       {status && (
@@ -1465,19 +1417,10 @@ export default function App() {
       {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
       <section className="download-tasks" aria-label="全局下载任务">
           <div className="summary download-tasks-head">
-            <span>下载任务（全部）{globalTasks.length}</span>
-            <span role="status">显示 {visibleTasks.length} 项</span>
+            <span>其他下载任务 {visibleTasks.length}</span>
           </div>
 
           <div className="download-task-controls">
-            <label>
-              状态筛选
-              <select value={taskFilter} onChange={(event) => setTaskFilter(event.currentTarget.value as TaskManagementFilter)}>
-                {Object.entries(TASK_FILTER_LABELS).map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-              </select>
-            </label>
             <button
               type="button"
               disabled={!clearableTasks.length || bulkClearConfirmation !== null || isBulkClearing}
@@ -1490,7 +1433,7 @@ export default function App() {
           {bulkClearConfirmation && (
             <div className="download-task-confirm" role="group" aria-labelledby="bulk-clear-heading">
               <strong id="bulk-clear-heading">确认清理已完成记录</strong>
-              <p>范围：打开确认时「{TASK_FILTER_LABELS[bulkClearConfirmation.filter]}」筛选下符合条件的 {bulkClearConfirmation.tasks.length} 项任务。</p>
+              <p>范围：打开确认时符合条件的 {bulkClearConfirmation.tasks.length} 项任务。</p>
               <p>直链仅移除扩展任务记录；流媒体还会清除分片缓存，清理后无法从扩展重新导出。不会删除已保存的文件，也不会清除浏览器下载历史。</p>
               <div className="download-task-confirm-actions">
                 <button type="button" onClick={() => setBulkClearConfirmation(null)}>取消</button>
@@ -1503,7 +1446,7 @@ export default function App() {
 
           {bulkClearMessage && <p className="status" role="status">{bulkClearMessage}</p>}
           {visibleTasks.length === 0 && (
-            <p className="download-task-empty">{globalTasks.length ? "当前筛选下没有任务。" : "暂无下载任务。"}</p>
+            <p className="download-task-empty">{globalTasks.length ? "任务均在上方视频卡片中显示。" : "暂无下载任务。"}</p>
           )}
 
           <div className="download-task-list">
@@ -1568,7 +1511,7 @@ export default function App() {
       </StreamOriginalTs.Provider>
 
       <footer className="app-footer">
-        {APP_BUILD_LABEL} · MP4 / WebM / FLV / HLS / DASH（预览）· 实时检测
+        {APP_VERSION} · MP4 / WebM / FLV / HLS / DASH（预览）
       </footer>
     </div>
   );

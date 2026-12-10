@@ -1,5 +1,5 @@
 /**
- * V0.3.3-Direct 真实浏览器验收：普通文件进入统一任务列表、
+ * V0.3.3-Direct 真实浏览器验收：普通文件任务绑定到资源卡任务面板、
  * 完成后保留、弹窗重开仍在、按任务 ID 删除后刷新不再出现；
  * 同时验证标题命名、手改名、元数据更新及重名落盘。
  *
@@ -41,7 +41,7 @@ console.log(`E2E 临时目录：${TEMP}`);
 
 const { check, finish } = createChecker();
 
-const directRow = '.download-task[data-task-kind="direct"]';
+const directRow = ".direct-download[data-direct-task]";
 const filenameLabel = "文件名（不含扩展名）";
 
 function cardFor(popup, url) {
@@ -68,27 +68,28 @@ async function readSavedFile(popup, status, url) {
 }
 
 async function downloadNext(popup, card, url) {
-  const rows = popup.locator(directRow);
-  const existing = await rows.evaluateAll((items) => items.map((item) => item.getAttribute("data-task-id")));
-  const unseen = existing.map((id) => `:not([data-task-id=${JSON.stringify(id)}])`).join("");
+  const rows = card.locator(directRow);
+  const existing = await rows.evaluateAll((items) => items.map((item) => item.getAttribute("data-direct-task")));
+  const unseen = existing.map((id) => `:not([data-direct-task=${JSON.stringify(id)}])`).join("");
   await card.getByRole("button", { name: "下载", exact: true }).click();
-  const status = popup.locator(`${directRow}${unseen} [data-task-status="completed"]`);
+  const status = card.locator(`${directRow}${unseen}[data-task-status="completed"]`);
   await status.waitFor({ timeout: 60000 });
   return readSavedFile(popup, status, url);
 }
 
-function readDirectRowFn() {
-  const row = document.querySelector(
-    '.download-task[data-task-kind="direct"]'
+function readDirectRowFn(url) {
+  const cards = [...document.querySelectorAll(".video-card")];
+  const card = cards.find((item) =>
+    item.querySelector(".video-url")?.getAttribute("title") === url
   );
+  const row = card?.querySelector(".direct-download[data-direct-task]");
   if (!row) return null;
-  const status = row.querySelector("[data-task-status]");
   return {
-    taskId: row.getAttribute("data-task-id"),
-    kind: row.getAttribute("data-task-kind"),
-    status: status?.getAttribute("data-task-status") ?? "",
-    filename: status?.getAttribute("data-task-filename") ?? "",
-    text: (status?.textContent ?? "").trim(),
+    taskId: row.getAttribute("data-direct-task"),
+    kind: "direct",
+    status: row.getAttribute("data-task-status") ?? "",
+    filename: row.getAttribute("data-task-filename") ?? "",
+    text: (row.textContent ?? "").trim(),
     hasDelete: !!row.querySelector(".direct-download-delete"),
     hasReexport: !!row.querySelector(".hls-download-export, .direct-download-export"),
   };
@@ -145,27 +146,27 @@ try {
   check("D0", "检测到普通 MP4 样本", true);
 
   await firstCard.getByRole("button", { name: "下载", exact: true }).click();
-  const appeared = await popup.locator(directRow).waitFor({ timeout: 20000 })
+  const appeared = await firstCard.locator(directRow).waitFor({ timeout: 20000 })
     .then(() => true).catch(() => false);
-  const mid = await popup.evaluate(readDirectRowFn);
+  const mid = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
     "D1",
-    "开始下载后统一列表出现 Direct 任务",
+    "开始下载后资源卡出现 Direct 任务",
     appeared && Boolean(mid?.taskId),
     JSON.stringify({ appeared, mid })
   );
 
-  const firstStatus = popup.locator(`${directRow} [data-task-status="completed"]`);
+  const firstStatus = firstCard.locator(`${directRow}[data-task-status="completed"]`);
   await firstStatus.waitFor({ timeout: 60000 });
   const first = await readSavedFile(popup, firstStatus, sampleUrl);
   assert.equal(first.filename, "默认视频标题.mp4");
   assert.deepEqual(fs.readFileSync(first.path), sampleBytes);
   check("N2", "不编辑直接下载，中文标题与实际 MP4 扩展名落盘", true, first.filename);
 
-  const done = await popup.evaluate(readDirectRowFn);
+  const done = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
     "D2",
-    "Direct 下载完成后仍留在统一列表，且无重新导出",
+    "Direct 下载完成后仍留在资源卡，且无重新导出",
     done?.status === "completed" &&
       done.hasDelete === true &&
       done.hasReexport === false,
@@ -174,27 +175,25 @@ try {
 
   const taskId = done?.taskId;
   const directProduct = '[data-save-product="direct"][data-save-status="saved"]';
-  const globalProduct = popup.locator('.download-task[data-task-kind="direct"]').locator(directProduct);
-  const cardProduct = popup.locator('.video-card')
-    .filter({ has: popup.locator('.video-url').filter({ hasText: 'direct-tiny.mp4' }) })
+  const cardProduct = cardFor(popup, sampleUrl)
     .locator(`[data-direct-task="${taskId}"]`).locator(directProduct);
-  const surfaces = await Promise.all([globalProduct, cardProduct].map(async (product) => ({
-    filename: (await product.locator('[data-save-actual-filename]').allTextContents())[0],
-    hasLocate: await product.getByRole('button', { name: '在文件夹中显示' }).count() === 1,
-  })));
+  const surface = {
+    filename: (await cardProduct.locator('[data-save-actual-filename]').allTextContents())[0],
+    hasLocate: await cardProduct.getByRole('button', { name: '在文件夹中显示' }).count() === 1,
+  };
   check(
     "D2a",
-    "资源卡与全局列表展示同一直链任务的落盘名和定位入口",
-    Boolean(done?.filename) && surfaces.every((surface) => surface.filename === done.filename && surface.hasLocate),
-    JSON.stringify({ taskId, surfaces })
+    "资源卡展示直链任务的落盘名和定位入口",
+    Boolean(done?.filename) && surface.filename === done.filename && surface.hasLocate,
+    JSON.stringify({ taskId, surface })
   );
 
   stage = "任务重开、定位与删除回归";
   await popup.close();
   popup = await openPopup(session.context, session.extensionId);
   popup.setDefaultTimeout(15000);
-  await popup.locator(`${directRow} [data-task-status="completed"]`).waitFor();
-  const afterReload = await popup.evaluate(readDirectRowFn);
+  await cardFor(popup, sampleUrl).locator(`${directRow}[data-task-status="completed"]`).waitFor();
+  const afterReload = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
     "D3",
     "重新打开弹窗后任务仍在",
@@ -203,21 +202,20 @@ try {
   );
 
   const missingResult = await popup.evaluate(async () => {
-    const row = document.querySelector('.download-task[data-task-kind="direct"]');
-    const status = row?.querySelector('[data-task-status="completed"]');
-    const id = status?.getAttribute('data-chrome-download-id');
+    const row = document.querySelector('.direct-download[data-direct-task][data-task-status="completed"]');
+    const id = row?.getAttribute('data-chrome-download-id');
     if (!id) return null;
     // 只移除原生下载记录，不删除落盘文件或扩展任务。
     return chrome.downloads.erase({ id: Number(id) });
   });
-  const located = popup.locator('.download-task[data-task-kind="direct"]').locator(directProduct);
+  const located = cardFor(popup, sampleUrl).locator(directRow).locator(directProduct);
   const locateButton = located.getByRole('button', { name: '在文件夹中显示' });
   const canTryLocate = await locateButton.count() === 1;
   if (canTryLocate) await locateButton.click({ timeout: 5000 });
   const missingHint = canTryLocate && await located.getByRole('status')
     .filter({ hasText: '无法定位文件' }).waitFor({ timeout: 5000 })
     .then(() => true).catch(() => false);
-  const afterMissing = await popup.evaluate(readDirectRowFn);
+  const afterMissing = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
     "D3a",
     "原生记录找不到时提示无法定位，扩展任务仍保留已完成状态",
@@ -228,18 +226,18 @@ try {
 
   const deleted = await popup.evaluate(() => {
     const btn = document.querySelector(
-      '.download-task[data-task-kind="direct"] .direct-download-delete'
+      '.direct-download[data-direct-task] .direct-download-delete'
     );
     if (!(btn instanceof HTMLButtonElement)) return "missing";
     btn.click();
     return "clicked";
   });
-  const disappeared = await popup.locator(directRow)
+  const disappeared = await cardFor(popup, sampleUrl).locator(directRow)
     .waitFor({ state: "detached", timeout: 15000 })
     .then(() => true).catch(() => false);
 
   await refreshFrom(popup, testPage);
-  const afterRefresh = await popup.evaluate(readDirectRowFn);
+  const afterRefresh = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
     "D4",
     "按任务删除后刷新不再出现",

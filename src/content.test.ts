@@ -179,6 +179,17 @@ describe("content media detection", () => {
     expect(fileNameFromUrl(url, "file", undefined, "手改")).toBe("手改.webm");
   });
 
+  it("页面标题命名去掉常见网站后缀，未命中保留原样", () => {
+    const url = mediaUrl("clip.mp4");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "精彩视频_哔哩哔哩_bilibili" })).toBe("精彩视频");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "Amazing Video - YouTube" })).toBe("Amazing Video");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "短视频 - 抖音" })).toBe("短视频");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "纪录片 | 腾讯视频" })).toBe("纪录片");
+    expect(suggestedFilenameStem({ url, filenamePageTitle: "普通页面标题" })).toBe("普通页面标题");
+    // 视频自身标题不做后缀清洗
+    expect(suggestedFilenameStem({ url, videoTitle: "标题 - YouTube", filenamePageTitle: "页面 - 抖音" })).toBe("标题 - YouTube");
+  });
+
   it("DOM 与 Performance 不上报 FLV，连查询参数伪装成受支持后缀也不接受", async () => {
     const urls = ["live.flv", "live.FLV?token=example.mp4", "live?token=example.webm"].map(mediaUrl);
     documentScope.elements = urls.map((url) => new VideoStub(url));

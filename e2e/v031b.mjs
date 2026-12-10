@@ -1,11 +1,11 @@
 /**
- * V0.3.1-B 端到端验收：DASH 清晰度选择与分片列表（B1–B4）
+ * V0.3.1-B 端到端验收：DASH 清晰度选择（B1/B2/B4）
  *
  * 覆盖：
  * - B1 卡片识别为 DASH 并渲染 MPD 面板
  * - B2 轨道列表：视频清晰度 / 音轨数量正确
- * - B3 分片列表：按 MPD 推导出 3 个分片，文件名带 RepresentationID
- * - B4 切换清晰度后，选中态与分片列表同步更新
+ * - B4 切换清晰度后，选中态同步更新
+ *   （B3 分片预览已随 v0.5.1 UI 精简移除，不再验收）
  *
  * 说明：
  * - 测试页只用 fetch 拉取 MPD，不播放；检测走 Performance API。
@@ -154,9 +154,6 @@ const readDash = () => {
     audioTracks: panel.querySelectorAll(
       '[data-dash-track="audio"]'
     ).length,
-    segments: panel.querySelectorAll(".dash-segment").length,
-    firstSegment:
-      panel.querySelector(".dash-segment code")?.textContent ?? "",
     encrypted: (panel.textContent ?? "").includes("已加密"),
     selectedVideo: [
       ...panel.querySelectorAll(
@@ -166,7 +163,6 @@ const readDash = () => {
       item.getAttribute("data-representation-id")
     ),
     overview: panel.querySelector(".dash-overview")?.textContent ?? "",
-    initText: panel.querySelector(".dash-init")?.textContent ?? "",
   };
 };
 
@@ -250,22 +246,6 @@ check(
   JSON.stringify({ encrypted: state?.encrypted })
 );
 
-// ---------- B3：分片列表 ----------
-console.log("\n--- B3 分片列表 ---");
-
-check(
-  "B3",
-  "按 MPD 推导 3 个分片，初始化段可见",
-  state?.segments === 3 &&
-    (state?.firstSegment ?? "").includes("v1080") &&
-    (state?.initText ?? "").includes("init.mp4"),
-  JSON.stringify({
-    segments: state?.segments,
-    first: state?.firstSegment,
-    init: state?.initText,
-  })
-);
-
 // ---------- B4：切换清晰度 ----------
 console.log("\n--- B4 切换清晰度 ---");
 
@@ -301,11 +281,8 @@ const switched = await popup
         '[data-dash-track="video"].is-selected'
       );
 
-      const first = card?.querySelector(".dash-segment code");
-
       return (
-        selected?.getAttribute("data-representation-id") === "v720" &&
-        first?.textContent?.includes("v720")
+        selected?.getAttribute("data-representation-id") === "v720"
       );
     },
     { timeout: 10000 }
@@ -317,17 +294,15 @@ const afterSwitch = await popup.evaluate(readDash);
 
 check(
   "B4",
-  "选择 v720 后选中态与分片地址同步",
+  "选择 v720 后选中态同步",
   clicked &&
     switched &&
     JSON.stringify(afterSwitch?.selectedVideo) ===
-      JSON.stringify(["v720"]) &&
-    (afterSwitch?.firstSegment ?? "").includes("v720"),
+      JSON.stringify(["v720"]),
   JSON.stringify({
     clicked,
     switched,
     selected: afterSwitch?.selectedVideo,
-    first: afterSwitch?.firstSegment,
   })
 );
 
