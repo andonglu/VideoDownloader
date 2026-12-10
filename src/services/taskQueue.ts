@@ -67,7 +67,7 @@ function compareItems(a: TaskQueueItem, b: TaskQueueItem): number {
 }
 
 export class TaskQueue {
-  private readonly vodCap: number;
+  private vodCap: number;
   private readonly liveCap: number;
   private readonly now: () => number;
   private readonly runningVod = new Set<string>();
@@ -136,6 +136,15 @@ export class TaskQueue {
   /** 暂停新任务准入；解除暂停不会自动提升任务。 */
   setSuspended(suspended: boolean): void {
     this.suspended = suspended;
+  }
+
+  /**
+   * 动态调整点播并发上限（会员档位变化）。不重建队列：
+   * 降上限不打断在途任务（仅收紧新准入）；升上限后由调用方
+   * 循环 promote("vod") 提升等待任务。
+   */
+  setVodConcurrency(cap: number): void {
+    this.vodCap = Math.max(0, cap);
   }
 
   /** 登记已在执行的任务，不受暂停或上限限制，也不提升等待任务。 */

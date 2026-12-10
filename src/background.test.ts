@@ -53,14 +53,13 @@ const env = vi.hoisted(() => {
   const getAllFrames = vi.fn(async ({ tabId }: { tabId: number }) => frames.get(tabId) ?? null);
   const sendToDocument = vi.fn(async (_tabId: number, _message: unknown, _options: { documentId: string }): Promise<unknown> => undefined);
 
-  const sendMessage = vi.fn(
-    async (message?: unknown): Promise<unknown> => {
-      const type = (message as { type?: string } | undefined)?.type;
-      if (type === "OFFSCREEN_PING") return { ok: true };
-      if (type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
-      return undefined;
-    }
-  );
+  const defaultSendMessage = async (message?: unknown): Promise<unknown> => {
+    const type = (message as { type?: string } | undefined)?.type;
+    if (type === "OFFSCREEN_PING") return { ok: true };
+    if (type === "OFFSCREEN_SYNC_TASKS") return { ok: true, hls: [], dash: [], live: [] };
+    return undefined;
+  };
+  const sendMessage = vi.fn(defaultSendMessage);
 
   const chromeMock = {
     runtime: {
@@ -114,7 +113,7 @@ const env = vi.hoisted(() => {
   (globalThis as unknown as { chrome: unknown }).chrome =
     chromeMock;
 
-  return { listeners, tabRemoved, tabReplaced, committed, historyUpdated, frames, getAllFrames, sendToDocument, sendMessage, chromeMock };
+  return { listeners, tabRemoved, tabReplaced, committed, historyUpdated, frames, getAllFrames, sendToDocument, sendMessage, defaultSendMessage, chromeMock };
 });
 
 // 导入 Background 以注册消息监听器并触发启动时的任务恢复
@@ -122,9 +121,11 @@ import {
   clearNetworkMedia,
   getTabMedia,
   resetDirectDownloadStateForTests,
+  resetLicenseStateForTests,
   resetPersistedHydrateStateForTests,
   upsertNetworkMedia,
 } from "./background";
+import { LICENSE_STORAGE_KEY } from "./services/license";
 import type { DetectedVideo, VideoQueryResponse } from "./types/video";
 import {
   closeHlsStorage,
@@ -285,15 +286,33 @@ async function getAllDownloadTasks(): Promise<HlsDownloadTask[]> {
   return response?.tasks ?? [];
 }
 
+/** 注入付费档位并让 Background 加载；随后可按指定并发重建队列。 */
+async function seedLicenseTier(
+  tier: "member" | "premium",
+  queueOptions?: { vodConcurrency?: number; liveConcurrency?: number }
+): Promise<void> {
+  await resetLicenseStateForTests();
+  env.chromeMock.storage.local._data[LICENSE_STORAGE_KEY] = {
+    key: "VD-TEST-TEST-TEST-TEST",
+    tier,
+    expiresAt: null,
+    lastVerifiedAt: Date.now(),
+  };
+  await send({ type: "GET_LICENSE_STATE" });
+  if (queueOptions) resetDefaultTaskQueue(queueOptions);
+}
+
 beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => {});
   env.sendMessage.mockReset();
+  env.sendMessage.mockImplementation(env.defaultSendMessage);
   env.chromeMock.runtime.getContexts.mockResolvedValue([]);
   env.chromeMock.offscreen.createDocument.mockImplementation(async () => {
     env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
   });
   env.chromeMock.offscreen.createDocument.mockClear();
   await resetPersistedHydrateStateForTests();
+  await resetLicenseStateForTests();
 });
 
 afterEach(async () => {
@@ -1085,6 +1104,7 @@ describe.each([
 
   beforeEach(async () => {
     mockQueueOffscreen();
+    await seedLicenseTier("member");
     if (merge === "MERGE_HLS_DOWNLOAD") {
       await putTask(record(taskId, { status: "completed" }));
     }
@@ -1224,7 +1244,7 @@ it("完成事件已确认保存，补查名称失败仍保留 ID 和成功", asy
 });
 
 it("HLS、DASH 与直播排队后从持久化记录恢复冻结名称", async () => {
-  resetDefaultTaskQueue({ vodConcurrency: 0, liveConcurrency: 0 });
+  await seedLicenseTier("member", { vodConcurrency: 0, liveConcurrency: 0 });
   mockQueueOffscreen();
   const starts = [
     { type: "START_HLS_DOWNLOAD", url: `${BASE}/frozen-vod.m3u8`, filenameStem: "点播/标题", command: "OFFSCREEN_START_TASK", expected: "点播_标题" },
@@ -1374,6 +1394,7 @@ describe("V0.3.3-D 任务级队列与并发上限", () => {
 
   it("点播满员时直播仍立即启动；取消尚未启动的排队任务只改本地队列", async () => {
     const calls = mockQueueOffscreen();
+    await seedLicenseTier("member", { vodConcurrency: 1, liveConcurrency: 1 });
 
     const vod = (await send({
       type: "START_HLS_DOWNLOAD",
@@ -2084,5 +2105,302 @@ describe("V0.4.1 MSE 分片下载", () => {
     const response = await send({ type: "DOWNLOAD_VIDEO", tabId, url, kind: "mse", filenameStem: "x" }) as { ok?: boolean; error?: string };
     expect(response?.ok).toBe(false);
     expect(response?.error).toContain("该类型请使用分片下载流程");
+  });
+});
+
+describe("V0.6.0 会员许可证", () => {
+  type LicenseResponse = {
+    ok?: boolean;
+    error?: string;
+    code?: string;
+    requiredTier?: string;
+    tier?: string;
+    state?: { key: string; tier: string; expiresAt: number | null; lastVerifiedAt: number } | null;
+  };
+
+  /** 伪造许可证后端；handler 返回 null 模拟网络失败。 */
+  function stubLicenseApi(
+    handler: (path: string, key: string) => { status: number; body: unknown } | null
+  ) {
+    const fetcher = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      const key = (JSON.parse(String(init?.body ?? "{}")) as { key?: string }).key ?? "";
+      const result = handler(path, key);
+      if (!result) throw new Error("network down");
+      return { status: result.status, ok: result.status < 400, json: async () => result.body };
+    });
+    vi.stubGlobal("fetch", fetcher);
+    return fetcher;
+  }
+
+  function successBody(tier: "member" | "premium", expiresAt: number | null = null) {
+    return { ok: true, tier, expiresAt, serverTime: Date.now() };
+  }
+
+  function storedLicense() {
+    return env.chromeMock.storage.local._data[LICENSE_STORAGE_KEY] as
+      | { key: string; tier: string; expiresAt: number | null; lastVerifiedAt: number }
+      | undefined;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("激活成功：trim 密钥、持久化、应用并发并广播", async () => {
+    const fetcher = stubLicenseApi(() => ({ status: 200, body: successBody("premium") }));
+    const response = (await send({
+      type: "ACTIVATE_LICENSE",
+      key: "  VD-AAAA-BBBB-CCCC-DDDD  ",
+    })) as LicenseResponse;
+    expect(response).toMatchObject({ ok: true, tier: "premium" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0][0])).toContain("/v1/activate");
+    expect(JSON.parse(String((fetcher.mock.calls[0][1] as RequestInit).body))).toEqual({
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+    });
+    expect(storedLicense()).toMatchObject({
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+      tier: "premium",
+      expiresAt: null,
+    });
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
+    expect(env.sendMessage.mock.calls.some(([message]) =>
+      (message as { type?: string })?.type === "LICENSE_STATE_CHANGED"
+    )).toBe(true);
+    expect((await send({ type: "GET_LICENSE_STATE" })) as LicenseResponse).toMatchObject({
+      ok: true,
+      tier: "premium",
+    });
+  });
+
+  it.each([
+    ["LICENSE_REVOKED", "密钥已被吊销"],
+    ["LICENSE_EXPIRED", "密钥已到期"],
+    ["LICENSE_NOT_FOUND", "密钥不存在"],
+  ])("激活失败（%s）：不落盘，保持 free", async (code, error) => {
+    stubLicenseApi(() => ({ status: 403, body: { ok: false, error, code } }));
+    const response = (await send({
+      type: "ACTIVATE_LICENSE",
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+    })) as LicenseResponse;
+    expect(response).toMatchObject({ ok: false, error });
+    expect(storedLicense()).toBeUndefined();
+    expect(((await send({ type: "GET_LICENSE_STATE" })) as LicenseResponse).tier).toBe("free");
+    expect(getDefaultTaskQueue().cap("vod")).toBe(1);
+  });
+
+  it("激活网络失败：友好报错且不落盘", async () => {
+    stubLicenseApi(() => null);
+    const response = (await send({
+      type: "ACTIVATE_LICENSE",
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+    })) as LicenseResponse;
+    expect(response?.ok).toBe(false);
+    expect(response?.error).toContain("无法连接许可证服务器");
+    expect(storedLicense()).toBeUndefined();
+  });
+
+  it("登出：清除持久化并把并发降回 free", async () => {
+    await seedLicenseTier("premium");
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
+    const response = (await send({ type: "DEACTIVATE_LICENSE" })) as LicenseResponse;
+    expect(response).toMatchObject({ ok: true, tier: "free", state: null });
+    expect(storedLicense()).toBeUndefined();
+    expect(getDefaultTaskQueue().cap("vod")).toBe(1);
+  });
+
+  it("刷新：服务端判吊销则删除 state", async () => {
+    await seedLicenseTier("member");
+    stubLicenseApi(() => ({
+      status: 403,
+      body: { ok: false, error: "密钥已被吊销", code: "LICENSE_REVOKED" },
+    }));
+    const response = (await send({ type: "REFRESH_LICENSE" })) as LicenseResponse;
+    expect(response).toMatchObject({ ok: false, tier: "free" });
+    expect(storedLicense()).toBeUndefined();
+    expect(getDefaultTaskQueue().cap("vod")).toBe(1);
+  });
+
+  it("刷新：网络失败不动 lastVerifiedAt，档位保留", async () => {
+    await seedLicenseTier("member");
+    const before = storedLicense()!.lastVerifiedAt;
+    stubLicenseApi(() => null);
+    const response = (await send({ type: "REFRESH_LICENSE" })) as LicenseResponse;
+    expect(response?.ok).toBe(false);
+    expect(response?.tier).toBe("member");
+    expect(storedLicense()!.lastVerifiedAt).toBe(before);
+  });
+
+  it("懒复核：超 24h 触发 verify，判不存在则删除并降并发", async () => {
+    await resetLicenseStateForTests();
+    const stale = Date.now() - 25 * 60 * 60 * 1000;
+    env.chromeMock.storage.local._data[LICENSE_STORAGE_KEY] = {
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+      tier: "member",
+      expiresAt: null,
+      lastVerifiedAt: stale,
+    };
+    const fetcher = stubLicenseApi((path) => {
+      expect(path).toContain("/v1/verify");
+      return { status: 404, body: { ok: false, error: "密钥不存在", code: "LICENSE_NOT_FOUND" } };
+    });
+    const response = (await send({ type: "GET_LICENSE_STATE" })) as LicenseResponse;
+    // 门控决策只读缓存，不等网络
+    expect(response?.tier).toBe("member");
+    await vi.waitFor(() => expect(storedLicense()).toBeUndefined());
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(getDefaultTaskQueue().cap("vod")).toBe(1);
+  });
+
+  it("懒复核：网络失败保留原 lastVerifiedAt", async () => {
+    await resetLicenseStateForTests();
+    const stale = Date.now() - 25 * 60 * 60 * 1000;
+    env.chromeMock.storage.local._data[LICENSE_STORAGE_KEY] = {
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+      tier: "member",
+      expiresAt: null,
+      lastVerifiedAt: stale,
+    };
+    const fetcher = stubLicenseApi(() => null);
+    await send({ type: "GET_LICENSE_STATE" });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(storedLicense()!.lastVerifiedAt).toBe(stale);
+  });
+
+  it("到期许可证离线也判 free：直播录制被拒", async () => {
+    await resetLicenseStateForTests();
+    env.chromeMock.storage.local._data[LICENSE_STORAGE_KEY] = {
+      key: "VD-AAAA-BBBB-CCCC-DDDD",
+      tier: "premium",
+      expiresAt: Date.now() - 1000,
+      lastVerifiedAt: Date.now(),
+    };
+    expect(((await send({ type: "GET_LICENSE_STATE" })) as LicenseResponse).tier).toBe("free");
+    mockQueueOffscreen();
+    const response = (await send({
+      type: "START_LIVE_RECORDING",
+      tabId: 41,
+      url: `${BASE}/expired-live.m3u8`,
+    })) as LicenseResponse;
+    expect(response).toMatchObject({ ok: false, code: "LICENSE_REQUIRED", requiredTier: "member" });
+  });
+
+  it("free 直播录制被拒；member 放行；登出后 resume 也被拒", async () => {
+    mockQueueOffscreen();
+    const denied = (await send({
+      type: "START_LIVE_RECORDING",
+      tabId: 41,
+      url: `${BASE}/gate-live.m3u8`,
+    })) as LicenseResponse;
+    expect(denied).toMatchObject({ ok: false, code: "LICENSE_REQUIRED", requiredTier: "member" });
+
+    await seedLicenseTier("member");
+    const started = (await send({
+      type: "START_LIVE_RECORDING",
+      tabId: 41,
+      url: `${BASE}/gate-live.m3u8`,
+    })) as { ok?: boolean; task?: { id: string } };
+    expect(started?.ok).toBe(true);
+    // 等派发完成（liveTasks 在派发后才写入），再验证登出后的 resume 门控
+    await vi.waitFor(() => {
+      expect(env.sendMessage.mock.calls.some(([message]) =>
+        (message as { type?: string })?.type === "OFFSCREEN_START_LIVE"
+      )).toBe(true);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await send({ type: "DEACTIVATE_LICENSE" });
+    const resumed = (await send({
+      type: "RESUME_LIVE_RECORDING",
+      taskId: started!.task!.id,
+    })) as LicenseResponse;
+    expect(resumed).toMatchObject({ ok: false, code: "LICENSE_REQUIRED", requiredTier: "member" });
+  });
+
+  it("free MP4 合并被拒，原格式放行", async () => {
+    mockQueueOffscreen();
+    await putTask(record("gate-mp4", { status: "completed" }));
+    const denied = (await send({
+      type: "MERGE_HLS_DOWNLOAD",
+      taskId: "gate-mp4",
+      outputFormat: "mp4",
+    })) as LicenseResponse;
+    expect(denied).toMatchObject({ ok: false, code: "LICENSE_REQUIRED", requiredTier: "member" });
+    const allowed = (await send({
+      type: "MERGE_HLS_DOWNLOAD",
+      taskId: "gate-mp4",
+      outputFormat: "original",
+    })) as LicenseResponse;
+    expect(allowed?.ok).toBe(true);
+  });
+
+  it("free 重试保存历史 mp4 任务被拒；已保存的不挡", async () => {
+    mockQueueOffscreen();
+    await putTask(record("gate-retry", {
+      status: "completed",
+      outputFormat: "mp4",
+      export: { status: "failed", updatedAt: Date.now() },
+    }));
+    const denied = (await send({
+      type: "EXPORT_HLS_DOWNLOAD",
+      taskId: "gate-retry",
+    })) as LicenseResponse;
+    expect(denied).toMatchObject({ ok: false, code: "LICENSE_REQUIRED", requiredTier: "member" });
+
+    await putTask(record("gate-saved", {
+      status: "completed",
+      outputFormat: "mp4",
+      export: { status: "saved", updatedAt: Date.now() },
+    }));
+    const allowed = (await send({
+      type: "EXPORT_HLS_DOWNLOAD",
+      taskId: "gate-saved",
+    })) as LicenseResponse;
+    expect(allowed?.ok).toBe(true);
+  });
+
+  it("转封装预算按档位封顶", async () => {
+    env.chromeMock.runtime.getContexts.mockResolvedValue([{ documentId: "fixture-offscreen" }]);
+    env.chromeMock.storage.local._data.tsExportBudgetMiB = { segment: 128, input: 2048, output: 2048 };
+    const budget = () =>
+      new Promise((resolve) => {
+        if (!listener()({ type: "GET_TS_EXPORT_BUDGET", documentId: "fixture-offscreen" }, offscreenSender, resolve)) {
+          resolve(undefined);
+        }
+      });
+    expect(await budget()).toEqual({
+      ok: true,
+      budget: { segment: 64, input: 512, output: 1024 },
+    });
+    await seedLicenseTier("member");
+    expect(await budget()).toEqual({
+      ok: true,
+      budget: { segment: 64, input: 512, output: 1024 },
+    });
+    await seedLicenseTier("premium");
+    expect(await budget()).toEqual({
+      ok: true,
+      budget: { segment: 128, input: 2048, output: 2048 },
+    });
+  });
+
+  it("自动分卷仅 premium：member 派发时覆写 enabled:false", async () => {
+    mockQueueOffscreen();
+    env.chromeMock.storage.local._data.liveVolumeSettings = { enabled: true };
+    await seedLicenseTier("member");
+    await send({ type: "START_LIVE_RECORDING", tabId: 42, url: `${BASE}/vol-member.m3u8` });
+    const memberDispatch = env.sendMessage.mock.calls
+      .map(([message]) => message as { type?: string; sourceUrl?: string; volumeSettings?: { enabled: boolean } })
+      .find((message) => message?.type === "OFFSCREEN_START_LIVE" && message.sourceUrl === `${BASE}/vol-member.m3u8`);
+    expect(memberDispatch?.volumeSettings?.enabled).toBe(false);
+
+    await seedLicenseTier("premium");
+    await send({ type: "START_LIVE_RECORDING", tabId: 42, url: `${BASE}/vol-premium.m3u8` });
+    const premiumDispatch = env.sendMessage.mock.calls
+      .map(([message]) => message as { type?: string; sourceUrl?: string; volumeSettings?: { enabled: boolean } })
+      .find((message) => message?.type === "OFFSCREEN_START_LIVE" && message.sourceUrl === `${BASE}/vol-premium.m3u8`);
+    expect(premiumDispatch?.volumeSettings?.enabled).toBe(true);
   });
 });

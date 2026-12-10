@@ -501,6 +501,7 @@ describe("V0.2.5-D1 分片持久化状态", () => {
         onTaskAction: () => {},
         onLiveRecord: () => {},
         onLiveAction: () => {},
+        licenseTier: "member",
       })
     );
 

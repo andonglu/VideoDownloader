@@ -82,7 +82,7 @@ const env = vi.hoisted(() => {
 });
 
 import "./background";
-import { resetPersistedHydrateStateForTests } from "./background";
+import { resetLicenseStateForTests, resetPersistedHydrateStateForTests } from "./background";
 
 function listener(): MessageListener {
   expect(env.listeners.length).toBeGreaterThan(0);
@@ -126,6 +126,13 @@ function happyOffscreenResponse(message: OffscreenMessage): unknown {
 
 beforeEach(async () => {
   (env.chromeMock.storage.local as { _data: Record<string, unknown> })._data = {};
+  // 会员分级门控：本文件验证恢复/派发机制，统一注入 member 放行直播录制
+  await resetLicenseStateForTests({
+    key: "VD-TEST-TEST-TEST-TEST",
+    tier: "member",
+    expiresAt: null,
+    lastVerifiedAt: Date.now(),
+  });
   resetDefaultTaskQueue({ vodConcurrency: 2, liveConcurrency: 2 });
   env.chromeMock.runtime.sendMessage.mockReset();
   env.chromeMock.runtime.sendMessage.mockImplementation(async (message) => happyOffscreenResponse(message));

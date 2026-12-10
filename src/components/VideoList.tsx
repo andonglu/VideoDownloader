@@ -13,6 +13,7 @@ import type {
 } from "../types/dash";
 import type { HlsDownloadTask } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
+import type { LicenseTier } from "../types/license";
 import type { UnifiedDownloadTask } from "../types/task";
 import { latestDirectTasksForTab } from "../services/taskListView";
 
@@ -50,6 +51,7 @@ interface Props {
     filenameStem: string
   ) => void;
   onLiveAction: LiveTaskActionHandler;
+  licenseTier: LicenseTier;
 }
 
 export function VideoList({
@@ -75,6 +77,7 @@ export function VideoList({
   liveTasks,
   onLiveRecord,
   onLiveAction,
+  licenseTier,
 }: Props) {
   if (videos.length === 0) {
     return (
@@ -119,6 +122,7 @@ export function VideoList({
           liveTask={liveTasks.get(video.url)}
           onLiveRecord={onLiveRecord}
           onLiveAction={onLiveAction}
+          licenseTier={licenseTier}
         />
       ))}
     </div>

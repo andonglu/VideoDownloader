@@ -1,7 +1,7 @@
 {
   "name": "video-downloader",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.6.0",
   "type": "module",
   "description": "Detect and download video resources from web pages (MV3, Chrome/Edge).",
   "scripts": {
@@ -10,6 +10,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:backend": "vitest run --root backend",
+    "typecheck:backend": "tsc --noEmit -p backend/tsconfig.json",
     "verify": "npm run typecheck && npm test && npm run build && npm run check:dist-manifest",
     "check:dist-manifest": "node scripts/check-dist-manifest.mjs",
     "e2e:v031:concurrency": "node e2e/v031-defensive-concurrency.mjs --integrated-dist",
@@ -47,6 +49,7 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261208.1",
     "@crxjs/vite-plugin": "^2.0.0-beta.23",
     "@types/chrome": "^0.0.270",
     "@types/node": "^26.6.11",
@@ -57,6 +60,7 @@
     "playwright-core": "^1.65.1",
     "typescript": "^5.5.4",
     "vite": "^5.4.2",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "wrangler": "^4.172.0"
   }
 }

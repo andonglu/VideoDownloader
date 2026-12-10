@@ -58,7 +58,8 @@ export default defineConfig({
   },
   test: {
     // e2e/artifacts 内有基线 tag 的 worktree 副本，避免把旧版测试扫进全量单测。
-    exclude: [...configDefaults.exclude, "e2e/artifacts/**"],
+    // backend/ 有独立的 vitest 配置（npm run test:backend），不参与根全量单测。
+    exclude: [...configDefaults.exclude, "e2e/artifacts/**", "backend/**"],
   },
   build: {
     outDir: "dist",

@@ -21,6 +21,24 @@ import { isMediaAccessDenied, sizeFromHeaders } from "./services/mediaRequest";
 import { TS_EXPORT_BUDGET_KEY } from "./services/tsTransmux";
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 import {
+  LICENSE_STORAGE_KEY,
+  LICENSE_REVERIFY_TTL_MS,
+  TIER_VOD_CONCURRENCY,
+  effectiveTier,
+  licenseApiBase,
+  licenseGateError,
+  meetsTier,
+  normalizeLicenseState,
+  parseLicenseVerifySuccess,
+  tierBudgetCeiling,
+} from "./services/license";
+import type {
+  LicenseGateError,
+  LicenseState,
+  LicenseTier,
+  PaidLicenseTier,
+} from "./types/license";
+import {
   deleteDashTask,
   deleteDirectTask,
   deleteLiveTask,
@@ -2271,6 +2289,11 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
     } catch {
       // 读取失败回退默认设置，不阻断录制启动。
     }
+    // 自动分卷仅高级会员可用；在途录制不打断，下次启动生效。
+    await ensureLicenseLoaded();
+    if (currentLicenseTier() !== "premium") {
+      volumeSettings = { ...volumeSettings, enabled: false };
+    }
     await sendDispatchCommand(item, {
       type: "OFFSCREEN_START_LIVE",
       taskId: item.id,
@@ -3298,6 +3321,9 @@ async function controlLiveRecording(
         return { ok: false, error: "任务不存在，请重新启动录制" };
       }
 
+      const gate = await licenseGate("member");
+      if (gate) return gate;
+
       if (offscreenDispatches.has(taskId)) return { ok: false, error: DISPATCH_PENDING };
       if (
         queue.isRunning(taskId) &&
@@ -3332,6 +3358,19 @@ async function controlLiveRecording(
         return { ok: true };
       } catch (error) {
         return { ok: false, error: String(error) };
+      }
+    }
+
+    // 付费门控：MP4 转封装（merge 显式选 mp4 / retry-save 会重新转封装）需会员。
+    if (action === "merge" && outputFormat === "mp4") {
+      const gate = await licenseGate("member");
+      if (gate) return gate;
+    }
+    if (action === "retry-save") {
+      const saved = local ?? (await getLiveTask(taskId).catch(() => undefined));
+      if (saved?.outputFormat === "mp4" && saved.export?.status !== "saved") {
+        const gate = await licenseGate("member");
+        if (gate) return gate;
       }
     }
 
@@ -3571,6 +3610,17 @@ async function controlHlsDownload(
 
   if (!task) {
     return { ok: false, error: "任务不存在" };
+  }
+
+  // 付费门控：MP4 转封装需会员（merge 显式选 mp4 / retry-save 会重新转封装）。
+  if (
+    (type === "MERGE_HLS_DOWNLOAD" && outputFormat === "mp4") ||
+    (type === "EXPORT_HLS_DOWNLOAD" &&
+      task.outputFormat === "mp4" &&
+      task.export?.status !== "saved")
+  ) {
+    const gate = await licenseGate("member");
+    if (gate) return gate;
   }
 
   const queue = getDefaultTaskQueue();
@@ -4163,6 +4213,165 @@ function broadcastNetworkTarget(tabId: number | null) {
   void chrome.runtime.sendMessage({ type: "NETWORK_MEDIA_TARGET_CHANGED", tabId }).catch(() => {});
 }
 
+// ---------------------------------------------------------------------------
+// 会员许可证状态机：内存缓存 + storage 持久化 + 懒复核（不加 alarms 权限）。
+// 门控决策只读缓存，不等网络；复核最坏 24h 内收敛吊销 / 到期。
+// ---------------------------------------------------------------------------
+
+const LICENSE_FETCH_TIMEOUT_MS = 10_000;
+
+let licenseState: LicenseState | null = null;
+let licenseLoaded: Promise<void> | null = null;
+let licenseReverifyInFlight: Promise<void> | null = null;
+
+function currentLicenseTier(): LicenseTier {
+  return effectiveTier(licenseState, Date.now());
+}
+
+/** 档位变化统一收口：设队列 cap，升档后提升等待中的点播任务。 */
+function applyLicenseTier(): void {
+  const queue = getDefaultTaskQueue();
+  queue.setVodConcurrency(TIER_VOD_CONCURRENCY[currentLicenseTier()]);
+  const starts: Promise<void>[] = [];
+  for (let next = queue.promote("vod"); next; next = queue.promote("vod")) {
+    starts.push(startAdmittedMaybe(next));
+  }
+  void Promise.all(starts);
+}
+
+function broadcastLicenseState(): void {
+  void chrome.runtime.sendMessage({
+    type: "LICENSE_STATE_CHANGED",
+    tier: currentLicenseTier(),
+    state: licenseState,
+  }).catch(() => {});
+}
+
+async function persistLicenseState(state: LicenseState | null): Promise<void> {
+  licenseState = state;
+  if (state) {
+    await chrome.storage.local.set({ [LICENSE_STORAGE_KEY]: state });
+  } else {
+    await chrome.storage.local.remove(LICENSE_STORAGE_KEY);
+  }
+  applyLicenseTier();
+  broadcastLicenseState();
+}
+
+function ensureLicenseLoaded(): Promise<void> {
+  if (!licenseLoaded) {
+    licenseLoaded = (async () => {
+      const stored = await chrome.storage.local
+        .get(LICENSE_STORAGE_KEY)
+        .catch((): Record<string, unknown> => ({}));
+      licenseState = normalizeLicenseState(stored[LICENSE_STORAGE_KEY]);
+      applyLicenseTier();
+      maybeReverifyLicense();
+    })().catch(() => {});
+  }
+  return licenseLoaded;
+}
+
+async function callLicenseApi(
+  path: string,
+  key: string
+): Promise<{ status: number; body: unknown } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LICENSE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${licenseApiBase()}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key }),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    return { status: response.status, body: await response.json().catch(() => null) };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function licenseServerError(body: unknown, fallback: string): string {
+  const error = (body as { error?: unknown } | null)?.error;
+  return typeof error === "string" && error ? error : fallback;
+}
+
+/**
+ * 联网复核当前密钥。成功刷新 state；服务端判吊销 / 不存在则删除；
+ * 到期保留 state 供面板显示；网络失败不动 lastVerifiedAt。
+ */
+async function verifyLicenseWithServer(): Promise<{ ok: boolean; error?: string }> {
+  const state = licenseState;
+  if (!state) return { ok: false, error: "尚未激活会员密钥。" };
+  const result = await callLicenseApi("/v1/verify", state.key);
+  if (!result) return { ok: false, error: "无法连接许可证服务器，请检查网络后重试。" };
+  const success = parseLicenseVerifySuccess(result.body);
+  if (success) {
+    await persistLicenseState({
+      key: state.key,
+      tier: success.tier,
+      expiresAt: success.expiresAt,
+      lastVerifiedAt: Date.now(),
+    });
+    return { ok: true };
+  }
+  const code = (result.body as { code?: unknown } | null)?.code;
+  if (code === "LICENSE_NOT_FOUND" || code === "LICENSE_REVOKED") {
+    await persistLicenseState(null);
+    return { ok: false, error: licenseServerError(result.body, "密钥已失效。") };
+  }
+  if (code === "LICENSE_EXPIRED") {
+    const expiresAt = (result.body as { expiresAt?: unknown } | null)?.expiresAt;
+    await persistLicenseState({
+      ...state,
+      expiresAt:
+        typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > 0
+          ? expiresAt
+          : state.expiresAt,
+      lastVerifiedAt: Date.now(),
+    });
+    return { ok: false, error: licenseServerError(result.body, "密钥已到期。") };
+  }
+  return { ok: false, error: "许可证服务器返回异常，请稍后重试。" };
+}
+
+/** 距上次成功复核超过 24h 时 fire-and-forget 复核；同一时刻只跑一次。 */
+function maybeReverifyLicense(): void {
+  const state = licenseState;
+  if (!state || Date.now() - state.lastVerifiedAt <= LICENSE_REVERIFY_TTL_MS) return;
+  if (licenseReverifyInFlight) return;
+  licenseReverifyInFlight = verifyLicenseWithServer()
+    .catch(() => {})
+    .then(() => {
+      licenseReverifyInFlight = null;
+    });
+}
+
+/** 付费能力门控：只读缓存判定，不等网络。通过 / 拒绝都触发懒复核。 */
+async function licenseGate(required: PaidLicenseTier): Promise<LicenseGateError | null> {
+  await ensureLicenseLoaded();
+  maybeReverifyLicense();
+  return meetsTier(currentLicenseTier(), required) ? null : licenseGateError(required);
+}
+
+export async function resetLicenseStateForTests(state: LicenseState | null = null): Promise<void> {
+  await licenseLoaded?.catch(() => {});
+  await licenseReverifyInFlight?.catch(() => {});
+  licenseReverifyInFlight = null;
+  licenseState = state;
+  if (state) {
+    await chrome.storage.local.set({ [LICENSE_STORAGE_KEY]: state }).catch(() => {});
+    licenseLoaded = Promise.resolve();
+  } else {
+    licenseLoaded = null;
+    await chrome.storage.local.remove(LICENSE_STORAGE_KEY).catch(() => {});
+  }
+  getDefaultTaskQueue().setVodConcurrency(TIER_VOD_CONCURRENCY[currentLicenseTier()]);
+}
+
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false;
@@ -4207,13 +4416,79 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    if (message?.type === "GET_LICENSE_STATE") {
+      void (async () => {
+        await ensureLicenseLoaded();
+        maybeReverifyLicense();
+        return { ok: true, tier: currentLicenseTier(), state: licenseState };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "无法读取会员状态。" }));
+      return true;
+    }
+
+    if (message?.type === "ACTIVATE_LICENSE") {
+      const key = typeof message.key === "string" ? message.key.trim() : "";
+      if (!key || key.length > 200) {
+        sendResponse({ ok: false, error: "请输入有效的许可证密钥。" });
+        return false;
+      }
+      void (async () => {
+        await ensureLicenseLoaded();
+        const result = await callLicenseApi("/v1/activate", key);
+        if (!result) return { ok: false, error: "无法连接许可证服务器，请检查网络后重试。" };
+        const success = parseLicenseVerifySuccess(result.body);
+        if (!success) {
+          return { ok: false, error: licenseServerError(result.body, "密钥无效或已失效。") };
+        }
+        await persistLicenseState({
+          key,
+          tier: success.tier,
+          expiresAt: success.expiresAt,
+          lastVerifiedAt: Date.now(),
+        });
+        return { ok: true, tier: success.tier, state: licenseState };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "激活失败，请稍后重试。" }));
+      return true;
+    }
+
+    if (message?.type === "REFRESH_LICENSE") {
+      void (async () => {
+        await ensureLicenseLoaded();
+        const result = await verifyLicenseWithServer();
+        return { ...result, tier: currentLicenseTier(), state: licenseState };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "刷新会员状态失败。" }));
+      return true;
+    }
+
+    if (message?.type === "DEACTIVATE_LICENSE") {
+      void (async () => {
+        await ensureLicenseLoaded();
+        await persistLicenseState(null);
+        return { ok: true, tier: currentLicenseTier(), state: null };
+      })().then(sendResponse, () => sendResponse({ ok: false, error: "退出会员失败。" }));
+      return true;
+    }
+
     if (message?.type === "GET_TS_EXPORT_BUDGET") {
       void (async () => {
         if (!(await acceptOffscreenSender(sender, message))) {
           return { ok: false, error: "转封装页面已变更，请重新导出。" };
         }
         const stored = await chrome.storage.local.get(TS_EXPORT_BUDGET_KEY);
-        return { ok: true, budget: stored[TS_EXPORT_BUDGET_KEY] };
+        // 预算按档位封顶：member 64/512/1024，premium 128/2048/2048，free 防御性回默认。
+        await ensureLicenseLoaded();
+        const ceiling = tierBudgetCeiling(currentLicenseTier());
+        const raw = stored[TS_EXPORT_BUDGET_KEY] as
+          | Partial<Record<"segment" | "input" | "output", number>>
+          | undefined;
+        let budget = raw;
+        if (raw && typeof raw === "object") {
+          budget = { ...raw };
+          for (const dim of ["segment", "input", "output"] as const) {
+            const value = raw[dim];
+            if (typeof value === "number") budget[dim] = Math.min(value, ceiling[dim]);
+          }
+        }
+        return { ok: true, budget };
       })().then(sendResponse, () => sendResponse({ ok: false, error: "无法读取 TS 转封装预算。" }));
       return true;
     }
@@ -4349,17 +4624,20 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
 
-      startLiveRecording(
-        tabId,
-        sourceUrl,
-        variantUri,
-        readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
-      )
-        .then((task) => sendResponse({ ok: true, task }))
-        .catch((error) =>
-          sendResponse({ ok: false, error: String(error) })
+      void (async () => {
+        const gate = await licenseGate("member");
+        if (gate) return gate;
+        const task = await startLiveRecording(
+          tabId,
+          sourceUrl,
+          variantUri,
+          readPriority(message.priority),
+          resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
         );
+        return { ok: true, task };
+      })().then(sendResponse, (error) =>
+        sendResponse({ ok: false, error: String(error) })
+      );
 
       return true;
     }
@@ -4947,3 +5225,6 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 void hydrateDownloadTasks().catch((error) => {
   console.warn("任务快照恢复失败：", error);
 });
+
+// 启动即加载许可证并应用档位 cap；超期时顺带懒复核。
+void ensureLicenseLoaded();

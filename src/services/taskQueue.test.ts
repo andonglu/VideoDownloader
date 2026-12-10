@@ -36,6 +36,50 @@ describe("TaskQueue 默认上限", () => {
   });
 });
 
+describe("TaskQueue 动态点播上限（会员档位）", () => {
+  it("升上限后可循环 promote 提升等待任务", () => {
+    const queue = new TaskQueue({ vodConcurrency: 1 });
+    queue.request(req("a", "hls"));
+    queue.request(req("b", "dash"));
+    queue.request(req("c", "direct"));
+
+    queue.setVodConcurrency(3);
+    expect(queue.cap("vod")).toBe(3);
+    expect(queue.promote("vod")?.id).toBe("b");
+    expect(queue.promote("vod")?.id).toBe("c");
+    expect(queue.promote("vod")).toBeUndefined();
+    expect(queue.size("vod")).toEqual({ running: 3, waiting: 0, cap: 3 });
+  });
+
+  it("降上限不打断在途任务，仅收紧新准入", () => {
+    const queue = new TaskQueue({ vodConcurrency: 3 });
+    queue.request(req("a", "hls"));
+    queue.request(req("b", "hls"));
+    queue.request(req("c", "hls"));
+
+    queue.setVodConcurrency(1);
+    expect(queue.cap("vod")).toBe(1);
+    expect(queue.running("vod")).toHaveLength(3);
+
+    const next = queue.request(req("d", "hls"));
+    expect(next.admitted).toBe(false);
+    expect(next.queued).toBe(true);
+
+    // 在途逐个释放，直到低于新上限才放行等待任务
+    expect(queue.release("a")).toBeUndefined();
+    expect(queue.release("b")).toBeUndefined();
+    expect(queue.release("c")?.id).toBe("d");
+  });
+
+  it("降到 0 后全部入队，且不影响直播池", () => {
+    const queue = new TaskQueue({ vodConcurrency: 2 });
+    queue.setVodConcurrency(0);
+    expect(queue.request(req("v", "hls")).queued).toBe(true);
+    expect(queue.request(req("l", "hls-live")).admitted).toBe(true);
+    expect(queue.cap("live")).toBe(DEFAULT_LIVE_CONCURRENCY);
+  });
+});
+
 describe("TaskQueue 点播限流", () => {
   it("满员则入队，不挤掉已运行任务", () => {
     const queue = new TaskQueue({ vodConcurrency: 1 });

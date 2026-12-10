@@ -71,8 +71,11 @@ import {
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
+import type { LicenseState, LicenseTier } from "./types/license";
+import { tierLabel } from "./services/license";
 
-function LiveVolumeSettings() {
+function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
+  const volumeAllowed = licenseTier === "premium";
   const [settings, setSettings] = useState<ReturnType<typeof normalizeLiveVolumeSettings> | null>(null);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
@@ -108,7 +111,8 @@ function LiveVolumeSettings() {
           setSaving(false);
         }
       }}>
-        <div><label><input name="enabled" type="checkbox" defaultChecked={settings.enabled} /> 启用直播自动分卷</label></div>
+        <div><label><input name="enabled" type="checkbox" defaultChecked={settings.enabled} disabled={!volumeAllowed} /> 启用直播自动分卷</label></div>
+        {!volumeAllowed && <p className="license-hint">自动分卷需高级会员，请在「会员」面板激活或升级密钥。</p>}
         <div><label>单卷字节上限（MiB）{" "}
           <input name="maxBytesMiB" type="number" defaultValue={settings.maxBytesMiB} min={64} max={8192} step={1} required />
         </label></div>
@@ -117,6 +121,116 @@ function LiveVolumeSettings() {
         </label></div>
         <button type="submit" disabled={saving}>保存分卷设置</button>
       </form>}
+      {message && <p role="status">{message}</p>}
+    </details>
+  );
+}
+
+type LicenseMessageResult = {
+  ok: boolean;
+  error?: string;
+  tier?: LicenseTier;
+  state?: LicenseState | null;
+};
+
+function LicensePanel({ onTierChange }: { onTierChange: (tier: LicenseTier) => void }) {
+  const [tier, setTier] = useState<LicenseTier>("free");
+  const [license, setLicense] = useState<LicenseState | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [keyDraft, setKeyDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false);
+
+  const apply = useCallback((nextTier: LicenseTier, nextState: LicenseState | null) => {
+    setTier(nextTier);
+    setLicense(nextState);
+    onTierChange(nextTier);
+  }, [onTierChange]);
+
+  useEffect(() => {
+    let changed = false;
+    const listener = (message: { type?: string; tier?: LicenseTier; state?: LicenseState | null }) => {
+      if (message?.type !== "LICENSE_STATE_CHANGED") return;
+      changed = true;
+      apply(message.tier ?? "free", message.state ?? null);
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    void chrome.runtime.sendMessage({ type: "GET_LICENSE_STATE" })
+      .then((result: LicenseMessageResult | undefined) => {
+        if (!changed && result?.ok) apply(result.tier ?? "free", result.state ?? null);
+        setLoaded(true);
+      })
+      .catch(() => setLoaded(true));
+    return () => {
+      changed = true;
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [apply]);
+
+  const send = async (type: string, extra?: Record<string, unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await chrome.runtime.sendMessage({ type, ...extra }) as LicenseMessageResult | undefined;
+      if (result?.tier) apply(result.tier, result.state ?? null);
+      if (result?.ok) {
+        if (type === "ACTIVATE_LICENSE") setKeyDraft("");
+        setConfirmDeactivate(false);
+        setMessage(type === "ACTIVATE_LICENSE" ? "激活成功。" : type === "REFRESH_LICENSE" ? "已刷新许可证。" : "已退出密钥，当前为免费版。");
+      } else {
+        setMessage(result?.error ?? "操作失败，请重试。");
+      }
+    } catch {
+      setMessage("无法连接扩展后台，请重试。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const expired = license?.expiresAt !== null && license?.expiresAt !== undefined && Date.now() >= license.expiresAt;
+
+  return (
+    <details data-license-panel>
+      <summary>会员{tier !== "free" ? `（${tierLabel(tier)}）` : ""}</summary>
+      {loaded && (license ? (
+        <div>
+          <p>当前等级：{tierLabel(tier)}</p>
+          <p>
+            有效期：{license.expiresAt === null ? "永久" : new Date(license.expiresAt).toLocaleDateString("zh-CN")}
+            {expired ? "（已到期）" : ""}
+          </p>
+          {tier === "free" && !expired && (
+            <p className="license-hint">超过 7 天未联网复核，已临时降为免费版；联网后点击刷新即可恢复。</p>
+          )}
+          <div className="license-actions">
+            <button type="button" disabled={busy} onClick={() => void send("REFRESH_LICENSE")}>刷新</button>
+            {confirmDeactivate ? (
+              <>
+                <button type="button" disabled={busy} onClick={() => void send("DEACTIVATE_LICENSE")}>确认退出</button>
+                <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(false)}>取消</button>
+              </>
+            ) : (
+              <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(true)}>退出密钥</button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <form onSubmit={(event) => { event.preventDefault(); void send("ACTIVATE_LICENSE", { key: keyDraft.trim() }); }}>
+          <p>免费版可下载直链 / HLS / DASH（并发 1）。会员解锁直播录制与 TS→MP4 转封装（并发 2）；高级会员再加直播自动分卷（并发 3）。</p>
+          <label>许可证密钥{" "}
+            <input
+              type="text"
+              value={keyDraft}
+              placeholder="VD-XXXX-XXXX-XXXX-XXXX"
+              onChange={(event) => setKeyDraft(event.currentTarget.value)}
+            />
+          </label>
+          <button type="submit" disabled={busy || !keyDraft.trim()}>激活</button>
+          <p className="license-hint">购买密钥：爱发电店铺（链接即将开放）。</p>
+        </form>
+      ))}
       {message && <p role="status">{message}</p>}
     </details>
   );
@@ -139,6 +253,7 @@ const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
 
 export default function App() {
   const [videos, setVideos] = useState<DetectedVideo[]>([]);
+  const [licenseTier, setLicenseTier] = useState<LicenseTier>("free");
   const [pageUrl, setPageUrl] = useState("");
   const editPage = useRef<{ tabId: number; pageUrl: string; documentId?: string } | null>(null);
   const [filenameDrafts, setFilenameDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -1380,7 +1495,8 @@ export default function App() {
         </button>
       </div>
       {networkError && <p className="status" role="status">{networkError}</p>}
-      <LiveVolumeSettings />
+      <LicensePanel onTierChange={setLicenseTier} />
+      <LiveVolumeSettings licenseTier={licenseTier} />
 
       {status && (
         <p className="status">{status}</p>
@@ -1412,6 +1528,7 @@ export default function App() {
         liveTasks={liveTasks}
         onLiveRecord={handleLiveRecord}
         onLiveAction={controlLiveTask}
+        licenseTier={licenseTier}
       />
 
       {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
@@ -1480,6 +1597,7 @@ export default function App() {
                   <HlsDownloadStatus
                     task={item.task}
                     onAction={controlTask}
+                    licenseTier={licenseTier}
                   />
                 )}
 
@@ -1487,6 +1605,7 @@ export default function App() {
                   <LiveRecordingStatus
                     task={item.task}
                     onAction={controlLiveTask}
+                    licenseTier={licenseTier}
                   />
                 )}
 

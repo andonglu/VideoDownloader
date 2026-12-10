@@ -20,6 +20,8 @@ import type {
   HlsOutputFormat,
 } from "../types/download";
 import type { DirectDownloadTask } from "../types/task";
+import type { LicenseTier } from "../types/license";
+import { meetsTier } from "../services/license";
 import type {
   LiveRecordingAction,
   LiveRecordingTask,
@@ -109,6 +111,7 @@ interface Props {
     filenameStem: string
   ) => void;
   onLiveAction: LiveTaskActionHandler;
+  licenseTier: LicenseTier;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -687,14 +690,17 @@ export function hlsOutputAction(
 
 function HlsOutputSave({
   output,
+  mp4Allowed,
   onSave,
   onSaveOriginalTs,
 }: {
   output: NonNullable<ReturnType<typeof hlsOutputAction>>;
+  mp4Allowed: boolean;
   onSave: (format: HlsOutputFormat) => void;
   onSaveOriginalTs: () => void;
 }) {
   const [format, setFormat] = useState(output.format);
+  const mp4Locked = !mp4Allowed && format === "mp4";
   return (
     <>
       {output.canChoose && (
@@ -705,19 +711,25 @@ function HlsOutputSave({
             onChange={(event) => setFormat(event.target.value === "mp4" ? "mp4" : "original")}
           >
             <option value="original">{output.originalLabel}</option>
-            <option value="mp4">MP4（转封装）</option>
+            <option value="mp4" disabled={!mp4Allowed}>
+              {mp4Allowed ? "MP4（转封装）" : "MP4（转封装，需会员）"}
+            </option>
           </select>
         </label>
       )}
       <button
         type="button"
         className="hls-download-action hls-download-merge"
+        disabled={mp4Locked}
         onClick={() => onSave(output.canChoose ? format : output.format)}
       >
         {format === "mp4"
           ? output.retry ? "重试保存 MP4" : "保存 MP4"
           : `${output.retry ? "重试保存" : "保存"}${output.originalLabel}`}
       </button>
+      {mp4Locked && (
+        <div className="license-hint">MP4 转封装需会员，请在「会员」面板激活密钥。</div>
+      )}
       {output.offerOriginalTs && (
         <button
           type="button"
@@ -989,10 +1001,14 @@ function audioText(task: HlsDownloadTask): string {
 export function HlsDownloadStatus({
   task,
   onAction,
+  licenseTier,
 }: {
   task: HlsDownloadTask;
   onAction: HlsTaskActionHandler;
+  licenseTier: LicenseTier;
 }) {
+  const mp4Allowed = meetsTier(licenseTier, "member");
+  const mp4RetryLocked = !mp4Allowed && task.outputFormat === "mp4" && task.export?.status !== "saved";
   let text: string;
 
   switch (task.status) {
@@ -1108,8 +1124,9 @@ export function HlsDownloadStatus({
           <CancelTsExportButton task={task} engine="hls" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
             <HlsOutputSave
-              key={`${task.id}:${output.format}:${output.canChoose}`}
+              key={`${task.id}:${output.format}:${output.canChoose}:${mp4Allowed}`}
               output={output}
+              mp4Allowed={mp4Allowed}
               onSave={(format) => onAction(task, "merge", format)}
               onSaveOriginalTs={() => onAction(task, "save-original-ts")}
             />
@@ -1124,6 +1141,8 @@ export function HlsDownloadStatus({
               key={action.key}
               type="button"
               className={`hls-download-action hls-download-${action.key}`}
+              disabled={action.key === "export" && mp4RetryLocked}
+              title={action.key === "export" && mp4RetryLocked ? "MP4 转封装需会员" : undefined}
               onClick={() => onAction(task, action.key)}
             >
               {action.label}
@@ -1269,10 +1288,14 @@ export function DirectDownloadStatus({
 export function LiveRecordingStatus({
   task,
   onAction,
+  licenseTier,
 }: {
   task: LiveRecordingTask;
   onAction: LiveTaskActionHandler;
+  licenseTier: LicenseTier;
 }) {
+  const mp4Allowed = meetsTier(licenseTier, "member");
+  const mp4RetryLocked = !mp4Allowed && task.outputFormat === "mp4" && task.export?.status !== "saved";
   const text = (() => {
     switch (task.status) {
       case "queued":
@@ -1409,8 +1432,9 @@ export function LiveRecordingStatus({
           <CancelTsExportButton task={task} engine="live" onCancel={() => onAction(task, "cancel-ts-export")} />
           {output && (
             <HlsOutputSave
-              key={`${task.id}:${output.format}:${output.canChoose}`}
+              key={`${task.id}:${output.format}:${output.canChoose}:${mp4Allowed}`}
               output={output}
+              mp4Allowed={mp4Allowed}
               onSave={(format) => onAction(task, "merge", format)}
               onSaveOriginalTs={() => onAction(task, "save-original-ts")}
             />
@@ -1434,6 +1458,8 @@ export function LiveRecordingStatus({
                         ? "hls-download-delete"
                         : `hls-download-${action}`
               }`}
+              disabled={action === "retry-save" && mp4RetryLocked}
+              title={action === "retry-save" && mp4RetryLocked ? "MP4 转封装需会员" : undefined}
               onClick={() => onAction(task, action)}
             >
               {labels[action]}
@@ -1633,7 +1659,9 @@ export function VideoCard({
   liveTask,
   onLiveRecord,
   onLiveAction,
+  licenseTier,
 }: Props) {
+  const liveAllowed = meetsTier(licenseTier, "member");
   const hlsResult =
     video.kind === "hls"
       ? hlsResults.get(video.url)
@@ -1866,11 +1894,13 @@ export function VideoCard({
         <button
           className="download-btn live-record-btn"
           data-live-record={video.url}
+          disabled={!liveAllowed}
+          title={liveAllowed ? undefined : "直播录制需会员"}
           onClick={() =>
             onLiveRecord(video, effectiveVariantUri, filenameStem)
           }
         >
-          录制直播
+          {liveAllowed ? "录制直播" : "直播录制需会员"}
         </button>
       )}
 
@@ -1886,6 +1916,7 @@ export function VideoCard({
         <LiveRecordingStatus
           task={liveTask}
           onAction={onLiveAction}
+          licenseTier={licenseTier}
         />
       )}
 
@@ -1893,6 +1924,7 @@ export function VideoCard({
         <HlsDownloadStatus
           task={downloadTask}
           onAction={onTaskAction}
+          licenseTier={licenseTier}
         />
       )}
 

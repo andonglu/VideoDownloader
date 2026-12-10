@@ -934,3 +934,26 @@ body {
 .hls-download-export:hover {
   background: #f0f7ff;
 }
+
+[data-license-panel] {
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: #57606a;
+}
+
+[data-license-panel] input[type="text"] {
+  width: 220px;
+  font-family: monospace;
+}
+
+.license-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.license-hint {
+  margin: 4px 0;
+  color: #9a6700;
+  font-size: 12px;
+}

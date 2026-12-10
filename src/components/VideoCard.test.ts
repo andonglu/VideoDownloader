@@ -6,6 +6,7 @@ import type { DashDownloadTask, DashFetchResult } from "../types/dash";
 import type { HlsDownloadTask, HlsExportState } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
 import type { DirectDownloadTask } from "../types/task";
+import type { LicenseTier } from "../types/license";
 import {
   DashDownloadStatus,
   DirectDownloadStatus,
@@ -39,10 +40,10 @@ const live: LiveRecordingTask = {
 
 const noop = () => {};
 
-const renderVod = (task: HlsDownloadTask) =>
-  renderToStaticMarkup(createElement(HlsDownloadStatus, { task, onAction: noop }));
-const renderLive = (task: LiveRecordingTask) =>
-  renderToStaticMarkup(createElement(LiveRecordingStatus, { task, onAction: noop }));
+const renderVod = (task: HlsDownloadTask, licenseTier: LicenseTier = "member") =>
+  renderToStaticMarkup(createElement(HlsDownloadStatus, { task, onAction: noop, licenseTier }));
+const renderLive = (task: LiveRecordingTask, licenseTier: LicenseTier = "member") =>
+  renderToStaticMarkup(createElement(LiveRecordingStatus, { task, onAction: noop, licenseTier }));
 
 describe("HLS Popup 输出格式", () => {
   it("只在点播完成或有分片的直播结束后提供输出选择", () => {
@@ -133,10 +134,10 @@ describe("HLS Popup 取消转封装", () => {
   const rows = [
     { engine: "hls", task: vod, render: (changes: Partial<HlsDownloadTask>, pending = new Map<string, string>()) =>
       renderToStaticMarkup(createElement(PendingTsExportCancels.Provider, { value: pending },
-        createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop }))) },
+        createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop, licenseTier: "member" }))) },
     { engine: "live", task: live, render: (changes: Partial<LiveRecordingTask>, pending = new Map<string, string>()) =>
       renderToStaticMarkup(createElement(PendingTsExportCancels.Provider, { value: pending },
-        createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop }))) },
+        createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop, licenseTier: "member" }))) },
   ];
 
   it.each(rows)("$engine 只在运行时允许取消时显示按钮，且收尾前不提供其他任务操作", ({ render }) => {
@@ -181,18 +182,18 @@ describe("流式保存原始 TS", () => {
   const rows = [
     {
       engine: "hls", id: vod.id,
-      render: (changes: Partial<HlsDownloadTask>) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop }),
+      render: (changes: Partial<HlsDownloadTask>) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop, licenseTier: "member" }),
       ineligible: ([
         { status: "downloading" }, { completed: 0 },
         { audio: { groupId: "audio", name: "Audio", url: vod.url, status: "completed", total: 1, completed: 1, bytes: 10, updatedAt: 2 } },
-      ] satisfies Partial<HlsDownloadTask>[]).map((changes) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop })),
+      ] satisfies Partial<HlsDownloadTask>[]).map((changes) => createElement(HlsDownloadStatus, { task: { ...vod, ...changes }, onAction: noop, licenseTier: "member" })),
     },
     {
       engine: "live", id: live.id,
-      render: (changes: Partial<LiveRecordingTask>) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop }),
+      render: (changes: Partial<LiveRecordingTask>) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop, licenseTier: "member" }),
       ineligible: ([
         { status: "recording" }, { segments: 0 }, { hasAudio: true },
-      ] satisfies Partial<LiveRecordingTask>[]).map((changes) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop })),
+      ] satisfies Partial<LiveRecordingTask>[]).map((changes) => createElement(LiveRecordingStatus, { task: { ...live, ...changes }, onAction: noop, licenseTier: "member" })),
     },
   ];
   const renderControls = (child: ReturnType<(typeof rows)[number]["render"]>, pending = new Set<string>(), cancels = new Map<string, string>()) =>
@@ -252,6 +253,29 @@ describe("流式保存原始 TS", () => {
   });
 });
 
+describe("免费版功能提示", () => {
+  it("free 时 MP4 选项禁用，历史 MP4 重试按钮禁用并提示", () => {
+    const markup = renderVod(vod, "free");
+    expect(markup).toContain('<option value="mp4" disabled="">MP4（转封装，需会员）</option>');
+    expect(markup).toContain("保存原格式");
+    const failed = { ...vod, outputFormat: "mp4" as const, merge: { status: "failed" as const, updatedAt: 3 } };
+    const retry = renderVod(failed, "free");
+    expect(retry).toContain('hls-download-merge" disabled="">重试保存 MP4</button>');
+    expect(retry).toContain("MP4 转封装需会员，请在「会员」面板激活密钥。");
+    expect(renderVod(failed, "member")).toContain('hls-download-merge">重试保存 MP4</button>');
+    expect(renderVod(vod, "premium")).toContain('<option value="mp4">MP4（转封装）</option>');
+  });
+
+  it("free 时点播与直播的历史 MP4 重新导出/重试保存禁用", () => {
+    const exportFailed = { status: "failed" as const, chromeDownloadId: 9, updatedAt: 4 };
+    const changes = { outputFormat: "mp4" as const, merge: { status: "merged" as const, updatedAt: 3 }, export: exportFailed };
+    expect(renderVod({ ...vod, ...changes }, "free")).toContain('hls-download-export" disabled="" title="MP4 转封装需会员"');
+    expect(renderLive({ ...live, ...changes }, "free")).toContain('hls-download-retry-save" disabled="" title="MP4 转封装需会员"');
+    expect(renderVod({ ...vod, ...changes }, "member")).toContain('hls-download-export">');
+    expect(renderLive({ ...live, ...changes }, "member")).toContain('hls-download-retry-save">');
+  });
+});
+
 describe("纯音频 DASH", () => {
   const url = "https://example.test/stream.mpd";
   const audioRep = {
@@ -280,7 +304,7 @@ describe("纯音频 DASH", () => {
       downloading: false, onDownload: noop, hlsResults: new Map(), selectedVariantUri: null,
       onSelectVariant: noop, onRequestPlaylist: noop, dashResult, dashTask, onDashTaskAction: noop,
       selectedRepresentations: new Map([[`${url}|audio`, audioRep.id]]), onSelectRepresentation: noop,
-      onTaskAction: noop, onLiveRecord: noop, onLiveAction: noop,
+      onTaskAction: noop, onLiveRecord: noop, onLiveAction: noop, licenseTier: "member",
     }));
 
   it("显示推荐基名或手改名，清空时仍显示推荐提示", () => {
