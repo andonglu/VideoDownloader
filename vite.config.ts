@@ -15,10 +15,6 @@ function gitSha() {
 
 const appVersion = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version as string;
 const appGitSha = gitSha();
-const stampedManifest = {
-  ...manifest,
-  version_name: `${appVersion} (${appGitSha})`,
-};
 
 // @crxjs/vite-plugin 把 manifest、content script、background service worker
 // 和 popup(React 页面) 打成可直接「加载已解压扩展」的 dist 目录。
@@ -28,7 +24,7 @@ const stampedManifest = {
 export default defineConfig({
   plugins: [
     react(),
-    crx({ manifest: stampedManifest }),
+    crx({ manifest }),
     {
       name: "mux-js-license",
       apply: "build",
