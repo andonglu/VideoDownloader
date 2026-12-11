@@ -1,8 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Video Downloader",
+  "name": "StreamSnag",
   "version": "0.6.0",
   "description": "Detect and download video resources from web pages.",
+  "homepage_url": "https://vd-site-vm1.pages.dev/",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "activeTab",
     "downloads",
@@ -22,8 +29,12 @@
     "type": "module"
   },
   "action": {
-    "default_title": "Video Downloader",
-    "default_popup": "index.html"
+    "default_title": "StreamSnag",
+    "default_popup": "index.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
   },
   "content_scripts": [
     {

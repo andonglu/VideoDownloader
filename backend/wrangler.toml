@@ -5,4 +5,4 @@ compatibility_date = "2025-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "vd-licenses"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "c27e5c76-226d-48a2-b49f-a1a696b2c652"

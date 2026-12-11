@@ -19,7 +19,7 @@ const shadowRootCleanups = new Map<ShadowRoot, () => void>();
 
 function createReport(): VideoQueryResponse {
   const currentRoots = new Set<ShadowRoot>();
-  const videos = collectVideos(pageStartTime, (root) => {
+  const { videos, msePlayback } = collectVideos(pageStartTime, (root) => {
     currentRoots.add(root);
     if (!shadowRootCleanups.has(root)) {
       shadowRootCleanups.set(root, observeMediaScope(root));
@@ -36,6 +36,7 @@ function createReport(): VideoQueryResponse {
   return {
     type: "VIDEOS_FOUND",
     videos,
+    msePlayback,
     pageUrl: location.href,
     pageTitle: document.title,
     updatedAt: Date.now(),

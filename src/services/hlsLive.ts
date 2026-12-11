@@ -9,6 +9,7 @@ import type {
   HlsMediaPlaylist,
   HlsPlaylist,
 } from "../types/hls";
+import { t } from "./uiI18n";
 
 /**
  * 播放列表类型。
@@ -359,12 +360,12 @@ export function restoreRecordingState(
 export function describeKind(kind: HlsPlaylistKind): string {
   switch (kind) {
     case "vod":
-      return "点播";
+      return t("点播");
     case "event":
-      return "事件列表（仅追加）";
+      return t("事件列表（仅追加）");
     case "live":
-      return "直播（滚动窗口）";
+      return t("直播（滚动窗口）");
     case "undetermined":
-      return "识别中";
+      return t("识别中");
   }
 }

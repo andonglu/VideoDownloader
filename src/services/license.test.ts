@@ -9,6 +9,7 @@ import {
   parseLicenseVerifySuccess,
   tierBudgetCeiling,
   tierLabel,
+  trackMergeLimitBytes,
 } from "./license";
 import { TS_EXPORT_DEFAULT_MIB, TS_EXPORT_MAX_MIB } from "./tsTransmux";
 import type { LicenseState } from "../types/license";
@@ -138,6 +139,14 @@ describe("tierBudgetCeiling", () => {
     expect(tierBudgetCeiling("member")).toEqual({ ...TS_EXPORT_DEFAULT_MIB });
     expect(tierBudgetCeiling("free")).toEqual({ ...TS_EXPORT_DEFAULT_MIB });
     expect(tierBudgetCeiling("premium")).toEqual({ ...TS_EXPORT_MAX_MIB });
+  });
+});
+
+describe("trackMergeLimitBytes", () => {
+  it("按档位给出合并体积上限", () => {
+    expect(trackMergeLimitBytes("free")).toBe(512 * 1024 * 1024);
+    expect(trackMergeLimitBytes("member")).toBe(2 * 1024 * 1024 * 1024);
+    expect(trackMergeLimitBytes("premium")).toBe(4 * 1024 * 1024 * 1024);
   });
 });
 

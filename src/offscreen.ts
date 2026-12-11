@@ -110,6 +110,7 @@ import {
   readLiveTsParts,
 } from "./services/liveMerge";
 import { tsExportBudget, transmuxTsToMp4 } from "./services/tsTransmux";
+import { mergeTracksToFile } from "./services/mp4StreamRemux";
 import { prepareLiveTs, prepareLiveVolumeTs, prepareLiveVolumeFmp4, prepareVodTs, prepareVodFmp4, prepareDashFmp4, prepareVodRemux, prepareDashRemux, writeStreamTs, writeStreamFmp4 } from "./services/streamFileWriter";
 import {
   cloneLiveVolumes,
@@ -5461,6 +5462,85 @@ async function deleteDashHistory(taskId: string, bulk = false): Promise<HistoryD
 
 const pendingDispatches = new Map<string, number>();
 
+/** 同一时刻只允许一次音视频合并，避免多份大文件同时占用暂存空间。 */
+let trackMergeBusy = false;
+
+/**
+ * 下载当前页面的独立视频轨与音频轨并流式复用为单个 MP4。
+ *
+ * 产物先写 OPFS 暂存文件，再以 blob: URL 交 Background 用 downloads API 落盘；
+ * 下载确认完成后回收 URL 与暂存文件。
+ */
+async function mergeDetectedTracks(
+  videoUrl: string,
+  audioUrl: string,
+  limitBytes: number,
+  filename: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (trackMergeBusy) return { ok: false, error: "正在合并音视频，请稍候" };
+
+  trackMergeBusy = true;
+
+  try {
+    const root = await streamStageRoot();
+    const stage = `merge-${crypto.randomUUID()}.mp4`;
+    const name = filename || `合并视频-${Date.now()}.mp4`;
+
+    let lastPhase = "";
+    let lastPercent = -1;
+
+    const file = await mergeTracksToFile({
+      root,
+      stageName: stage,
+      videoUrl,
+      audioUrl,
+      limitBytes,
+      onProgress: ({ stage: phase, received, total }) => {
+        const percent =
+          total > 0 ? Math.min(100, Math.round((received / total) * 100)) : -1;
+
+        if (phase === lastPhase && percent === lastPercent) return;
+
+        lastPhase = phase;
+        lastPercent = percent;
+        void chrome.runtime
+          .sendMessage({ type: "TRACK_MERGE_PROGRESS", stage: phase, received, total })
+          .catch(() => {});
+      },
+    }).catch(async (error: unknown) => {
+      // 中途失败（超限 / 网络中断）立即清掉半成品，避免占用暂存空间
+      await root.removeEntry(stage).catch(() => {});
+      throw error;
+    });
+
+    const url = URL.createObjectURL(file.slice(0, file.size, "video/mp4"));
+
+    const response = (await chrome.runtime.sendMessage({
+      type: "EXPORT_MERGED_BLOB",
+      url,
+      filename: name,
+    })) as { ok?: boolean } | undefined;
+
+    if (response?.ok) {
+      URL.revokeObjectURL(url);
+      await root.removeEntry(stage).catch((error: unknown) => {
+        if ((error as { name?: string })?.name !== "NotFoundError") {
+          console.warn("合并暂存清理失败：", error);
+        }
+      });
+
+      return { ok: true };
+    }
+
+    // 结果待确认时下载可能仍在进行，保留 URL 稍后回收
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+
+    return { ok: false, error: "合并文件已提交保存，但结果未确认，请检查下载列表" };
+  } finally {
+    trackMergeBusy = false;
+  }
+}
+
 function runAfterRestore(
   sendResponse: (response?: unknown) => void,
   restore: () => Promise<void>,
@@ -5511,6 +5591,33 @@ chrome.runtime.onMessage.addListener(
       sendResponse({ ok: true });
 
       return false;
+    }
+
+    if (message?.type === "OFFSCREEN_MERGE_TRACKS") {
+      const { videoUrl, audioUrl, filename, limitBytes } = message;
+
+      if (
+        typeof videoUrl !== "string" ||
+        typeof audioUrl !== "string" ||
+        typeof filename !== "string" ||
+        !Number.isSafeInteger(limitBytes) ||
+        limitBytes <= 0
+      ) {
+        sendResponse({ ok: false, error: "无效的合并请求" });
+
+        return false;
+      }
+
+      void mergeDetectedTracks(videoUrl, audioUrl, limitBytes, filename).then(
+        sendResponse,
+        (error: unknown) =>
+          sendResponse({
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          })
+      );
+
+      return true;
     }
 
     if (message?.type === "OFFSCREEN_STREAM_ORIGINAL_TS") {

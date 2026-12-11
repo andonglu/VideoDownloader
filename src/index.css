@@ -113,6 +113,40 @@ body {
   overflow-y: auto;
 }
 
+/* 独立音视频轨的一键合并入口 */
+.merge-tracks {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid #2b4a86;
+  border-radius: 8px;
+  background: rgba(79, 140, 255, 0.1);
+  font-size: 12px;
+  line-height: 1.4;
+  color: #cfd8ea;
+}
+
+.merge-tracks span {
+  flex: 1;
+}
+
+.merge-tracks-btn {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid #4f8cff;
+  border-radius: 6px;
+  background: #4f8cff;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.merge-tracks-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 /* 全局下载任务：与上方「当前页面检测结果」独立分区 */
 .download-tasks {
   margin-top: 14px;
@@ -370,6 +404,8 @@ body {
 }
 
 .empty-hint span {
+  display: block;
+  margin-top: 4px;
   color: #8c959f;
   font-size: 12px;
 }

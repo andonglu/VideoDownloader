@@ -1,4 +1,6 @@
 /** 视频资源类型；mse 为无清单的 MSE 单文件分片（V0.4.1） */
+import { t } from "../services/uiI18n";
+
 export type VideoKind = "file" | "hls" | "dash" | "mse" | "unknown";
 
 /** 资源发现来源 */
@@ -67,6 +69,8 @@ export interface VideoQueryResponse {
   pageUrl: string;
   documentId?: string;
   pageTitle: string;
+  /** 页面用 blob: 地址喂流（MSE 播放），被动检测拿不到真实资源地址。 */
+  msePlayback?: boolean;
   updatedAt: number;
 }
 
@@ -196,7 +200,7 @@ export function fileNameFromUrl(
 /** 格式化文件大小 */
 export function formatFileSize(bytes?: number): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
-    return "未知大小";
+    return t("未知大小");
   }
 
   if (bytes < 1024) {

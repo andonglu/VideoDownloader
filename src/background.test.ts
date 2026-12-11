@@ -541,7 +541,7 @@ describe("后台媒体聚合", () => {
     for (const type of ["ENSURE_MEDIA_REFERER", "FETCH_MEDIA_VIA_PAGE"]) {
       expect(await dispatch({ ...probe, type, urls: [signed], kind: "text" }, offscreenSender)).toBeUndefined();
     }
-    expect(await dispatch({ type: "EXPORT_MERGED_BLOB", url: "blob:chrome-extension://test/export", filename: "video.mp4" }, popupSender)).toBeUndefined();
+    expect(await dispatch({ type: "EXPORT_MERGED_BLOB", url: "blob:chrome-extension://test/export", filename: "video.mp4" }, pageSender)).toBeUndefined();
     expect(fetcher).not.toHaveBeenCalled();
     expect(env.sendToDocument).not.toHaveBeenCalled();
     expect(await dispatch(probe, { ...popupSender, tab: { id: 1000 } })).toMatchObject({ ok: true, sizeBytes: 12 });

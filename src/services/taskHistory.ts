@@ -11,6 +11,7 @@ import {
 
 import type { HlsDownloadTask, HlsExportState } from "../types/download";
 import type { LiveRecordingTask } from "../types/live";
+import { t } from "./uiI18n";
 
 export function hasNativeSaveAttempt(state?: HlsExportState): boolean {
   return !!state && (state.status !== "failed" || state.startedAt !== undefined ||
@@ -95,7 +96,7 @@ export function canReexportUnifiedTask(
 
 export function reexportActionLabel(
   item: UnifiedDownloadTask
-): "重新导出" | "重试保存" | null {
+): string | null {
   if (!canReexportUnifiedTask(item)) return null;
   if (item.kind === "direct") return null;
 
@@ -104,9 +105,9 @@ export function reexportActionLabel(
     item.kind === "dash" ? undefined : item.task.audioExport?.status;
 
   if (exp === "failed" || audioExp === "failed") {
-    return "重试保存";
+    return t("重试保存");
   }
-  return "重新导出";
+  return t("重新导出");
 }
 
 /**

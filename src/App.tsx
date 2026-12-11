@@ -3,6 +3,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { VideoList } from "./components/VideoList";
@@ -31,6 +32,7 @@ import {
 } from "./services/taskListView";
 
 import {
+  suggestedFilenameStem,
   type DetectedVideo,
   type VideoQueryResponse,
   type VideoSizeResponse,
@@ -73,6 +75,8 @@ import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory"
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 import type { LicenseState, LicenseTier } from "./types/license";
 import { tierLabel } from "./services/license";
+import { type TrackMergePair } from "./services/trackMerge";
+import { getUiLang, setUiLang, subscribeUiLang, t } from "./services/uiI18n";
 
 function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
   const volumeAllowed = licenseTier === "premium";
@@ -82,15 +86,15 @@ function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
   useEffect(() => {
     void chrome.storage.local.get(LIVE_VOLUME_SETTINGS_KEY).then(
       (saved) => setSettings(normalizeLiveVolumeSettings(saved[LIVE_VOLUME_SETTINGS_KEY])),
-      () => setMessage("无法读取直播分卷设置。")
+      () => setMessage(t("无法读取直播分卷设置。"))
     );
   }, []);
 
   return (
     <details data-live-volume-settings>
-      <summary>高级：直播自动分卷</summary>
-      <p>默认关闭，沿用单文件录制。勾选启用并保存后，从下一次录制生效。</p>
-      <p>仅支持无独立音轨的 HLS TS／fMP4 直播（同一轨可含音视频）；有独立音轨的直播仍走原有单文件流程。达到任一阈值后，在分片边界封卷并自动保存原格式。</p>
+      <summary>{t("高级：直播自动分卷")}</summary>
+      <p>{t("默认关闭，沿用单文件录制。勾选启用并保存后，从下一次录制生效。")}</p>
+      <p>{t("仅支持无独立音轨的 HLS TS／fMP4 直播（同一轨可含音视频）；有独立音轨的直播仍走原有单文件流程。达到任一阈值后，在分片边界封卷并自动保存原格式。")}</p>
       {settings && <form onSubmit={async (event) => {
         event.preventDefault();
         if (saving) return;
@@ -104,22 +108,22 @@ function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
         setMessage("");
         try {
           await chrome.storage.local.set({ [LIVE_VOLUME_SETTINGS_KEY]: normalizeLiveVolumeSettings(value) });
-          setMessage("已保存直播分卷设置。");
+          setMessage(t("已保存直播分卷设置。"));
         } catch {
-          setMessage("无法保存直播分卷设置。");
+          setMessage(t("无法保存直播分卷设置。"));
         } finally {
           setSaving(false);
         }
       }}>
-        <div><label><input name="enabled" type="checkbox" defaultChecked={settings.enabled} disabled={!volumeAllowed} /> 启用直播自动分卷</label></div>
-        {!volumeAllowed && <p className="license-hint">自动分卷需高级会员，请在「会员」面板激活或升级密钥。</p>}
-        <div><label>单卷字节上限（MiB）{" "}
+        <div><label><input name="enabled" type="checkbox" defaultChecked={settings.enabled} disabled={!volumeAllowed} /> {t("启用直播自动分卷")}</label></div>
+        {!volumeAllowed && <p className="license-hint">{t("自动分卷需高级会员，请在「会员」面板激活或升级密钥。")}</p>}
+        <div><label>{t("单卷字节上限（MiB）")}{" "}
           <input name="maxBytesMiB" type="number" defaultValue={settings.maxBytesMiB} min={64} max={8192} step={1} required />
         </label></div>
-        <div><label>单卷时长上限（分钟）{" "}
+        <div><label>{t("单卷时长上限（分钟）")}{" "}
           <input name="maxDurationMin" type="number" defaultValue={settings.maxDurationMin} min={1} max={180} step={1} required />
         </label></div>
-        <button type="submit" disabled={saving}>保存分卷设置</button>
+        <button type="submit" disabled={saving}>{t("保存分卷设置")}</button>
       </form>}
       {message && <p role="status">{message}</p>}
     </details>
@@ -178,12 +182,12 @@ function LicensePanel({ onTierChange }: { onTierChange: (tier: LicenseTier) => v
       if (result?.ok) {
         if (type === "ACTIVATE_LICENSE") setKeyDraft("");
         setConfirmDeactivate(false);
-        setMessage(type === "ACTIVATE_LICENSE" ? "激活成功。" : type === "REFRESH_LICENSE" ? "已刷新许可证。" : "已退出密钥，当前为免费版。");
+        setMessage(t(type === "ACTIVATE_LICENSE" ? "激活成功。" : type === "REFRESH_LICENSE" ? "已刷新许可证。" : "已退出密钥，当前为免费版。"));
       } else {
-        setMessage(result?.error ?? "操作失败，请重试。");
+        setMessage(t(result?.error ?? "操作失败，请重试。"));
       }
     } catch {
-      setMessage("无法连接扩展后台，请重试。");
+      setMessage(t("无法连接扩展后台，请重试。"));
     } finally {
       setBusy(false);
     }
@@ -193,33 +197,33 @@ function LicensePanel({ onTierChange }: { onTierChange: (tier: LicenseTier) => v
 
   return (
     <details data-license-panel>
-      <summary>会员{tier !== "free" ? `（${tierLabel(tier)}）` : ""}</summary>
+      <summary>{t("会员", "Membership")}{tier !== "free" ? `${t("（")}${tierLabel(tier)}${t("）")}` : ""}</summary>
       {loaded && (license ? (
         <div>
-          <p>当前等级：{tierLabel(tier)}</p>
+          <p>{t("当前等级：")}{tierLabel(tier)}</p>
           <p>
-            有效期：{license.expiresAt === null ? "永久" : new Date(license.expiresAt).toLocaleDateString("zh-CN")}
-            {expired ? "（已到期）" : ""}
+            {t("有效期：")}{license.expiresAt === null ? t("永久") : new Date(license.expiresAt).toLocaleDateString(getUiLang() === "zh" ? "zh-CN" : "en-US")}
+            {expired ? t("（已到期）") : ""}
           </p>
           {tier === "free" && !expired && (
-            <p className="license-hint">超过 7 天未联网复核，已临时降为免费版；联网后点击刷新即可恢复。</p>
+            <p className="license-hint">{t("超过 7 天未联网复核，已临时降为免费版；联网后点击刷新即可恢复。")}</p>
           )}
           <div className="license-actions">
-            <button type="button" disabled={busy} onClick={() => void send("REFRESH_LICENSE")}>刷新</button>
+            <button type="button" disabled={busy} onClick={() => void send("REFRESH_LICENSE")}>{t("刷新")}</button>
             {confirmDeactivate ? (
               <>
-                <button type="button" disabled={busy} onClick={() => void send("DEACTIVATE_LICENSE")}>确认退出</button>
-                <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(false)}>取消</button>
+                <button type="button" disabled={busy} onClick={() => void send("DEACTIVATE_LICENSE")}>{t("确认退出")}</button>
+                <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(false)}>{t("取消")}</button>
               </>
             ) : (
-              <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(true)}>退出密钥</button>
+              <button type="button" disabled={busy} onClick={() => setConfirmDeactivate(true)}>{t("退出密钥")}</button>
             )}
           </div>
         </div>
       ) : (
         <form onSubmit={(event) => { event.preventDefault(); void send("ACTIVATE_LICENSE", { key: keyDraft.trim() }); }}>
-          <p>免费版可下载直链 / HLS / DASH（并发 1）。会员解锁直播录制与 TS→MP4 转封装（并发 2）；高级会员再加直播自动分卷（并发 3）。</p>
-          <label>许可证密钥{" "}
+          <p>{t("免费版可下载直链 / HLS / DASH（并发 1）。会员解锁直播录制与 TS→MP4 转封装（并发 2）；高级会员再加直播自动分卷（并发 3）。")}</p>
+          <label>{t("许可证密钥")}{" "}
             <input
               type="text"
               value={keyDraft}
@@ -227,8 +231,8 @@ function LicensePanel({ onTierChange }: { onTierChange: (tier: LicenseTier) => v
               onChange={(event) => setKeyDraft(event.currentTarget.value)}
             />
           </label>
-          <button type="submit" disabled={busy || !keyDraft.trim()}>激活</button>
-          <p className="license-hint">购买密钥：爱发电店铺（链接即将开放）。</p>
+          <button type="submit" disabled={busy || !keyDraft.trim()}>{t("激活")}</button>
+          <p className="license-hint">{t("购买密钥：爱发电店铺（链接即将开放）。")}</p>
         </form>
       ))}
       {message && <p role="status">{message}</p>}
@@ -252,7 +256,10 @@ const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
 };
 
 export default function App() {
+  const lang = useSyncExternalStore(subscribeUiLang, getUiLang, getUiLang);
   const [videos, setVideos] = useState<DetectedVideo[]>([]);
+  /** 页面用 blob: 地址喂流（MSE 播放）：被动检测必然为空，需要网络识别。 */
+  const [msePlayback, setMsePlayback] = useState(false);
   const [licenseTier, setLicenseTier] = useState<LicenseTier>("free");
   const [pageUrl, setPageUrl] = useState("");
   const editPage = useRef<{ tabId: number; pageUrl: string; documentId?: string } | null>(null);
@@ -262,6 +269,7 @@ export default function App() {
   const [status, setStatus] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] =
     useState<string | null>(null);
+  const [mergeBusy, setMergeBusy] = useState(false);
 
   const [currentTabId, setCurrentTabId] =
     useState<number | null>(null);
@@ -279,15 +287,15 @@ export default function App() {
     try {
       // 必须在点击回调里直接发起请求，不能先 await 其它 API。
       if (enabled && !await chrome.permissions.request({ permissions: ["webRequest"] })) {
-        setNetworkError("未授予网络识别权限，常规检测不受影响。");
+        setNetworkError(t("未授予网络识别权限，常规检测不受影响。"));
         return;
       }
       const result = await chrome.runtime.sendMessage({
         type: "SET_TAB_NETWORK_MEDIA", tabId, enabled,
       }) as { ok: boolean; error?: string };
-      if (!result?.ok) setNetworkError(result?.error ?? "无法切换网络识别。");
+      if (!result?.ok) setNetworkError(t(result?.error ?? "无法切换网络识别。"));
     } catch {
-      setNetworkError("无法切换网络识别，请重试。");
+      setNetworkError(t("无法切换网络识别，请重试。"));
     } finally {
       setNetworkBusy(false);
     }
@@ -410,6 +418,7 @@ export default function App() {
       const url = response.pageUrl || editPage.current?.pageUrl || "";
       updateEditPage(tabId, url, response.documentId);
       setVideos(list);
+      setMsePlayback(response.msePlayback === true);
       setPageUrl(url);
       setStatus(null);
     },
@@ -646,7 +655,7 @@ export default function App() {
 
       if (request !== mediaRefresh.current) return;
       if (!tab?.id) {
-        setStatus("找不到当前标签页");
+        setStatus(t("找不到当前标签页"));
         return;
       }
 
@@ -655,6 +664,7 @@ export default function App() {
       if (previous?.tabId !== tab.id || previous.pageUrl !== url) {
         updateEditPage(tab.id, url);
         setVideos([]);
+        setMsePlayback(false);
       }
 
       // 标签页切换时清理旧数据
@@ -742,12 +752,14 @@ export default function App() {
         }
       } else if (update === mediaUpdate.current) {
         setVideos([]);
-        setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
+        setMsePlayback(false);
+        setStatus(t("当前页面暂不支持检测，请确认页面已加载完成。"));
       }
     } catch {
       if (request !== mediaRefresh.current || update !== mediaUpdate.current) return;
       setVideos([]);
-      setStatus("当前页面暂不支持检测，请确认页面已加载完成。");
+      setMsePlayback(false);
+      setStatus(t("当前页面暂不支持检测，请确认页面已加载完成。"));
     }
   }, [
     applyResponse,
@@ -1025,7 +1037,7 @@ export default function App() {
         // MSE：后台重新探测分片后合成单轨清单，走 DASH 分片下载链路
         if (video.kind === "mse") {
           if (currentTabId === null) {
-            setStatus("找不到当前标签页");
+            setStatus(t("找不到当前标签页"));
             return;
           }
 
@@ -1038,9 +1050,9 @@ export default function App() {
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
-            setStatus(result?.error ?? "启动 MSE 分片下载失败");
+            setStatus(t(result?.error ?? "启动 MSE 分片下载失败"));
           } else {
-            setStatus("已开始下载 MSE 分片…");
+            setStatus(t("已开始下载 MSE 分片…"));
           }
 
           return;
@@ -1049,7 +1061,7 @@ export default function App() {
         // DASH：把当前选中的视频 / 音频 Representation 一起交给后台
         if (video.kind === "dash") {
           if (currentTabId === null) {
-            setStatus("找不到当前标签页");
+            setStatus(t("找不到当前标签页"));
             return;
           }
 
@@ -1067,9 +1079,9 @@ export default function App() {
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
-            setStatus(result?.error ?? "启动 DASH 下载失败");
+            setStatus(t(result?.error ?? "启动 DASH 下载失败"));
           } else {
-            setStatus("已开始下载 DASH 分片…");
+            setStatus(t("已开始下载 DASH 分片…"));
           }
 
           return;
@@ -1078,7 +1090,7 @@ export default function App() {
         // HLS：走分片下载引擎，手动选择的清晰度会覆盖自动选择
         if (video.kind === "hls") {
           if (currentTabId === null) {
-            setStatus("找不到当前标签页");
+            setStatus(t("找不到当前标签页"));
             return;
           }
 
@@ -1091,9 +1103,9 @@ export default function App() {
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
-            setStatus(result?.error ?? "启动 HLS 下载失败");
+            setStatus(t(result?.error ?? "启动 HLS 下载失败"));
           } else {
-            setStatus("已开始下载 HLS 分片…");
+            setStatus(t("已开始下载 HLS 分片…"));
           }
 
           return;
@@ -1113,19 +1125,80 @@ export default function App() {
         };
 
         if (!result?.ok) {
-          setStatus(result?.error ?? "下载失败");
+          setStatus(t(result?.error ?? "下载失败"));
         } else if (result.queued) {
-          setStatus("已加入下载队列，点播空位出来后会自动开始。");
+          setStatus(t("已加入下载队列，点播空位出来后会自动开始。"));
         } else {
-          setStatus("已开始下载，可在视频卡片中查看进度。");
+          setStatus(t("已开始下载，可在视频卡片中查看进度。"));
         }
       } catch (err) {
-        setStatus(`下载失败：${String(err)}`);
+        setStatus(`${t("下载失败：")}${String(err)}`);
       } finally {
         setDownloadingId(null);
       }
     },
     [currentTabId, selectedVariants, selectedRepresentations]
+  );
+
+  // 合并当前页面检测到的独立视频轨与音频轨（无清单 MSE 分片）
+  // 下载与复用由 Offscreen 文档流式完成，这里只负责发起与显示进度。
+  const handleMergeTracks = useCallback(
+    async (pair: TrackMergePair) => {
+      if (mergeBusy) return;
+
+      setMergeBusy(true);
+      setStatus(t("正在读取音视频轨…"));
+
+      let lastText = "";
+
+      const listener = (message: {
+        type?: string;
+        stage?: string;
+        received?: number;
+        total?: number;
+      }) => {
+        if (message?.type !== "TRACK_MERGE_PROGRESS") return;
+
+        const received = Number(message.received) || 0;
+        const total = Number(message.total) || 0;
+        const percent =
+          total > 0 ? Math.min(100, Math.round((received / total) * 100)) : -1;
+        const label =
+          message.stage === "audio"
+            ? t("正在读取音频轨")
+            : t("正在读取视频轨");
+        const text = percent >= 0 ? `${label} ${percent}%` : `${label}…`;
+
+        if (text === lastText) return;
+        lastText = text;
+        setStatus(text);
+      };
+
+      chrome.runtime.onMessage.addListener(listener);
+
+      try {
+        const stem = suggestedFilenameStem(pair.video) || t("合并视频");
+        const filename = `${stem.replace(/[\\/:*?"<>|]/g, "_").slice(0, 120)}.mp4`;
+        const result = (await chrome.runtime.sendMessage({
+          type: "MERGE_TRACKS",
+          videoUrl: pair.video.url,
+          audioUrl: pair.audio.url,
+          pageUrl,
+          filename,
+        })) as { ok?: boolean; error?: string };
+
+        if (!result?.ok) throw new Error(result?.error ?? t("保存失败"));
+
+        setStatus(t("已合并并开始保存 MP4。"));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        setStatus(`${t("合并失败：")}${t(message)}`);
+      } finally {
+        chrome.runtime.onMessage.removeListener(listener);
+        setMergeBusy(false);
+      }
+    },
+    [mergeBusy, pageUrl]
   );
 
   // 启动 HLS 直播录制
@@ -1136,7 +1209,7 @@ export default function App() {
       filenameStem: string
     ) => {
       if (currentTabId === null) {
-        setStatus("找不到当前标签页");
+        setStatus(t("找不到当前标签页"));
         return;
       }
 
@@ -1152,12 +1225,12 @@ export default function App() {
         })) as { ok?: boolean; error?: string };
 
         if (!result?.ok) {
-          setStatus(result?.error ?? "启动直播录制失败");
+          setStatus(t(result?.error ?? "启动直播录制失败"));
         } else {
-          setStatus("已开始录制直播…");
+          setStatus(t("已开始录制直播…"));
         }
       } catch (err) {
-        setStatus(`启动直播录制失败：${String(err)}`);
+        setStatus(`${t("启动直播录制失败：")}${String(err)}`);
       }
     },
     [currentTabId]
@@ -1178,9 +1251,9 @@ export default function App() {
       const result = await chrome.runtime.sendMessage({
         type: "STREAM_ORIGINAL_TS", taskId: task.id, engine,
       }) as { ok?: boolean; error?: string } | undefined;
-      if (!result?.ok) setStatus(result?.error || "流式保存原始 TS 失败，请重试。");
+      if (!result?.ok) setStatus(t(result?.error || "流式保存原始 TS 失败，请重试。"));
     } catch (err) {
-      setStatus(`流式保存原始 TS 失败：${String(err)}`);
+      setStatus(`${t("流式保存原始 TS 失败：")}${String(err)}`);
     } finally {
       pendingStreamRequests.current.delete(key);
       setPendingStreams(new Set(pendingStreamRequests.current));
@@ -1205,12 +1278,12 @@ export default function App() {
       };
       const result = await chrome.runtime.sendMessage(message) as { ok?: boolean; error?: string } | undefined;
       if (!result?.ok && clearPendingTsCancel(key, attempt.id)) {
-        setTsCancelError(result?.error || `取消${operation}失败，请重试。`);
+        setTsCancelError(t(result?.error || `取消${operation}失败，请重试。`));
       }
       // 成功仅表示接受取消；以任务更新为准，避免清理尚未完成时重复操作。
     } catch (err) {
       if (clearPendingTsCancel(key, attempt.id)) {
-        setTsCancelError(`取消${operation}失败：${String(err)}`);
+        setTsCancelError(`${t(`取消${operation}失败：`)}${String(err)}`);
       }
     }
   }, [clearPendingTsCancel]);
@@ -1263,10 +1336,10 @@ export default function App() {
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {
-          setStatus(res?.error ?? "停止录制失败");
+          setStatus(t(res?.error ?? "停止录制失败"));
         }
       } catch (err) {
-        setStatus(`停止录制失败：${String(err)}`);
+        setStatus(`${t("停止录制失败：")}${String(err)}`);
       }
     },
     [cancelTsExport]
@@ -1312,10 +1385,10 @@ export default function App() {
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {
-          setStatus(res?.error ?? "操作失败");
+          setStatus(t(res?.error ?? "操作失败"));
         }
       } catch (err) {
-        setStatus(`操作失败：${String(err)}`);
+        setStatus(`${t("操作失败：")}${String(err)}`);
       }
     },
     [cancelTsExport]
@@ -1338,10 +1411,10 @@ export default function App() {
           taskId: task.id,
         })) as { ok?: boolean; error?: string };
         if (!res?.ok) {
-          setStatus(res?.error ?? "操作失败");
+          setStatus(t(res?.error ?? "操作失败"));
         }
       } catch (err) {
-        setStatus(`操作失败：${String(err)}`);
+        setStatus(`${t("操作失败：")}${String(err)}`);
       }
     },
     []
@@ -1373,10 +1446,10 @@ export default function App() {
         })) as { ok?: boolean; error?: string };
 
         if (!res?.ok) {
-          setStatus(res?.error ?? "操作失败");
+          setStatus(t(res?.error ?? "操作失败"));
         }
       } catch (err) {
-        setStatus(`操作失败：${String(err)}`);
+        setStatus(`${t("操作失败：")}${String(err)}`);
       }
     },
     []
@@ -1420,7 +1493,7 @@ export default function App() {
     const tasks = bulkClearConfirmation.tasks.filter(({ kind, taskId }) => !blocked.has(`${kind}:${taskId}`));
     setBulkClearConfirmation(null);
     if (!tasks.length) {
-      setBulkClearMessage("所选任务正在流式保存、转封装或收尾，请稍后再试。");
+      setBulkClearMessage(t("所选任务正在流式保存、转封装或收尾，请稍后再试。"));
       return;
     }
     setIsBulkClearing(true);
@@ -1430,17 +1503,17 @@ export default function App() {
         tasks,
       })) as BulkClearResult | undefined;
       if (!result?.ok) {
-        setBulkClearMessage(`未能完成清理：${result?.error ?? "未收到后台确认"}。`);
+        setBulkClearMessage(`${t("未能完成清理：")}${t(result?.error ?? "未收到后台确认")}${t("。")}`);
         return;
       }
 
       const { cleared, skipped, failed } = result;
       setBulkClearMessage(
-        `清理完成：成功 ${cleared} 项，跳过 ${skipped} 项，失败 ${failed} 项。` +
-        (failed > 0 ? "清理失败的任务未移除，可稍后重试。" : "")
+        `${t("清理完成：成功 ")}${cleared}${t(" 项，跳过 ")}${skipped}${t(" 项，失败 ")}${failed}${t(" 项。")}` +
+        (failed > 0 ? t("清理失败的任务未移除，可稍后重试。") : "")
       );
     } catch {
-      setBulkClearMessage("未收到清理结果，请刷新任务列表后再试。");
+      setBulkClearMessage(t("未收到清理结果，请刷新任务列表后再试。"));
     } finally {
       // 后台仅广播成功项；计数不用于推断哪些任务应移除。
       await refreshGlobalTasks();
@@ -1460,7 +1533,7 @@ export default function App() {
     <div className="app">
       <header className="app-header">
         <div>
-          <h1>Video Downloader</h1>
+          <h1>StreamSnag</h1>
           <p className="page-url" title={pageUrl}>
             {hostname}
           </p>
@@ -1468,30 +1541,38 @@ export default function App() {
 
         <button
           className="refresh-btn"
+          type="button"
+          title={lang === "zh" ? "Switch to English" : "切换到中文"}
+          onClick={() => setUiLang(lang === "zh" ? "en" : "zh")}
+        >
+          {lang === "zh" ? "EN" : "中文"}
+        </button>
+        <button
+          className="refresh-btn"
           onClick={() => void refresh()}
-          title="重新检测"
+          title={t("重新检测")}
         >
           ⟳
         </button>
       </header>
 
       <div className="summary">
-        <span>检测到 {videos.length} 个资源</span>
+        <span>{t("检测到 ")}{videos.length}{t(" 个资源")}</span>
         <span className="live-indicator">
           <i />
-          实时检测
+          {t("实时检测")}
         </span>
       </div>
 
       <div className="summary">
-        <span title="仅识别授权标签页后续发起且可归属的请求；启用后可重新播放。">当前标签页网络识别</span>
+        <span title={t("仅识别授权标签页后续发起且可归属的请求；启用后可重新播放。")}>{t("当前标签页网络识别")}</span>
         <button
           type="button"
           aria-pressed={currentTabId !== null && networkTabId === currentTabId}
           disabled={networkBusy || !/^https?:\/\//i.test(pageUrl)}
           onClick={() => void toggleNetwork()}
         >
-          {currentTabId !== null && networkTabId === currentTabId ? "关闭网络识别" : "开启网络识别"}
+          {currentTabId !== null && networkTabId === currentTabId ? t("关闭网络识别") : t("开启网络识别")}
         </button>
       </div>
       {networkError && <p className="status" role="status">{networkError}</p>}
@@ -1507,6 +1588,8 @@ export default function App() {
       <PendingTsExportCancels.Provider value={pendingTsCancels}>
       <VideoList
         videos={videos}
+        msePlayback={msePlayback}
+        networkDetectionEnabled={currentTabId !== null && networkTabId === currentTabId}
         filenameDrafts={filenameDrafts}
         onFilenameDraftChange={changeFilenameDraft}
         currentTabId={currentTabId}
@@ -1529,12 +1612,14 @@ export default function App() {
         onLiveRecord={handleLiveRecord}
         onLiveAction={controlLiveTask}
         licenseTier={licenseTier}
+        mergeBusy={mergeBusy}
+        onMergeTracks={handleMergeTracks}
       />
 
       {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
-      <section className="download-tasks" aria-label="全局下载任务">
+      <section className="download-tasks" aria-label={t("全局下载任务")}>
           <div className="summary download-tasks-head">
-            <span>其他下载任务 {visibleTasks.length}</span>
+            <span>{t("其他下载任务 ")}{visibleTasks.length}</span>
           </div>
 
           <div className="download-task-controls">
@@ -1543,19 +1628,19 @@ export default function App() {
               disabled={!clearableTasks.length || bulkClearConfirmation !== null || isBulkClearing}
               onClick={openBulkClearConfirmation}
             >
-              {isBulkClearing ? "正在清理…" : `清理已完成记录（${clearableTasks.length}）`}
+              {isBulkClearing ? t("正在清理…") : `${t("清理已完成记录（")}${clearableTasks.length}${t("）")}`}
             </button>
           </div>
 
           {bulkClearConfirmation && (
             <div className="download-task-confirm" role="group" aria-labelledby="bulk-clear-heading">
-              <strong id="bulk-clear-heading">确认清理已完成记录</strong>
-              <p>范围：打开确认时符合条件的 {bulkClearConfirmation.tasks.length} 项任务。</p>
-              <p>直链仅移除扩展任务记录；流媒体还会清除分片缓存，清理后无法从扩展重新导出。不会删除已保存的文件，也不会清除浏览器下载历史。</p>
+              <strong id="bulk-clear-heading">{t("确认清理已完成记录")}</strong>
+              <p>{t("范围：打开确认时符合条件的 ")}{bulkClearConfirmation.tasks.length}{t(" 项任务。")}</p>
+              <p>{t("直链仅移除扩展任务记录；流媒体还会清除分片缓存，清理后无法从扩展重新导出。不会删除已保存的文件，也不会清除浏览器下载历史。")}</p>
               <div className="download-task-confirm-actions">
-                <button type="button" onClick={() => setBulkClearConfirmation(null)}>取消</button>
+                <button type="button" onClick={() => setBulkClearConfirmation(null)}>{t("取消")}</button>
                 <button type="button" className="download-task-confirm-clear" onClick={() => void confirmBulkClear()}>
-                  确认清理
+                  {t("确认清理")}
                 </button>
               </div>
             </div>
@@ -1563,7 +1648,7 @@ export default function App() {
 
           {bulkClearMessage && <p className="status" role="status">{bulkClearMessage}</p>}
           {visibleTasks.length === 0 && (
-            <p className="download-task-empty">{globalTasks.length ? "任务均在上方视频卡片中显示。" : "暂无下载任务。"}</p>
+            <p className="download-task-empty">{globalTasks.length ? t("任务均在上方视频卡片中显示。") : t("暂无下载任务。")}</p>
           )}
 
           <div className="download-task-list">
@@ -1630,7 +1715,7 @@ export default function App() {
       </StreamOriginalTs.Provider>
 
       <footer className="app-footer">
-        {APP_VERSION} · MP4 / WebM / FLV / HLS / DASH（预览）
+        {APP_VERSION} · MP4 / WebM / FLV / HLS / DASH{t("（预览）")}
       </footer>
     </div>
   );

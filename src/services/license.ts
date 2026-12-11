@@ -10,6 +10,7 @@ import type {
   PaidLicenseTier,
 } from "../types/license";
 import { TS_EXPORT_DEFAULT_MIB, TS_EXPORT_MAX_MIB } from "./tsTransmux";
+import { t } from "./uiI18n";
 
 export const LICENSE_STORAGE_KEY = "licenseState";
 
@@ -25,8 +26,19 @@ export const TIER_VOD_CONCURRENCY: Record<LicenseTier, number> = {
   premium: 3,
 };
 
+/** 无清单音视频合并的输出体积上限（字节）：免费 512 MiB、会员 2 GiB、高级 4 GiB。 */
+export const TRACK_MERGE_LIMITS: Record<LicenseTier, number> = {
+  free: 512 * 1024 * 1024,
+  member: 2 * 1024 * 1024 * 1024,
+  premium: 4 * 1024 * 1024 * 1024,
+};
+
+export function trackMergeLimitBytes(tier: LicenseTier): number {
+  return TRACK_MERGE_LIMITS[tier] ?? TRACK_MERGE_LIMITS.free;
+}
+
 /** 部署后回填正式 workers.dev 域名；开发用 VITE_LICENSE_API_BASE 覆盖。 */
-export const DEFAULT_LICENSE_API_BASE = "https://vd-licenses.placeholder.workers.dev";
+export const DEFAULT_LICENSE_API_BASE = "https://vd-license.streamsnag.workers.dev";
 
 export function licenseApiBase(): string {
   const override = import.meta.env.VITE_LICENSE_API_BASE;
@@ -106,9 +118,9 @@ export function tierBudgetCeiling(tier: LicenseTier): { segment: number; input: 
 }
 
 export function tierLabel(tier: LicenseTier): string {
-  if (tier === "premium") return "高级会员";
-  if (tier === "member") return "会员";
-  return "免费版";
+  if (tier === "premium") return t("高级会员");
+  if (tier === "member") return t("会员");
+  return t("免费版");
 }
 
 /** 统一的门控拒绝回包（error 为完整中文文案）。 */

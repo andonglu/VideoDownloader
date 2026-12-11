@@ -44,10 +44,13 @@ function constantTimeEqual(a: string, b: string): boolean {
 }
 
 function isAuthorized(request: Request, env: Env): boolean {
+  const expected = env.ADMIN_TOKEN;
+  // 未配置密钥时一律拒绝，避免 "Bearer undefined" 命中未定义变量。
+  if (typeof expected !== "string" || expected.length === 0) return false;
   const header = request.headers.get("Authorization") ?? "";
   const prefix = "Bearer ";
   if (!header.startsWith(prefix)) return false;
-  return constantTimeEqual(header.slice(prefix.length), env.ADMIN_TOKEN);
+  return constantTimeEqual(header.slice(prefix.length), expected);
 }
 
 async function readJsonBody(request: Request): Promise<{ ok: true; body: unknown } | { ok: false; error: string }> {

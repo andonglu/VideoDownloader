@@ -6,6 +6,7 @@
  */
 import { canBulkClearUnifiedTask, canConfirmUnifiedTask } from "./taskHistory";
 import { isDownloadEngineKind } from "./taskRegistry";
+import { t } from "./uiI18n";
 import {
   toTaskListPhase,
   type DownloadEngineKind,
@@ -52,9 +53,9 @@ export function engineKindLabel(kind: DownloadEngineKind): string {
     case "dash":
       return "DASH";
     case "hls-live":
-      return "直播";
+      return t("直播");
     case "direct":
-      return "文件";
+      return t("文件");
   }
 }
 
@@ -65,7 +66,7 @@ export function isAudioOnlyDashTask(task: DashDownloadTask): boolean {
 export function unifiedTaskKindLabel(item: UnifiedDownloadTask): string {
   const engine = engineKindLabel(item.kind);
   return item.kind === "dash" && isAudioOnlyDashTask(item.task)
-    ? `${engine} · 纯音频`
+    ? `${engine} · ${t("纯音频")}`
     : engine;
 }
 

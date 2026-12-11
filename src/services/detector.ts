@@ -167,6 +167,7 @@ function structuredVideoTitles(): Map<string, string | null> {
 export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
   const scopes: (Document | ShadowRoot)[] = [document];
   const titles = new Map<string, string | null>();
+  let msePlayback = false;
 
   for (let index = 0; index < scopes.length; index++) {
     for (const element of scopes[index].querySelectorAll("*")) {
@@ -188,6 +189,9 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
           height: element.videoHeight,
           duration: element.duration,
         });
+      } else if (url.startsWith("blob:")) {
+        // blob: 地址说明页面用 MSE 自行喂流，被动检测拿不到真实资源地址。
+        msePlayback = true;
       }
 
       element.querySelectorAll("source").forEach((source) => {
@@ -197,7 +201,7 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
       });
     }
   }
-  return titles;
+  return { titles, msePlayback };
 }
 
 /** 第二层：扫描 Performance 资源 */
@@ -228,15 +232,17 @@ export function scanPerformanceResources(
 export function collectVideos(
   minStartTime = 0,
   onShadowRoot?: (root: ShadowRoot) => void
-): DetectedVideo[] {
+): { videos: DetectedVideo[]; msePlayback: boolean } {
   scanPerformanceResources(minStartTime);
-  const elementTitles = scanVideoElements(onShadowRoot);
+  const { titles: elementTitles, msePlayback } = scanVideoElements(onShadowRoot);
   const structuredTitles = structuredVideoTitles();
 
-  return Array.from(resourceCache.values(), (video) => ({
+  const videos = Array.from(resourceCache.values(), (video) => ({
     ...video,
     videoTitle: elementTitles.has(video.url) ? elementTitles.get(video.url) : structuredTitles.get(video.url),
   })).sort((a, b) => b.detectedAt - a.detectedAt);
+
+  return { videos, msePlayback };
 }
 
 /** SPA 路由切换时清理旧页面 */

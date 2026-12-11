@@ -16,9 +16,15 @@ import type { LiveRecordingTask } from "../types/live";
 import type { LicenseTier } from "../types/license";
 import type { UnifiedDownloadTask } from "../types/task";
 import { latestDirectTasksForTab } from "../services/taskListView";
+import { pickTrackMergePair, type TrackMergePair } from "../services/trackMerge";
+import { t } from "../services/uiI18n";
 
 interface Props {
   videos: DetectedVideo[];
+  /** 页面用 blob: 地址喂流（MSE 播放），被动检测拿不到资源。 */
+  msePlayback: boolean;
+  /** 当前标签页已开启网络识别。 */
+  networkDetectionEnabled: boolean;
   filenameDrafts: ReadonlyMap<string, string>;
   onFilenameDraftChange: (url: string, draft: string | null) => void;
   currentTabId: number | null;
@@ -52,10 +58,14 @@ interface Props {
   ) => void;
   onLiveAction: LiveTaskActionHandler;
   licenseTier: LicenseTier;
+  mergeBusy: boolean;
+  onMergeTracks: (pair: TrackMergePair) => void;
 }
 
 export function VideoList({
   videos,
+  msePlayback,
+  networkDetectionEnabled,
   filenameDrafts,
   onFilenameDraftChange,
   currentTabId,
@@ -78,20 +88,45 @@ export function VideoList({
   onLiveRecord,
   onLiveAction,
   licenseTier,
+  mergeBusy,
+  onMergeTracks,
 }: Props) {
   if (videos.length === 0) {
     return (
       <div className="empty-hint">
         <div className="empty-icon">◉</div>
-        <p>暂未发现视频资源</p>
-        <span>播放网页中的视频，检测结果会自动更新。</span>
+        <p>{t("暂未发现视频资源")}</p>
+        {msePlayback && (
+          <span>
+            {networkDetectionEnabled
+              ? t("已开启网络识别：请重新播放或拖动进度条，触发新的媒体请求后再查看。")
+              : t("该页面使用 MSE 播放，被动检测无法获取地址；点击上方「开启网络识别」后重新播放即可识别。")}
+          </span>
+        )}
+        <span>{t("播放网页中的视频，检测结果会自动更新。")}</span>
+        <span>{t("刚安装或更新扩展后需刷新页面；加密流（DRM）无法下载。")}</span>
       </div>
     );
   }
 
   const directTasks = latestDirectTasksForTab(unifiedTasks, currentTabId);
+  const mergePair = pickTrackMergePair(videos);
+
   return (
     <div className="video-list">
+      {mergePair ? (
+        <div className="merge-tracks">
+          <span>{t("检测到独立的视频轨与音频轨，可合并为一个 MP4")}</span>
+          <button
+            type="button"
+            className="merge-tracks-btn"
+            disabled={mergeBusy}
+            onClick={() => onMergeTracks(mergePair)}
+          >
+            {mergeBusy ? t("合并中…") : t("合并下载为 MP4")}
+          </button>
+        </div>
+      ) : null}
       {videos.map((video) => (
         <VideoCard
           key={video.id}

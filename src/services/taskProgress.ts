@@ -11,6 +11,7 @@ import {
   type TaskProgressView,
   type UnifiedDownloadTask,
 } from "../types/task";
+import { t } from "./uiI18n";
 
 export const RATE_WINDOW_MS = 8_000;
 export const MIN_SAMPLE_GAP_MS = 200;
@@ -100,11 +101,11 @@ export class TaskRateTracker {
 export const popupRateTracker = new TaskRateTracker();
 
 export function normalizeErrorMessage(value: unknown): string {
-  if (value === undefined || value === null) return "未知错误";
+  if (value === undefined || value === null) return t("未知错误");
 
   if (typeof value === "string") {
     const text = value.replace(/\s+/g, " ").trim();
-    return text.length > 0 ? text : "未知错误";
+    return t(text.length > 0 ? text : "未知错误");
   }
 
   if (value instanceof Error) {
@@ -119,8 +120,8 @@ export function normalizeErrorMessage(value: unknown): string {
   }
 
   const text = String(value).replace(/\s+/g, " ").trim();
-  if (!text || text === "[object Object]") return "未知错误";
-  return text;
+  if (!text || text === "[object Object]") return t("未知错误");
+  return t(text);
 }
 
 function errorPrefix(item: UnifiedDownloadTask, source: string): string {
@@ -319,7 +320,7 @@ export function formatRate(bytesPerSecond: number): string {
 
 export function formatEta(etaSeconds: number): string {
   if (!Number.isFinite(etaSeconds) || etaSeconds < 0) return "";
-  if (etaSeconds < 1) return "剩余不足 1 秒";
+  if (etaSeconds < 1) return t("剩余不足 1 秒");
 
   const total = Math.round(etaSeconds);
   const hours = Math.floor(total / 3600);
@@ -328,17 +329,17 @@ export function formatEta(etaSeconds: number): string {
 
   if (hours > 0) {
     return minutes > 0
-      ? `剩余约 ${hours} 小时 ${minutes} 分`
-      : `剩余约 ${hours} 小时`;
+      ? `${t("剩余约 ")}${hours}${t(" 小时 ")}${minutes}${t(" 分")}`
+      : `${t("剩余约 ")}${hours}${t(" 小时")}`;
   }
 
   if (minutes > 0) {
     return seconds > 0
-      ? `剩余约 ${minutes} 分 ${seconds} 秒`
-      : `剩余约 ${minutes} 分`;
+      ? `${t("剩余约 ")}${minutes}${t(" 分 ")}${seconds}${t(" 秒")}`
+      : `${t("剩余约 ")}${minutes}${t(" 分")}`;
   }
 
-  return `剩余约 ${seconds} 秒`;
+  return `${t("剩余约 ")}${seconds}${t(" 秒")}`;
 }
 
 export function formatTaskProgressLine(

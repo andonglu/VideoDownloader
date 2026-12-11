@@ -59,6 +59,7 @@ import {
   isEncryptedManifest,
   pickAutoRepresentation,
 } from "../services/dashSelection";
+import { t } from "../services/uiI18n";
 
 export type HlsTaskActionHandler = (
   task: HlsDownloadTask,
@@ -124,8 +125,8 @@ function formatDuration(seconds?: number): string | null {
   const s = total % 60;
 
   return m > 0
-    ? `${m} 分 ${s} 秒`
-    : `${s} 秒`;
+    ? `${m}${t(" 分 ")}${s}${t(" 秒")}`
+    : `${s}${t(" 秒")}`;
 }
 
 const KIND_LABEL: Record<DetectedVideo["kind"], string> = {
@@ -142,7 +143,7 @@ function formatBandwidth(value?: number): string {
     !Number.isFinite(value) ||
     value <= 0
   ) {
-    return "未知";
+    return t("未知");
   }
 
   return `${(value / 1_000_000).toFixed(2)} Mbps`;
@@ -150,15 +151,15 @@ function formatBandwidth(value?: number): string {
 
 function formatPlaylistDuration(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) {
-    return "未知";
+    return t("未知");
   }
 
   const minutes = Math.floor(seconds / 60);
   const remaining = (seconds % 60).toFixed(1);
 
   return minutes > 0
-    ? `${minutes} 分 ${remaining} 秒`
-    : `${remaining} 秒`;
+    ? `${minutes}${t(" 分 ")}${remaining}${t(" 秒")}`
+    : `${remaining}${t(" 秒")}`;
 }
 
 function HlsDetails({
@@ -176,7 +177,7 @@ function HlsDetails({
     return (
       <div className="hls-panel">
         <div className="hls-status">
-          正在获取 M3U8 播放列表…
+          {t("正在获取 M3U8 播放列表…")}
         </div>
       </div>
     );
@@ -186,10 +187,10 @@ function HlsDetails({
     return (
       <div className="hls-panel hls-error">
         <div className="hls-section-title">
-          M3U8 解析失败
+          {t("M3U8 解析失败")}
         </div>
         <div>
-          HTTP 状态：{result.httpStatus ?? "未知"}
+          {t("HTTP 状态：")}{result.httpStatus ?? t("未知")}
         </div>
         <div className="hls-error-text">
           {normalizeErrorMessage(result.error)}
@@ -231,10 +232,10 @@ function DashTrack({
 
   const describe = (representation: DashRepresentation): string => {
     const label = kind === "audio"
-      ? "音轨"
+      ? t("音轨")
       : representation.width && representation.height
         ? `${representation.width}×${representation.height}`
-        : "分辨率未知";
+        : t("分辨率未知");
 
     return `${label} · ${formatBandwidth(representation.bandwidth)}`;
   };
@@ -242,8 +243,8 @@ function DashTrack({
   return (
     <>
       <div className="dash-section-label">
-        {kind === "video" ? "视频清晰度" : "音轨"}（
-        {adaptation.representations.length}）
+        {kind === "video" ? t("视频清晰度") : t("音轨")}{t("（")}
+        {adaptation.representations.length}{t("）")}
       </div>
 
       <div className="dash-tracks">
@@ -264,8 +265,8 @@ function DashTrack({
 
           <div className="dash-track-body">
             <div className="dash-track-top">
-              <strong>自动（最高码率）</strong>
-              <span>{auto ? describe(auto) : "无可用轨道"}</span>
+              <strong>{t("自动（最高码率）")}</strong>
+              <span>{auto ? describe(auto) : t("无可用轨道")}</span>
             </div>
           </div>
         </label>
@@ -326,7 +327,7 @@ function DashDetails({
   if (!result) {
     return (
       <div className="dash-panel">
-        <div className="dash-status">正在获取 MPD 清单…</div>
+        <div className="dash-status">{t("正在获取 MPD 清单…")}</div>
       </div>
     );
   }
@@ -334,8 +335,8 @@ function DashDetails({
   if (!result.ok || !result.manifest) {
     return (
       <div className="dash-panel dash-error">
-        <div className="dash-section-title">MPD 解析失败</div>
-        <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
+        <div className="dash-section-title">{t("MPD 解析失败")}</div>
+        <div>{t("HTTP 状态：")}{result.httpStatus ?? t("未知")}</div>
         <div className="dash-error-text">
           {normalizeErrorMessage(result.error)}
         </div>
@@ -359,24 +360,24 @@ function DashDetails({
   return (
     <div className="dash-panel">
       <div className="dash-section-title">
-        DASH 清单 · MPD
+        {t("DASH 清单 · MPD")}
       </div>
 
       <div className="dash-overview">
         <span>
-          时长{" "}
+          {t("时长")}{" "}
           {duration === undefined
-            ? "未知"
+            ? t("未知")
             : formatPlaylistDuration(duration)}
         </span>
         {!audioOnly && (
-          <span>视频 {videoTrack?.representations.length ?? 0}</span>
+          <span>{t("视频 ")}{videoTrack?.representations.length ?? 0}</span>
         )}
         <span>
-          音轨 {audioTrack?.representations.length ?? 0}
+          {t("音轨 ")}{audioTrack?.representations.length ?? 0}
         </span>
         {encrypted && (
-          <span className="dash-tag">已加密（CENC）</span>
+          <span className="dash-tag">{t("已加密（CENC）")}</span>
         )}
       </div>
 
@@ -388,7 +389,7 @@ function DashDetails({
           onSelect={(id) => onSelectRepresentation("video", id)}
         />
       ) : !audioOnly && (
-        <div className="dash-empty">清单中没有视频轨道</div>
+        <div className="dash-empty">{t("清单中没有视频轨道")}</div>
       )}
 
       {audioTrack && (
@@ -426,9 +427,9 @@ function MasterDetails({
     ? `${
         autoVariant.resolution
           ? `${autoVariant.resolution.width}×${autoVariant.resolution.height}`
-          : "分辨率未知"
+          : t("分辨率未知")
       } · ${formatBandwidth(autoVariant.bandwidth)}`
-    : "无可用变体";
+    : t("无可用变体");
 
   // 当前生效的 Variant：手动选择优先，否则回落到自动目标。
   const effectiveVariantUri =
@@ -437,16 +438,16 @@ function MasterDetails({
   return (
     <>
       <div className="hls-section-title">
-        主播放列表 · Master Playlist
+        {t("主播放列表 · Master Playlist")}
       </div>
 
       <div className="hls-section-label">
-        可用清晰度（{playlist.variants.length}）
+        {t("可用清晰度（")}{playlist.variants.length}{t("）")}
       </div>
 
       {playlist.variants.length === 0 ? (
         <div className="hls-empty">
-          未发现视频清晰度信息
+          {t("未发现视频清晰度信息")}
         </div>
       ) : (
         <div className="hls-variants">
@@ -466,7 +467,7 @@ function MasterDetails({
 
             <div className="hls-variant-body">
               <div className="hls-variant-top">
-                <strong>自动（最高码率）</strong>
+                <strong>{t("自动（最高码率）")}</strong>
                 <span>{autoLabel}</span>
               </div>
             </div>
@@ -475,7 +476,7 @@ function MasterDetails({
           {playlist.variants.map((variant, index) => {
             const resolution = variant.resolution
               ? `${variant.resolution.width}×${variant.resolution.height}`
-              : "分辨率未知";
+              : t("分辨率未知");
 
             return (
               <label
@@ -506,12 +507,12 @@ function MasterDetails({
                   </div>
 
                   <div className="hls-variant-meta">
-                    峰值带宽：{formatBandwidth(variant.bandwidth)}
+                    {t("峰值带宽：")}{formatBandwidth(variant.bandwidth)}
                   </div>
 
                   {variant.averageBandwidth !== undefined && (
                     <div className="hls-variant-meta">
-                      平均带宽：
+                      {t("平均带宽：")}
                       {formatBandwidth(variant.averageBandwidth)}
                     </div>
                   )}
@@ -531,12 +532,12 @@ function MasterDetails({
       )}
 
       <div className="hls-section-label">
-        音轨（{audioTracks.length}）
+        {t("音轨（")}{audioTracks.length}{t("）")}
       </div>
 
       {audioTracks.length === 0 ? (
         <div className="hls-empty">
-          未声明独立音轨，音频可能封装在视频变体中。
+          {t("未声明独立音轨，音频可能封装在视频变体中。")}
         </div>
       ) : (
         audioTracks.map((track, index) => (
@@ -547,10 +548,10 @@ function MasterDetails({
             <strong>{track.name}</strong>
             {track.language && <span>{track.language}</span>}
             {track.isDefault && (
-              <span className="hls-tag">默认</span>
+              <span className="hls-tag">{t("默认")}</span>
             )}
             {track.autoselect && (
-              <span className="hls-tag">自动选择</span>
+              <span className="hls-tag">{t("自动选择")}</span>
             )}
           </div>
         ))
@@ -576,17 +577,17 @@ function VariantPlaylist({
   return (
     <div className="hls-subplaylist" data-variant-uri={uri}>
       <div className="hls-section-label">
-        子播放列表{auto ? "（自动目标）" : ""}
+        {t("子播放列表")}{auto ? t("（自动目标）") : ""}
       </div>
 
       {!result ? (
         <div className="hls-status">
-          正在获取子播放列表（{name}）…
+          {t("正在获取子播放列表（")}{name}{t("）…")}
         </div>
       ) : !result.ok || !result.playlist ? (
         <div className="hls-subplaylist-error">
-          <div>子播放列表获取失败</div>
-          <div>HTTP 状态：{result.httpStatus ?? "未知"}</div>
+          <div>{t("子播放列表获取失败")}</div>
+          <div>{t("HTTP 状态：")}{result.httpStatus ?? t("未知")}</div>
           <div className="hls-error-text">
             {normalizeErrorMessage(result.error)}
           </div>
@@ -595,8 +596,8 @@ function VariantPlaylist({
         <MediaDetails playlist={result.playlist} />
       ) : (
         <div className="hls-subplaylist-summary">
-          已获取子播放列表（{name}）· 主播放列表 ·{" "}
-          {result.playlist.variants.length} 个变体
+          {t("已获取子播放列表（")}{name}{t("）· 主播放列表 · ")}
+          {result.playlist.variants.length}{t(" 个变体")}
         </div>
       )}
     </div>
@@ -622,21 +623,21 @@ function MediaDetails({
 }) {
   let status: string;
   if (playlist.playlistType === "VOD") {
-    status = "VOD · 点播";
+    status = t("VOD · 点播");
   } else if (playlist.playlistType === "EVENT") {
     status = playlist.endList
-      ? "EVENT · 已结束"
-      : "EVENT · 动态列表";
+      ? t("EVENT · 已结束")
+      : t("EVENT · 动态列表");
   } else if (playlist.endList) {
-    status = "VOD · 已结束";
+    status = t("VOD · 已结束");
   } else {
-    status = "动态列表 · 可能为直播";
+    status = t("动态列表 · 可能为直播");
   }
 
   return (
     <>
       <div className="hls-section-title">
-        媒体播放列表 · Media Playlist
+        {t("媒体播放列表 · Media Playlist")}
       </div>
 
       <div className="hls-media-status">{status}</div>
@@ -705,14 +706,14 @@ function HlsOutputSave({
     <>
       {output.canChoose && (
         <label>
-          输出格式 {" "}
+          {t("输出格式")} {" "}
           <select
             value={format}
             onChange={(event) => setFormat(event.target.value === "mp4" ? "mp4" : "original")}
           >
-            <option value="original">{output.originalLabel}</option>
+            <option value="original">{t(output.originalLabel)}</option>
             <option value="mp4" disabled={!mp4Allowed}>
-              {mp4Allowed ? "MP4（转封装）" : "MP4（转封装，需会员）"}
+              {mp4Allowed ? t("MP4（转封装）") : t("MP4（转封装，需会员）")}
             </option>
           </select>
         </label>
@@ -724,11 +725,11 @@ function HlsOutputSave({
         onClick={() => onSave(output.canChoose ? format : output.format)}
       >
         {format === "mp4"
-          ? output.retry ? "重试保存 MP4" : "保存 MP4"
-          : `${output.retry ? "重试保存" : "保存"}${output.originalLabel}`}
+          ? output.retry ? t("重试保存 MP4") : t("保存 MP4")
+          : t(`${output.retry ? "重试保存" : "保存"}${output.originalLabel}`)}
       </button>
       {mp4Locked && (
-        <div className="license-hint">MP4 转封装需会员，请在「会员」面板激活密钥。</div>
+        <div className="license-hint">{t("MP4 转封装需会员，请在「会员」面板激活密钥。")}</div>
       )}
       {output.offerOriginalTs && (
         <button
@@ -736,7 +737,7 @@ function HlsOutputSave({
           className="hls-download-action hls-download-save-original-ts"
           onClick={onSaveOriginalTs}
         >
-          保存原始 TS（无需重新下载）
+          {t("保存原始 TS（无需重新下载）")}
         </button>
       )}
     </>
@@ -766,8 +767,8 @@ function useStreamTsControls(engine: StreamTsEngine, task: StreamTsTask) {
   const pending = stream?.pending.has(`${engine}:${task.id}`) ?? false;
   const streaming = task.tsExportAttempt?.mode === "stream";
   const progress = streaming
-    ? task.tsExportAttempt?.cancellable ? "正在流式保存原始 TS…" : "流式保存正在收尾…"
-    : pending ? "正在处理流式保存请求…" : null;
+    ? task.tsExportAttempt?.cancellable ? t("正在流式保存原始 TS…") : t("流式保存正在收尾…")
+    : pending ? t("正在处理流式保存请求…") : null;
   return {
     pending,
     progress,
@@ -795,7 +796,7 @@ function CancelTsExportButton({ task, engine, onCancel }: {
       disabled={cancelling}
       onClick={onCancel}
     >
-      {cancelling ? `正在取消${operation}…` : `取消${operation}`}
+      {t(cancelling ? `正在取消${operation}…` : `取消${operation}`)}
     </button>
   );
 }
@@ -811,15 +812,15 @@ function actionsFor(task: HlsDownloadTask, showSave: boolean): {
 
   if (task.status === "downloading" || task.status === "queued") {
     return [
-      { key: "pause", label: "暂停" },
-      { key: "cancel", label: "取消" },
+      { key: "pause", label: t("暂停") },
+      { key: "cancel", label: t("取消") },
     ];
   }
 
   if (task.status === "paused") {
     return [
-      { key: "resume", label: "继续" },
-      { key: "cancel", label: "取消" },
+      { key: "resume", label: t("继续") },
+      { key: "cancel", label: t("取消") },
     ];
   }
 
@@ -830,13 +831,13 @@ function actionsFor(task: HlsDownloadTask, showSave: boolean): {
     }[] =
       task.status === "failed"
         ? [
-            { key: "resume", label: "重试" },
-            { key: "cancel", label: "取消" },
+            { key: "resume", label: t("重试") },
+            { key: "cancel", label: t("取消") },
           ]
         : [];
 
     if (canDeleteUnifiedTask(wrapHlsTask(task))) {
-      actions.push({ key: "delete", label: "删除" });
+      actions.push({ key: "delete", label: t("删除") });
     }
 
     return actions;
@@ -851,7 +852,7 @@ function actionsFor(task: HlsDownloadTask, showSave: boolean): {
   }[] = [];
 
   if (canConfirmUnifiedTask(item)) {
-    actions.push({ key: "confirm-save", label: "确认保存结果" });
+    actions.push({ key: "confirm-save", label: t("确认保存结果") });
   }
   const reexport = showSave ? null : reexportActionLabel(item);
   if (reexport) {
@@ -859,7 +860,7 @@ function actionsFor(task: HlsDownloadTask, showSave: boolean): {
   }
 
   if (canDeleteUnifiedTask(item)) {
-    actions.push({ key: "delete", label: "删除" });
+    actions.push({ key: "delete", label: t("删除") });
   }
 
   return actions;
@@ -901,11 +902,11 @@ function LocateSavedDownload({ id }: { id: number }) {
           setLocating(false);
         }}
       >
-        在文件夹中显示
+        {t("在文件夹中显示")}
       </button>
       {missing && (
         <div className="save-product-location-error" role="status">
-          无法定位文件：下载记录不可用或文件已不存在。
+          {t("无法定位文件：下载记录不可用或文件已不存在。")}
         </div>
       )}
     </>
@@ -928,19 +929,19 @@ function SaveProductRow({
   let result: string;
   switch (product.status) {
     case "saving":
-      result = "正在保存…";
+      result = t("正在保存…");
       break;
     case "unknown":
-      result = "保存结果待确认";
+      result = t("保存结果待确认");
       break;
     case "failed":
-      result = `保存失败：${normalizeErrorMessage(product.error)}`;
+      result = `${t("保存失败：")}${normalizeErrorMessage(product.error)}`;
       break;
     case "saved": {
       const bytes = product.bytes ?? fallbackBytes;
       result = bytes === undefined
-        ? "已保存"
-        : `已保存（${formatBytes(bytes)}${product.integrity ? `，${product.integrity}` : ""}）`;
+        ? t("已保存")
+        : `${t("已保存（")}${formatBytes(bytes)}${product.integrity ? `${t("，")}${t(product.integrity)}` : ""}${t("）")}`;
       break;
     }
   }
@@ -950,12 +951,12 @@ function SaveProductRow({
     <div className="save-product" data-save-product={track} data-save-status={product.status}>
       <div>{summary} · {result}</div>
       <div>
-        {fileLabel ?? (track === "video" ? "视频文件" : track === "audio" ? "独立音轨文件" : "文件")}
+        {fileLabel ?? (track === "video" ? t("视频文件") : track === "audio" ? t("独立音轨文件") : t("文件"))}
         {actualFilename
-          ? <>：<span data-save-actual-filename>{actualFilename}</span></>
+          ? <>{t("：")}<span data-save-actual-filename>{actualFilename}</span></>
           : product.filename
-            ? <>（请求名）：<span data-save-requested-filename>{product.filename}</span></>
-            : "：文件名未知"}
+            ? <>{t("（请求名）：")}<span data-save-requested-filename>{product.filename}</span></>
+            : t("：文件名未知")}
       </div>
       {product.status === "saved" && isChromeDownloadId(product.chromeDownloadId) && (
         <LocateSavedDownload key={product.chromeDownloadId} id={product.chromeDownloadId} />
@@ -971,23 +972,23 @@ function audioText(task: HlsDownloadTask): string {
   if (!audio) return "";
 
   const head =
-    `独立音轨 ${audio.name}` +
-    `（${audio.completed}/${audio.total}，` +
-    `${formatBytes(audio.bytes)}）`;
+    `${t("独立音轨 ")}${audio.name}` +
+    `${t("（")}${audio.completed}/${audio.total}${t("，")}` +
+    `${formatBytes(audio.bytes)}${t("）")}`;
 
   if (audio.status === "downloading") {
-    return `${head} · 下载中…`;
+    return `${head}${t(" · 下载中…")}`;
   }
 
   if (audio.status === "failed") {
-    return `${head} · 下载失败：${
+    return `${head}${t(" · 下载失败：")}${
       normalizeErrorMessage(audio.error)
     }`;
   }
 
   // 已与视频复用为单个 MP4：音轨不再单独保存
   if (task.merge?.remuxed) {
-    return `${head} · 已复用进视频文件`;
+    return `${head}${t(" · 已复用进视频文件")}`;
   }
 
   return head;
@@ -1013,46 +1014,46 @@ export function HlsDownloadStatus({
 
   switch (task.status) {
     case "queued":
-      text = "准备下载分片…";
+      text = t("准备下载分片…");
       break;
 
     case "downloading":
       text =
-        `下载分片 ${task.completed}/${task.total}` +
+        `${t("下载分片 ")}${task.completed}/${task.total}` +
         ` · ${formatBytes(task.bytes)}`;
       break;
 
     case "paused":
       text =
-        `已暂停（${task.completed}/${task.total}，` +
-        `${formatBytes(task.bytes)}）`;
+        `${t("已暂停（")}${task.completed}/${task.total}${t("，")}` +
+        `${formatBytes(task.bytes)}${t("）")}`;
       break;
 
     case "canceled":
-      text = "已取消";
+      text = t("已取消");
       break;
 
     case "completed": {
       const merge = task.merge;
       const base =
-        `分片下载完成（${task.completed}/${task.total}，` +
-        `${formatBytes(task.bytes)}）`;
+        `${t("分片下载完成（")}${task.completed}/${task.total}${t("，")}` +
+        `${formatBytes(task.bytes)}${t("）")}`;
 
       if (merge?.status === "merging") {
-        text = `${base} · 正在合并…`;
+        text = `${base}${t(" · 正在合并…")}`;
       } else if (merge?.status === "failed") {
-        text = `${base} · 合并失败：${
+        text = `${base}${t(" · 合并失败：")}${
           normalizeErrorMessage(merge.error)
         }`;
       } else if (merge?.status !== "merged") {
         text = base;
       } else {
         const merged = merge.remuxed
-          ? `已复用（视频 + 音轨，${
+          ? `${t("已复用（视频 + 音轨，")}${
               merge.segmentCount ?? task.completed
-            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`
-          : `已合并（${merge.segmentCount ?? task.completed} 个分片，` +
-            `${formatBytes(merge.bytes ?? 0)}）· ` +
+            }${t(" 个分片，")}${formatBytes(merge.bytes ?? 0)}${t("）· MP4")}`
+          : `${t("已合并（")}${merge.segmentCount ?? task.completed}${t(" 个分片，")}` +
+            `${formatBytes(merge.bytes ?? 0)}${t("）· ")}` +
             `${merge.format === "fmp4" ? "MP4" : "TS"}`;
 
         text = merged;
@@ -1061,7 +1062,7 @@ export function HlsDownloadStatus({
     }
 
     default:
-      text = `下载失败：${normalizeErrorMessage(task.error)}`;
+      text = `${t("下载失败：")}${normalizeErrorMessage(task.error)}`;
   }
 
   const percent =
@@ -1098,14 +1099,14 @@ export function HlsDownloadStatus({
       {(task.audio || task.audioExport) && (
         <div className="hls-download-audio">
           {!task.merge?.remuxed && task.audioExport
-            ? <SaveProductRow track="audio" product={task.audioExport} summary={audioText(task) || "独立音轨"} fallbackBytes={task.audio?.bytes} />
+            ? <SaveProductRow track="audio" product={task.audioExport} summary={audioText(task) || t("独立音轨")} fallbackBytes={task.audio?.bytes} />
             : audioText(task)}
         </div>
       )}
 
       {task.retries > 0 && (
         <div className="hls-download-retry">
-          已重试 {task.retries} 次
+          {t("已重试 ")}{task.retries}{t(" 次")}
         </div>
       )}
 
@@ -1117,7 +1118,7 @@ export function HlsDownloadStatus({
 
       {stream.progress && <div role="status">{stream.progress}</div>}
       {stream.start && (
-        <div className="hls-download-text">仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。</div>
+        <div className="hls-download-text">{t("仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。")}</div>
       )}
       {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || stream.start) && (
         <div className="hls-download-actions">
@@ -1133,7 +1134,7 @@ export function HlsDownloadStatus({
           )}
           {stream.start && (
             <button type="button" className="hls-download-action hls-download-stream-original-ts" onClick={stream.start}>
-              流式保存原始 TS
+              {t("流式保存原始 TS")}
             </button>
           )}
           {actions.map((action) => (
@@ -1142,7 +1143,7 @@ export function HlsDownloadStatus({
               type="button"
               className={`hls-download-action hls-download-${action.key}`}
               disabled={action.key === "export" && mp4RetryLocked}
-              title={action.key === "export" && mp4RetryLocked ? "MP4 转封装需会员" : undefined}
+              title={action.key === "export" && mp4RetryLocked ? t("MP4 转封装需会员") : undefined}
               onClick={() => onAction(task, action.key)}
             >
               {action.label}
@@ -1160,9 +1161,9 @@ function TaskDeleteImpact({ direct = false }: { direct?: boolean }) {
   return (
     <p className="task-delete-impact">
       {direct
-        ? "删除仅移除扩展任务记录。"
-        : "删除会移除扩展任务记录和分片缓存，之后无法从扩展重新导出。"}
-      已保存文件和浏览器下载历史不受影响。
+        ? t("删除仅移除扩展任务记录。")
+        : t("删除会移除扩展任务记录和分片缓存，之后无法从扩展重新导出。")}
+      {t("已保存文件和浏览器下载历史不受影响。")}
     </p>
   );
 }
@@ -1173,16 +1174,16 @@ function actionsForDirect(task: DirectDownloadTask): {
 }[] {
   const actions: { key: DirectDownloadAction; label: string }[] = [];
   if (task.status === "downloading") {
-    actions.push({ key: "pause", label: "暂停" });
-    actions.push({ key: "cancel", label: "取消" });
+    actions.push({ key: "pause", label: t("暂停") });
+    actions.push({ key: "cancel", label: t("取消") });
   } else if (task.status === "paused") {
-    actions.push({ key: "resume", label: "继续" });
-    actions.push({ key: "cancel", label: "取消" });
+    actions.push({ key: "resume", label: t("继续") });
+    actions.push({ key: "cancel", label: t("取消") });
   } else if (task.status === "queued") {
-    actions.push({ key: "cancel", label: "取消" });
+    actions.push({ key: "cancel", label: t("取消") });
   }
   if (canDeleteUnifiedTask(wrapDirectTask(task))) {
-    actions.push({ key: "delete", label: "删除" });
+    actions.push({ key: "delete", label: t("删除") });
   }
   return actions;
 }
@@ -1197,32 +1198,32 @@ export function DirectDownloadStatus({
   const item = wrapDirectTask(task);
   const sizeText =
     task.totalBytes
-      ? "（" + formatBytes(task.bytes) + " / " + formatBytes(task.totalBytes) + "）"
+      ? t("（") + formatBytes(task.bytes) + " / " + formatBytes(task.totalBytes) + t("）")
       : task.bytes > 0
-        ? "（" + formatBytes(task.bytes) + "）"
+        ? t("（") + formatBytes(task.bytes) + t("）")
         : "";
   let text: string;
   switch (task.status) {
     case "queued":
-      text = "等待下载空位…";
+      text = t("等待下载空位…");
       break;
     case "downloading":
-      text = "正在下载" + (task.filename ? " " + task.filename : "") + sizeText;
+      text = t("正在下载") + (task.filename ? " " + task.filename : "") + sizeText;
       break;
     case "paused":
       text =
-        "已暂停" +
+        t("已暂停") +
         (task.filename ? " " + task.filename : "") +
-        (task.bytes > 0 ? "（" + formatBytes(task.bytes) + "）" : "");
+        (task.bytes > 0 ? t("（") + formatBytes(task.bytes) + t("）") : "");
       break;
     case "completed":
-      text = "下载完成";
+      text = t("下载完成");
       break;
     case "canceled":
-      text = "已取消";
+      text = t("已取消");
       break;
     default:
-      text = "下载失败：" + normalizeErrorMessage(task.error);
+      text = t("下载失败：") + normalizeErrorMessage(task.error);
   }
 
   const percent =
@@ -1299,34 +1300,34 @@ export function LiveRecordingStatus({
   const text = (() => {
     switch (task.status) {
       case "queued":
-        return "等待录制空位…";
+        return t("等待录制空位…");
       case "starting":
-        return "正在启动录制…";
+        return t("正在启动录制…");
       case "observing":
-        return `识别中 · ${describeKind(task.kind)}`;
+        return `${t("识别中 · ")}${describeKind(task.kind)}`;
       case "recording":
-        return `录制中 · ${task.segments} 个分片${
+        return `${t("录制中 · ")}${task.segments}${t(" 个分片")}${
           task.audioSegments
-            ? `（视频 ${task.segments} · 音轨 ${task.audioSegments}）`
+            ? `${t("（视频 ")}${task.segments}${t(" · 音轨 ")}${task.audioSegments}${t("）")}`
             : ""
         } · ${formatBytes(task.bytes)}${
-          task.retries ? ` · 已重试 ${task.retries} 次` : ""
+          task.retries ? `${t(" · 已重试 ")}${task.retries}${t(" 次")}` : ""
         }`;
       case "paused":
-        return `已暂停 · ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
+        return `${t("已暂停 · ")}${task.segments}${t(" 个分片")} · ${formatBytes(task.bytes)}`;
       case "stopped": {
-        const base = `录制已停止 · 共 ${task.segments} 个分片 · ${formatBytes(task.bytes)}`;
+        const base = `${t("录制已停止 · 共 ")}${task.segments}${t(" 个分片")} · ${formatBytes(task.bytes)}`;
         const merge = task.merge
           ? task.merge.status === "merged"
-            ? ` · 已合并（${task.merge.segmentCount ?? task.segments} 片，${task.merge.format?.toUpperCase() ?? ""}${task.merge.remuxed ? "，音视频复用" : ""}）`
+            ? `${t(" · 已合并（")}${task.merge.segmentCount ?? task.segments}${t(" 片，")}${task.merge.format?.toUpperCase() ?? ""}${task.merge.remuxed ? t("，音视频复用") : ""}${t("）")}`
             : task.merge.status === "failed"
-              ? ` · 合并失败：${normalizeErrorMessage(task.merge.error)}`
-              : " · 合并中…"
+              ? `${t(" · 合并失败：")}${normalizeErrorMessage(task.merge.error)}`
+              : t(" · 合并中…")
           : "";
         return base + merge;
       }
       default:
-        return `录制失败：${normalizeErrorMessage(task.error)}`;
+        return `${t("录制失败：")}${normalizeErrorMessage(task.error)}`;
     }
   })();
 
@@ -1356,12 +1357,12 @@ export function LiveRecordingStatus({
   }
 
   const labels: Record<RecordingAction, string> = {
-    pause: "暂停",
-    resume: "继续",
-    stop: "停止录制",
-    "confirm-save": "确认保存结果",
-    "retry-save": reexportActionLabel(wrapLiveTask(task)) ?? "重试保存",
-    delete: "删除",
+    pause: t("暂停"),
+    resume: t("继续"),
+    stop: t("停止录制"),
+    "confirm-save": t("确认保存结果"),
+    "retry-save": reexportActionLabel(wrapLiveTask(task)) ?? t("重试保存"),
+    delete: t("删除"),
   };
 
   return (
@@ -1387,7 +1388,7 @@ export function LiveRecordingStatus({
       <TaskProgressMeta item={wrapLiveTask(task)} />
       {!task.merge?.remuxed && task.audioExport && (
         <div className="hls-download-audio">
-          <SaveProductRow track="audio" product={task.audioExport} summary="独立音轨" />
+          <SaveProductRow track="audio" product={task.audioExport} summary={t("独立音轨")} />
         </div>
       )}
       {hasVolumes && (
@@ -1403,20 +1404,20 @@ export function LiveRecordingStatus({
               data-volume-export={volume.export?.status ?? null}
             >
               <div className="hls-download-text">
-                卷 {volume.ordinal} · {formatBytes(volume.bytes)} · {volume.sealReason ? "已封卷" : "录制中"}
+                {t("卷 ")}{volume.ordinal} · {formatBytes(volume.bytes)} · {volume.sealReason ? t("已封卷") : t("录制中")}
               </div>
               {/* 成功卷不再展示产物行；失败/待确认卷保留详情与恢复入口。 */}
               {volume.export && volume.export.status !== "saved" && (
-                <SaveProductRow track="video" product={volume.export} summary={`卷 ${volume.ordinal}`} fallbackBytes={volume.bytes} />
+                <SaveProductRow track="video" product={volume.export} summary={`${t("卷 ")}${volume.ordinal}`} fallbackBytes={volume.bytes} />
               )}
               {volume.export?.status === "failed" && (
                 <button type="button" className="hls-download-action hls-download-retry-save" onClick={() => onAction(task, "retry-volume-save", undefined, volume.ordinal)}>
-                  重试保存卷 {volume.ordinal}
+                  {t("重试保存卷 ")}{volume.ordinal}
                 </button>
               )}
               {volume.export?.status === "unknown" && (
                 <button type="button" className="hls-download-action hls-download-confirm-save" onClick={() => onAction(task, "confirm-volume-save", undefined, volume.ordinal)}>
-                  确认卷 {volume.ordinal} 保存结果
+                  {t("确认卷 ")}{volume.ordinal}{t(" 保存结果")}
                 </button>
               )}
             </div>
@@ -1425,7 +1426,7 @@ export function LiveRecordingStatus({
       )}
       {stream.progress && <div role="status">{stream.progress}</div>}
       {!hasVolumes && stream.start && (
-        <div className="hls-download-text">仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。</div>
+        <div className="hls-download-text">{t("仅限单轨 TS（可含音视频）；不支持 fMP4、独立音轨、缺片或断点。")}</div>
       )}
       {(output || actions.length > 0 || task.tsExportAttempt?.cancellable || (!hasVolumes && stream.start)) && (
         <div className="hls-download-actions">
@@ -1441,7 +1442,7 @@ export function LiveRecordingStatus({
           )}
           {!hasVolumes && stream.start && (
             <button type="button" className="hls-download-action hls-download-stream-original-ts" onClick={stream.start}>
-              流式保存原始 TS
+              {t("流式保存原始 TS")}
             </button>
           )}
           {actions.map((action) => (
@@ -1459,7 +1460,7 @@ export function LiveRecordingStatus({
                         : `hls-download-${action}`
               }`}
               disabled={action === "retry-save" && mp4RetryLocked}
-              title={action === "retry-save" && mp4RetryLocked ? "MP4 转封装需会员" : undefined}
+              title={action === "retry-save" && mp4RetryLocked ? t("MP4 转封装需会员") : undefined}
               onClick={() => onAction(task, action)}
             >
               {labels[action]}
@@ -1496,10 +1497,10 @@ export function DashDownloadStatus({
     video.completed + (audio?.completed ?? 0);
   const bytes = video.bytes + (audio?.bytes ?? 0);
 
-  const tracks = audioOnly ? [] : [`视频 ${video.completed}/${video.total}`];
+  const tracks = audioOnly ? [] : [`${t("视频 ")}${video.completed}/${video.total}`];
 
   if (audio) {
-    tracks.push(`音频 ${audio.completed}/${audio.total}`);
+    tracks.push(`${t("音频 ")}${audio.completed}/${audio.total}`);
   }
 
   const trackText = tracks.join(" · ");
@@ -1508,40 +1509,40 @@ export function DashDownloadStatus({
 
   switch (task.status) {
     case "queued":
-      text = "准备下载分片…";
+      text = t("准备下载分片…");
       break;
 
     case "downloading":
-      text = `下载分片 ${trackText} · ${formatBytes(bytes)}`;
+      text = `${t("下载分片 ")}${trackText} · ${formatBytes(bytes)}`;
       break;
 
     case "paused":
-      text = `已暂停（${trackText}，${formatBytes(bytes)}）`;
+      text = `${t("已暂停（")}${trackText}${t("，")}${formatBytes(bytes)}${t("）")}`;
       break;
 
     case "completed": {
       const base =
-        `分片下载完成（${trackText}，` +
-        `${formatBytes(bytes)}）`;
+        `${t("分片下载完成（")}${trackText}${t("，")}` +
+        `${formatBytes(bytes)}${t("）")}`;
 
       const merge = task.merge;
 
       if (merge?.status === "merging") {
-        text = `${base} · 正在合并…`;
+        text = `${base}${t(" · 正在合并…")}`;
       } else if (merge?.status === "failed") {
-        text = `${base} · 合并失败：${
+        text = `${base}${t(" · 合并失败：")}${
           normalizeErrorMessage(merge.error)
         }`;
       } else if (merge?.status !== "merged") {
         text = base;
       } else {
         const merged = !audioOnly && merge.remuxed
-          ? `已复用（视频 + 音轨，${
+          ? `${t("已复用（视频 + 音轨，")}${
               merge.segmentCount ?? completed
-            } 个分片，${formatBytes(merge.bytes ?? 0)}）· MP4`
-          : `已合并（${
+            }${t(" 个分片，")}${formatBytes(merge.bytes ?? 0)}${t("）· MP4")}`
+          : `${t("已合并（")}${
               merge.segmentCount ?? completed
-            } 个分片，${formatBytes(merge.bytes ?? 0)}）· ${audioOnly ? "M4A" : "MP4"}`;
+            }${t(" 个分片，")}${formatBytes(merge.bytes ?? 0)}${t("）· ")}${audioOnly ? "M4A" : "MP4"}`;
 
         text = merged;
       }
@@ -1549,11 +1550,11 @@ export function DashDownloadStatus({
     }
 
     case "canceled":
-      text = "已取消";
+      text = t("已取消");
       break;
 
     default:
-      text = `下载失败：${normalizeErrorMessage(task.error)}`;
+      text = `${t("下载失败：")}${normalizeErrorMessage(task.error)}`;
   }
 
   const dashItem = wrapDashTask(task);
@@ -1576,13 +1577,13 @@ export function DashDownloadStatus({
   }
 
   const labels: Record<DashDownloadAction, string> = {
-    pause: "暂停",
-    resume: "继续",
-    cancel: "取消",
-    merge: "重新合并",
-    "confirm-save": "确认保存结果",
-    "retry-save": reexportActionLabel(dashItem) ?? "重试保存",
-    delete: "删除",
+    pause: t("暂停"),
+    resume: t("继续"),
+    cancel: t("取消"),
+    merge: t("重新合并"),
+    "confirm-save": t("确认保存结果"),
+    "retry-save": reexportActionLabel(dashItem) ?? t("重试保存"),
+    delete: t("删除"),
   };
 
   const percent =
@@ -1601,14 +1602,14 @@ export function DashDownloadStatus({
     >
       <div className="hls-download-text">
         {task.export
-          ? <SaveProductRow track={audioOnly ? "audio" : "video"} fileLabel={audioOnly ? "音频文件" : undefined} product={task.export} summary={text} fallbackBytes={task.merge?.bytes} />
+          ? <SaveProductRow track={audioOnly ? "audio" : "video"} fileLabel={audioOnly ? t("音频文件") : undefined} product={task.export} summary={text} fallbackBytes={task.merge?.bytes} />
           : text}
       </div>
       <TaskProgressMeta item={dashItem} />
 
       {task.retries > 0 && (
         <div className="hls-download-retry">
-          已重试 {task.retries} 次
+          {t("已重试 ")}{task.retries}{t(" 次")}
         </div>
       )}
 
@@ -1705,7 +1706,7 @@ export function VideoCard({
       : dashAutoRepresentation?.width &&
           dashAutoRepresentation.height
         ? `${dashAutoRepresentation.width}×${dashAutoRepresentation.height}`
-        : "分辨率未知";
+        : t("分辨率未知");
 
   const duration = formatDuration(
     video.duration ?? dashResult?.manifest?.mediaPresentationDuration
@@ -1724,11 +1725,11 @@ export function VideoCard({
   // DASH 的「大小」只是 MPD 清单体积，不是媒体体积，必须标清楚
   const sizeLabel =
     video.kind === "dash" && video.sizeBytes !== undefined
-      ? `清单 ${sizeText}`
+      ? `${t("清单 ")}${sizeText}`
       : video.sizeStatus === "known"
         ? sizeText
         : video.sizeStatus === "estimated"
-          ? `约 ${sizeText}`
+          ? `${t("约 ")}${sizeText}`
           : sizeText;
 
   const supported =
@@ -1742,10 +1743,10 @@ export function VideoCard({
   const mseTrackLabel =
     video.kind === "mse"
       ? video.mseTrack === "audio"
-        ? "音频轨"
+        ? t("音频轨")
         : video.mseTrack === "video"
-          ? "视频轨"
-          : "轨道未知"
+          ? t("视频轨")
+          : t("轨道未知")
       : undefined;
 
   // 分片任务未结束时不允许重复触发（HLS / DASH 各自一套任务）
@@ -1798,11 +1799,11 @@ export function VideoCard({
     <div className="video-card">
       <div className="video-card-main">
         <span className="video-kind">
-          {KIND_LABEL[video.kind]}
+          {t(KIND_LABEL[video.kind])}
         </span>
 
         <span className="video-meta">
-          {mseTrackLabel ?? (dashAudioOnly ? "纯音频" : res)}
+          {mseTrackLabel ?? (dashAudioOnly ? t("纯音频") : res)}
         </span>
 
         {duration && (
@@ -1817,14 +1818,14 @@ export function VideoCard({
 
       {video.mseError && (
         <div className="mse-error">
-          {video.mseError}
+          {t(video.mseError)}
         </div>
       )}
 
       {video.sizeStatus === "estimated" &&
         video.kind !== "dash" && (
           <div className="size-hint">
-            文件大小为估算值
+            {t("文件大小为估算值")}
           </div>
         )}
 
@@ -1854,7 +1855,7 @@ export function VideoCard({
       {supported && onFilenameDraftChange && (
         <div style={{ display: "flex", alignItems: "end", gap: 6, marginBottom: 8 }}>
           <label style={{ flex: 1, minWidth: 0 }}>
-            文件名（不含扩展名）
+            {t("文件名（不含扩展名）")}
             <input
               type="text"
               value={filenameDraft ?? suggestedStem}
@@ -1868,7 +1869,7 @@ export function VideoCard({
           </label>
           {filenameDraft !== undefined && (
             <button type="button" onClick={() => onFilenameDraftChange(null)}>
-              恢复推荐名
+              {t("恢复推荐名")}
             </button>
           )}
         </div>
@@ -1880,14 +1881,14 @@ export function VideoCard({
         onClick={() => onDownload(video, filenameStem)}
       >
         {!supported
-          ? "暂不支持下载"
+          ? t("暂不支持下载")
           : downloading
-            ? "下载中…"
+            ? t("下载中…")
             : taskPaused
-              ? "已暂停"
+              ? t("已暂停")
               : taskActive || dashActive
-                ? "下载中…"
-                : "下载"}
+                ? t("下载中…")
+                : t("下载")}
       </button>
 
       {canRecord && (
@@ -1895,12 +1896,12 @@ export function VideoCard({
           className="download-btn live-record-btn"
           data-live-record={video.url}
           disabled={!liveAllowed}
-          title={liveAllowed ? undefined : "直播录制需会员"}
+          title={liveAllowed ? undefined : t("直播录制需会员")}
           onClick={() =>
             onLiveRecord(video, effectiveVariantUri, filenameStem)
           }
         >
-          {liveAllowed ? "录制直播" : "直播录制需会员"}
+          {liveAllowed ? t("录制直播") : t("直播录制需会员")}
         </button>
       )}
 

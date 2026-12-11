@@ -31,6 +31,7 @@ import {
   normalizeLicenseState,
   parseLicenseVerifySuccess,
   tierBudgetCeiling,
+  trackMergeLimitBytes,
 } from "./services/license";
 import type {
   LicenseGateError,
@@ -492,6 +493,9 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
   return {
     type: "VIDEOS_FOUND",
     videos: list,
+    ...([...state.reports.values()].some((report) => report.msePlayback === true)
+      ? { msePlayback: true }
+      : {}),
     pageUrl: state.frames.get(0)?.url ?? "",
     documentId: state.frames.get(0)?.documentId,
     pageTitle,
@@ -4386,6 +4390,8 @@ chrome.runtime.onMessage.addListener(
       case "DASH_DOWNLOAD_UPDATED":
       case "LIVE_RECORDING_UPDATED":
       case "EXPORT_MERGED_BLOB":
+        if (!fromOffscreen && !fromPopup) return false;
+        break;
       case "RECONCILE_MERGED_EXPORT":
       case "GET_TS_EXPORT_BUDGET":
         if (!fromOffscreen) return false;
@@ -4910,6 +4916,67 @@ chrome.runtime.onMessage.addListener(
           sendResponse({ tasks: [], error: String(error) });
         });
 
+      return true;
+    }
+
+    // 弹窗请求合并当前页面的独立音视频轨：Offscreen 文档流式下载并复用
+    if (message?.type === "MERGE_TRACKS") {
+      const videoUrl = String(message.videoUrl ?? "");
+      const audioUrl = String(message.audioUrl ?? "");
+      const pageUrl = String(message.pageUrl ?? "");
+      const filename = String(message.filename ?? "");
+
+      let origin: string;
+
+      try {
+        const page = new URL(pageUrl);
+        if (page.protocol !== "http:" && page.protocol !== "https:") throw new Error();
+        origin = page.origin;
+      } catch {
+        sendResponse({ ok: false, error: "无法确定页面来源，请刷新页面后重试" });
+        return false;
+      }
+
+      const hostnames = new Set<string>();
+
+      for (const url of [videoUrl, audioUrl]) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error();
+          hostnames.add(parsed.hostname);
+        } catch {
+          sendResponse({ ok: false, error: "无效的合并链接" });
+          return false;
+        }
+      }
+
+      void (async () => {
+        // 体积上限按会员档位下发，实际写入由 Offscreen 逐块校验
+        await ensureLicenseLoaded();
+        const limitBytes = trackMergeLimitBytes(currentLicenseTier());
+        const release = await acquireMseHeaderRules(
+          [...hostnames].map((hostname) => ({ hostname, origin }))
+        );
+
+        try {
+          await ensureOffscreenDocument();
+          const response = await chrome.runtime.sendMessage({
+            type: "OFFSCREEN_MERGE_TRACKS",
+            videoUrl,
+            audioUrl,
+            filename,
+            limitBytes,
+          });
+          return response ?? { ok: false, error: "合并结果未确认，请检查下载列表" };
+        } finally {
+          await release();
+        }
+      })().then(sendResponse, (error: unknown) =>
+        sendResponse({
+          ok: false,
+          error: `合并失败：${error instanceof Error ? error.message : String(error)}`,
+        })
+      );
       return true;
     }
 
