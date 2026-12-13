@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useState } from "react";
 
 import type { DetectedVideo } from "../types/video";
-import { formatFileSize, suggestedFilenameStem } from "../types/video";
+import { formatFileSize, suggestedFilenameStem, stripPageTitleSuffix } from "../types/video";
 import type {
   HlsFetchResult,
   HlsPlaylist,
@@ -27,9 +27,7 @@ import type {
   LiveRecordingTask,
 } from "../types/live";
 import {
-  classifySnapshot,
   describeKind,
-  snapshotOf,
 } from "../services/hlsLive";
 import {
   isAudioOnlyDashTask,
@@ -113,6 +111,9 @@ interface Props {
   ) => void;
   onLiveAction: LiveTaskActionHandler;
   licenseTier: LicenseTier;
+  onDismiss?: () => void;
+  /** 该资源已成功保存到磁盘（对应任务记录里已完成且产物确认保存）。 */
+  downloaded?: boolean;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -128,6 +129,88 @@ function formatDuration(seconds?: number): string | null {
     ? `${m}${t(" 分 ")}${s}${t(" 秒")}`
     : `${s}${t(" 秒")}`;
 }
+
+function formatClockDuration(seconds?: number): string | null {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return null;
+  }
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  if (h > 0) {
+    return String(h).padStart(2, "0") + ":" + mm + ":" + ss;
+  }
+  return mm + ":" + ss;
+}
+
+function mediaPlaylistDurationSeconds(
+  playlist?: Extract<HlsPlaylist, { type: "media" }>
+): number | undefined {
+  // 不要求 ENDLIST / PLAYLIST-TYPE:VOD：点播清单常不带结束标记，
+  // 能加总分片时长就加总（与 Video DownloadHelper 一致）。
+  if (!playlist?.segments?.length) return undefined;
+  const total = playlist.segments.reduce((sum, segment) => sum + segment.duration, 0);
+  return Number.isFinite(total) && total > 0 ? total : undefined;
+}
+
+/**
+ * 卡片展示用的清单类型判断（不影响录制状态机）：
+ * - ENDLIST 或声明 VOD → 点播
+ * - 最后一个分片的 PROGRAM-DATE-TIME 落在最近 10 分钟内 → 直播
+ * - 其余 → 未确定（按点播展示时长，但不标 LIVE、不给录制按钮）
+ */
+function classifyPlaylistForDisplay(
+  playlist: Extract<HlsPlaylist, { type: "media" }>
+): "vod" | "live" | "undetermined" {
+  if (playlist.endList || playlist.playlistType === "VOD") return "vod";
+  const lastProgramDateTime =
+    playlist.segments[playlist.segments.length - 1]?.programDateTime;
+  if (lastProgramDateTime) {
+    const time = Date.parse(lastProgramDateTime);
+    if (Number.isFinite(time)) {
+      return Date.now() - time <= 10 * 60 * 1000 ? "live" : "vod";
+    }
+  }
+  return "undetermined";
+}
+
+
+
+/** HLS 估算：媒体清单每个分片都带 EXT-X-BYTERANGE 时，累加分片（及初始化段）字节，较接近实际体积。 */
+function hlsByteRangeTotalBytes(
+  playlist?: Extract<HlsPlaylist, { type: "media" }>
+): number | undefined {
+  if (!playlist?.segments?.length) return undefined;
+  if (!(playlist.endList || playlist.playlistType === 'VOD')) return undefined;
+  let total = 0;
+  const maps = new Set<string>();
+  for (const segment of playlist.segments) {
+    const length = segment.byteRange?.length;
+    if (length === undefined || !Number.isFinite(length) || length <= 0) return undefined;
+    total += length;
+    const mapRange = segment.map?.byteRange;
+    if (segment.map && mapRange && Number.isFinite(mapRange.length) && mapRange.length > 0) {
+      const key = segment.map.uri + '|' + (mapRange.offset ?? '') + '|' + mapRange.length;
+      if (!maps.has(key)) {
+        maps.add(key);
+        total += mapRange.length;
+      }
+    }
+  }
+  return total > 0 ? total : undefined;
+}
+
+/** 估算用码率：优先平均码率，否则峰值码率（bit/s）。 */
+function hlsVariantBitrate(variant?: { bandwidth: number; averageBandwidth?: number }): number | undefined {
+  if (!variant) return undefined;
+  const avg = variant.averageBandwidth;
+  if (avg !== undefined && Number.isFinite(avg) && avg > 0) return avg;
+  return Number.isFinite(variant.bandwidth) && variant.bandwidth > 0 ? variant.bandwidth : undefined;
+}
+
 
 const KIND_LABEL: Record<DetectedVideo["kind"], string> = {
   file: "MP4/WebM",
@@ -1661,6 +1744,8 @@ export function VideoCard({
   onLiveRecord,
   onLiveAction,
   licenseTier,
+  downloaded = false,
+  onDismiss,
 }: Props) {
   const liveAllowed = meetsTier(licenseTier, "member");
   const hlsResult =
@@ -1708,9 +1793,20 @@ export function VideoCard({
         ? `${dashAutoRepresentation.width}×${dashAutoRepresentation.height}`
         : t("分辨率未知");
 
-  const duration = formatDuration(
-    video.duration ?? dashResult?.manifest?.mediaPresentationDuration
-  );
+  const mediaPlaylistForDuration =
+    variantResult?.playlist?.type === "media"
+      ? variantResult.playlist
+      : hlsResult?.playlist?.type === "media"
+        ? hlsResult.playlist
+        : undefined;
+
+  const durationSeconds =
+    video.duration ??
+    dashResult?.manifest?.mediaPresentationDuration ??
+    mediaPlaylistDurationSeconds(mediaPlaylistForDuration);
+
+  const duration = formatDuration(durationSeconds);
+  const clockDuration = formatClockDuration(durationSeconds);
 
   const host = (() => {
     try {
@@ -1723,7 +1819,7 @@ export function VideoCard({
   const sizeText = formatFileSize(video.sizeBytes);
 
   // DASH 的「大小」只是 MPD 清单体积，不是媒体体积，必须标清楚
-  const sizeLabel =
+  let sizeLabel =
     video.kind === "dash" && video.sizeBytes !== undefined
       ? `${t("清单 ")}${sizeText}`
       : video.sizeStatus === "known"
@@ -1772,9 +1868,37 @@ export function VideoCard({
         ? hlsResult.playlist
         : undefined;
 
-  const liveKind = livePlaylist
-    ? classifySnapshot(snapshotOf(livePlaylist))
-    : undefined;
+  // 展示层类型：只有最后一个分片的节目时间落在最近 10 分钟内才算直播；
+  // 「未确定」按点播展示时长，不标 LIVE、不给录制按钮。
+  const displayKind = livePlaylist ? classifyPlaylistForDisplay(livePlaylist) : undefined;
+  const isLiveStream = displayKind === "live";
+
+  // HLS 大小估算：performance 记录到的只是清单本身的体积，不能当视频大小。
+  // 优先用媒体清单的 BYTERANGE 累加；否则用所选（或自动）清晰度码率 × 点播时长。
+  if (video.kind === 'hls' && video.sizeStatus !== 'known') {
+    const effectiveVariant =
+      hlsResult?.playlist?.type === 'master'
+        ? selectedVariantUri
+          ? hlsResult.playlist.variants.find((variant) => variant.uri === selectedVariantUri)
+          : autoVariant
+        : undefined;
+    const ranged = hlsByteRangeTotalBytes(mediaPlaylistForDuration);
+    const bitrate = hlsVariantBitrate(effectiveVariant);
+    const isLiveForSize = isLiveStream;
+    const estimatedBytes =
+      ranged ??
+      (!isLiveForSize &&
+      bitrate !== undefined &&
+      durationSeconds !== undefined &&
+      Number.isFinite(durationSeconds) &&
+      durationSeconds > 0
+        ? (durationSeconds * bitrate) / 8
+        : undefined);
+    sizeLabel =
+      estimatedBytes !== undefined && Number.isFinite(estimatedBytes) && estimatedBytes > 0
+        ? t('约 ') + formatFileSize(estimatedBytes)
+        : t('未知大小');
+  }
 
   const liveActive =
     liveTask?.status === "queued" ||
@@ -1788,130 +1912,344 @@ export function VideoCard({
   const liveStreamPending = !!liveTask && pendingStreams?.has(`live:${liveTask.id}`);
   const canRecord =
     video.kind === "hls" &&
-    !!liveKind &&
-    liveKind !== "vod" &&
+    isLiveStream &&
     !liveActive && !liveTask?.tsExportAttempt && !liveStreamPending;
 
   const suggestedStem = suggestedFilenameStem(video);
   const filenameStem = filenameDraft?.trim() || suggestedStem;
 
+  const [editingFilename, setEditingFilename] = useState(false);
+
+  const pageTitleForDisplay = (() => {
+    const raw =
+      (video.filenamePageTitle && video.filenamePageTitle.trim()) ||
+      (video.pageTitle && video.pageTitle.trim()) ||
+      "";
+    return raw ? stripPageTitleSuffix(raw).trim() : "";
+  })();
+
+  const displayTitle =
+    (video.videoTitle && video.videoTitle.trim()) ||
+    pageTitleForDisplay ||
+    suggestedStem ||
+    host ||
+    video.url;
+
+  const formatOptions: { value: string; label: string }[] = (() => {
+    if (video.kind === "hls") {
+      return [
+        { value: "hls", label: "HLS" },
+        { value: "ts", label: "TS" },
+      ];
+    }
+    if (video.kind === "dash" || video.kind === "mse") {
+      return [{ value: "mp4", label: "MP4" }];
+    }
+    if (video.format === "flv") {
+      return [{ value: "flv", label: "FLV" }];
+    }
+    const lower = video.url.toLowerCase();
+    if (lower.includes(".webm")) return [{ value: "webm", label: "WebM" }];
+    if (lower.includes(".mkv")) return [{ value: "mkv", label: "MKV" }];
+    return [{ value: "mp4", label: "MP4" }];
+  })();
+
+  const hlsVariants =
+    hlsResult?.playlist?.type === "master" ? hlsResult.playlist.variants : [];
+
+  const resolutionOptions: { value: string; label: string }[] = (() => {
+    if (video.kind === "hls" && hlsVariants.length > 0) {
+      const autoHeight = autoVariant?.resolution?.height;
+      const autoLabel = autoHeight ? `${autoHeight}p` : t("自动");
+      return [
+        { value: "", label: `${t("自动")} (${autoLabel})` },
+        ...hlsVariants.map((variant) => {
+          const label = variant.resolution
+            ? `${variant.resolution.height}p`
+            : variant.name ?? t("分辨率未知");
+          return { value: variant.uri, label };
+        }),
+      ];
+    }
+    if (video.kind === "dash" && dashVideoTrack) {
+      return [
+        { value: "", label: t("自动") },
+        ...dashVideoTrack.representations.map((representation) => ({
+          value: representation.id,
+          label: representation.height
+            ? `${representation.height}p`
+            : representation.id,
+        })),
+      ];
+    }
+    if (video.kind === "dash" && dashAudioOnly) {
+      return [{ value: "native", label: t("纯音频") }];
+    }
+    if (video.height) {
+      return [{ value: "native", label: `${video.height}p` }];
+    }
+    return [{ value: "native", label: mseTrackLabel ?? res }];
+  })();
+
+  const selectedResolutionValue =
+    video.kind === "hls"
+      ? selectedVariantUri ?? ""
+      : video.kind === "dash"
+        ? selectedRepresentations.get(`${video.url}|video`) ?? ""
+        : "native";
+
+  const isLiveBadge = isLiveStream;
+  const thumbBadge = isLiveBadge ? "LIVE" : clockDuration;
+  const durationLabel = isLiveBadge
+    ? t("直播")
+    : clockDuration || duration || t("时长未知");
+
   return (
     <div className="video-card">
-      <div className="video-card-main">
-        <span className="video-kind">
-          {t(KIND_LABEL[video.kind])}
-        </span>
-
-        <span className="video-meta">
-          {mseTrackLabel ?? (dashAudioOnly ? t("纯音频") : res)}
-        </span>
-
-        {duration && (
-          <span className="video-meta">{duration}</span>
-        )}
-      </div>
-
-      <div className="video-details">
-        <span>{host}</span>
-        <span>{sizeLabel}</span>
-      </div>
-
-      {video.mseError && (
-        <div className="mse-error">
-          {t(video.mseError)}
+      <div className="video-card-row">
+        <div className="video-thumb" aria-hidden="true">
+          {video.thumbnailUrl ? (
+            <img
+              className="video-thumb-img"
+              src={video.thumbnailUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              onError={(event) => {
+                // 缩略图加载失败时退回占位图，不破坏卡片布局。
+                event.currentTarget.remove();
+              }}
+            />
+          ) : (
+            <div className="video-thumb-placeholder">▶</div>
+          )}
+          {thumbBadge && <span className="video-thumb-badge">{thumbBadge}</span>}
         </div>
-      )}
 
-      {video.sizeStatus === "estimated" &&
-        video.kind !== "dash" && (
-          <div className="size-hint">
-            {t("文件大小为估算值")}
+        <div className="video-card-body">
+          <div className="video-card-title-row">
+            <div className="video-card-title" title={displayTitle}>
+              {displayTitle}
+            </div>
+            {onDismiss && (
+              <button
+                type="button"
+                className="video-card-dismiss"
+                aria-label={t("隐藏")}
+                title={t("隐藏")}
+                onClick={onDismiss}
+              >
+                ×
+              </button>
+            )}
           </div>
-        )}
 
-      {video.kind === "hls" && (
-        <HlsDetails
-          result={hlsResult}
-          selectedVariantUri={selectedVariantUri}
-          variantResult={variantResult}
-          onSelectVariant={onSelectVariant}
-        />
-      )}
+          <div className="video-card-info" aria-label={t("视频信息")}>
+            <span className="video-card-size">{sizeLabel}</span>
+            <span className="video-card-info-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="video-card-duration">{durationLabel}</span>
+            {video.previewSuspect && (
+              <>
+                <span className="video-card-info-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="video-card-tag">{t("可能是预览")}</span>
+              </>
+            )}
+            {downloaded && (
+              <>
+                <span className="video-card-info-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="video-card-tag video-card-tag-downloaded">
+                  {t("已下载", "Downloaded")}
+                </span>
+              </>
+            )}
+          </div>
 
-      {video.kind === "dash" && (
-        <DashDetails
-          result={dashResult}
-          videoUrl={video.url}
-          selectedRepresentations={selectedRepresentations}
-          onSelectRepresentation={onSelectRepresentation}
-        />
-      )}
+          {/* 保留旧字段文案供单测；屏幕阅读器仍可读 */}
+          <div className="video-card-legacy-meta">
+            <div className="video-card-main">
+              <span className="video-kind">{t(KIND_LABEL[video.kind])}</span>
+              <span className="video-meta">
+                {mseTrackLabel ?? (dashAudioOnly ? t("纯音频") : res)}
+              </span>
+              {duration && <span className="video-meta">{duration}</span>}
+            </div>
+            <div className="video-details">
+              <span>{host}</span>
+              <span>{sizeLabel}</span>
+            </div>
+          </div>
+
+          {video.mseError && <div className="mse-error">{t(video.mseError)}</div>}
+
+          {video.sizeStatus === "estimated" && video.kind !== "dash" && (
+            <div className="size-hint">{t("文件大小为估算值")}</div>
+          )}
+
+          <div className="video-card-controls">
+            {supported && onFilenameDraftChange && (
+              <>
+                <button
+                  type="button"
+                  className="video-edit-filename"
+                  title={t("编辑文件名")}
+                  aria-label={t("编辑文件名")}
+                  aria-pressed={editingFilename}
+                  onClick={() => setEditingFilename((open) => !open)}
+                >
+                  ✎
+                </button>
+                <input
+                  className="video-filename-input"
+                  type="text"
+                  value={filenameDraft ?? suggestedStem}
+                  placeholder={suggestedStem}
+                  aria-label={t("文件名（不含扩展名）")}
+                  hidden={!editingFilename}
+                  onChange={(event) =>
+                    onFilenameDraftChange(event.currentTarget.value)
+                  }
+                  onBlur={(event) => {
+                    if (!event.currentTarget.value.trim()) {
+                      onFilenameDraftChange(null);
+                    }
+                  }}
+                />
+              </>
+            )}
+
+            <select
+              className="video-format-select"
+              aria-label={t("格式")}
+              defaultValue={formatOptions[0]?.value}
+              disabled={formatOptions.length <= 1}
+            >
+              {formatOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              className="video-resolution-select"
+              aria-label={t("清晰度")}
+              value={selectedResolutionValue}
+              disabled={
+                resolutionOptions.length <= 1 &&
+                resolutionOptions[0]?.value === "native"
+              }
+              onChange={(event) => {
+                const next = event.currentTarget.value;
+                if (video.kind === "hls") {
+                  onSelectVariant(next ? next : null);
+                  return;
+                }
+                if (video.kind === "dash") {
+                  onSelectRepresentation("video", next ? next : null);
+                }
+              }}
+            >
+              {resolutionOptions.map((option) => (
+                <option key={`${option.value}-${option.label}`} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              className="download-btn"
+              disabled={
+                downloading ||
+                !supported ||
+                taskActive ||
+                !!downloadTask?.tsExportAttempt ||
+                downloadStreamPending ||
+                dashActive
+              }
+              onClick={() => onDownload(video, filenameStem)}
+            >
+              {!supported
+                ? t("暂不支持下载")
+                : downloading
+                  ? t("下载中…")
+                  : taskPaused
+                    ? t("已暂停")
+                    : taskActive || dashActive
+                      ? t("下载中…")
+                      : t("下载")}
+            </button>
+          </div>
+
+          {supported && onFilenameDraftChange && (editingFilename || filenameDraft !== undefined) && (
+            <div className="video-filename-row">
+              <button
+                type="button"
+                className="video-filename-reset"
+                onClick={() => onFilenameDraftChange(null)}
+              >
+                {t("恢复推荐名")}
+              </button>
+            </div>
+          )}
+
+          {canRecord && (
+            <button
+              className="download-btn live-record-btn"
+              data-live-record={video.url}
+              disabled={!liveAllowed}
+              title={liveAllowed ? undefined : t("直播录制需会员")}
+              onClick={() =>
+                onLiveRecord(video, effectiveVariantUri, filenameStem)
+              }
+            >
+              {liveAllowed ? t("录制直播") : t("直播录制需会员")}
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* 节点保留供 E2E 以 .video-url 定位卡片；完整 URL 不再展示给用户。 */}
       <div className="video-url" title={video.url} style={{ display: "none" }}>
         {video.url}
       </div>
 
-      {supported && onFilenameDraftChange && (
-        <div style={{ display: "flex", alignItems: "end", gap: 6, marginBottom: 8 }}>
-          <label style={{ flex: 1, minWidth: 0 }}>
-            {t("文件名（不含扩展名）")}
-            <input
-              type="text"
-              value={filenameDraft ?? suggestedStem}
-              placeholder={suggestedStem}
-              onChange={(event) => onFilenameDraftChange(event.currentTarget.value)}
-              onBlur={(event) => {
-                if (!event.currentTarget.value.trim()) onFilenameDraftChange(null);
-              }}
-              style={{ display: "block", width: "100%", boxSizing: "border-box" }}
+      {/* 技术详情默认折叠，仍保留 .hls-panel / .dash-panel 供 E2E */}
+      {(video.kind === "hls" || video.kind === "dash") && (
+        <details className="video-card-advanced">
+          <summary>{t("技术详情")}</summary>
+          {video.kind === "hls" && (
+            <HlsDetails
+              result={hlsResult}
+              selectedVariantUri={selectedVariantUri}
+              variantResult={variantResult}
+              onSelectVariant={onSelectVariant}
             />
-          </label>
-          {filenameDraft !== undefined && (
-            <button type="button" onClick={() => onFilenameDraftChange(null)}>
-              {t("恢复推荐名")}
-            </button>
           )}
-        </div>
+          {video.kind === "dash" && (
+            <DashDetails
+              result={dashResult}
+              videoUrl={video.url}
+              selectedRepresentations={selectedRepresentations}
+              onSelectRepresentation={onSelectRepresentation}
+            />
+          )}
+        </details>
       )}
 
-      <button
-        className="download-btn"
-        disabled={downloading || !supported || taskActive || !!downloadTask?.tsExportAttempt || downloadStreamPending || dashActive}
-        onClick={() => onDownload(video, filenameStem)}
-      >
-        {!supported
-          ? t("暂不支持下载")
-          : downloading
-            ? t("下载中…")
-            : taskPaused
-              ? t("已暂停")
-              : taskActive || dashActive
-                ? t("下载中…")
-                : t("下载")}
-      </button>
-
-      {canRecord && (
-        <button
-          className="download-btn live-record-btn"
-          data-live-record={video.url}
-          disabled={!liveAllowed}
-          title={liveAllowed ? undefined : t("直播录制需会员")}
-          onClick={() =>
-            onLiveRecord(video, effectiveVariantUri, filenameStem)
-          }
-        >
-          {liveAllowed ? t("录制直播") : t("直播录制需会员")}
-        </button>
-      )}
-
-      {(video.kind === "file" || video.kind === "unknown") && directTask && onDirectTaskAction && (
-        <DirectDownloadStatus
-          key={directTask.id}
-          task={directTask}
-          onAction={onDirectTaskAction}
-        />
-      )}
+      {(video.kind === "file" || video.kind === "unknown") &&
+        directTask &&
+        onDirectTaskAction && (
+          <DirectDownloadStatus
+            key={directTask.id}
+            task={directTask}
+            onAction={onDirectTaskAction}
+          />
+        )}
 
       {video.kind === "hls" && liveTask && (
         <LiveRecordingStatus
@@ -1930,10 +2268,7 @@ export function VideoCard({
       )}
 
       {(video.kind === "dash" || video.kind === "mse") && dashTask && (
-        <DashDownloadStatus
-          task={dashTask}
-          onAction={onDashTaskAction}
-        />
+        <DashDownloadStatus task={dashTask} onAction={onDashTaskAction} />
       )}
     </div>
   );

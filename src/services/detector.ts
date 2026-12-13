@@ -5,6 +5,7 @@ import {
   type DetectedVideo,
   type VideoSource,
 } from "../types/video";
+import { manifestLikeKindFromUrl } from "./networkMediaDetection";
 
 const resourceCache = new Map<string, DetectedVideo>();
 
@@ -70,9 +71,14 @@ function createVideo(
   const kind = kindFromUrl(normalized);
 
   // 只匹配路径后缀，避免查询参数里的 .mp4 等让 FLV 直播混入。
+  // 无标准后缀时，路径/查询里明确像 HLS/DASH 清单的地址也保留，
+  // 交给 Background 拉取并解析确认（确认失败不网络发卡，卡片详情会显示解析结果）。
   if (!MEDIA_RESOURCE_RE.test(new URL(normalized).pathname)) {
-    return null;
+    const manifestKind = manifestLikeKindFromUrl(normalized);
+    if (!manifestKind) return null;
   }
+
+  const effectiveKind = kind === "unknown" ? manifestLikeKindFromUrl(normalized) ?? kind : kind;
 
   const now = Date.now();
 
@@ -84,7 +90,7 @@ function createVideo(
   return {
     id: stableId(normalized),
     url: normalized,
-    kind,
+    kind: effectiveKind,
     sources: [source],
 
     width: metadata?.width || undefined,
@@ -167,7 +173,9 @@ function structuredVideoTitles(): Map<string, string | null> {
 export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
   const scopes: (Document | ShadowRoot)[] = [document];
   const titles = new Map<string, string | null>();
+  const thumbs = new Map<string, string>();
   let msePlayback = false;
+  let hasVideoElement = false;
 
   for (let index = 0; index < scopes.length; index++) {
     for (const element of scopes[index].querySelectorAll("*")) {
@@ -178,12 +186,15 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
       }
 
       if (!(element instanceof HTMLVideoElement)) continue;
+      hasVideoElement = true;
 
       const url = element.currentSrc || element.src;
       const title = element.getAttribute("title")?.trim() || element.getAttribute("aria-label");
+      const poster = element.getAttribute("poster")?.trim();
 
       if (url && !url.startsWith("blob:")) {
         addTitle(titles, url, title);
+        if (poster) addThumb(thumbs, url, poster);
         addVideo(url, "video-element", {
           width: element.videoWidth,
           height: element.videoHeight,
@@ -201,7 +212,60 @@ export function scanVideoElements(onShadowRoot?: (root: ShadowRoot) => void) {
       });
     }
   }
-  return { titles, msePlayback };
+  return { titles, thumbs, msePlayback, hasVideoElement };
+}
+
+function addThumb(thumbs: Map<string, string>, url: string, value: string) {
+  const normalized = normalizeUrl(url);
+  if (!normalized || !value) return;
+  try {
+    const absolute = new URL(value, location.href).href;
+    if (!thumbs.has(normalized)) thumbs.set(normalized, absolute);
+  } catch {
+    // 非法缩略图地址忽略
+  }
+}
+
+/** 页面级缩略图兜底：video poster 之外，再取预览图、og:image、link 缩略图等通用来源。 */
+export function pageThumbnail(): string | undefined {
+  const safeAttr = (node: unknown, name: string): string | null | undefined =>
+    node && typeof (node as Element).getAttribute === "function"
+      ? (node as Element).getAttribute(name)
+      : undefined;
+  try {
+    if (typeof document.querySelectorAll !== "function" || typeof document.querySelector !== "function") {
+      return undefined;
+    }
+    const candidates: (string | null | undefined)[] = [];
+    for (const video of document.querySelectorAll("video[poster]")) {
+      candidates.push(safeAttr(video, "poster"));
+    }
+    for (const node of document.querySelectorAll("[data-thumb]")) {
+      candidates.push(safeAttr(node, "data-thumb"));
+    }
+    for (const selector of [
+      'meta[property="og:image:secure_url"]',
+      'meta[property="og:image"]',
+      'meta[name="twitter:image"]',
+      'meta[itemprop="thumbnailUrl"]',
+      'link[rel="image_src"]',
+    ]) {
+      const node = document.querySelector(selector);
+      candidates.push(safeAttr(node, "content") ?? safeAttr(node, "href"));
+    }
+    for (const value of candidates) {
+      if (!value || !value.trim()) continue;
+      try {
+        const absolute = new URL(value.trim(), location.href).href;
+        if (absolute.startsWith("http:") || absolute.startsWith("https:")) return absolute;
+      } catch {
+        // 尝试下一个
+      }
+    }
+  } catch {
+    // 缩略图采集失败不影响视频检测
+  }
+  return undefined;
 }
 
 /** 第二层：扫描 Performance 资源 */
@@ -232,17 +296,21 @@ export function scanPerformanceResources(
 export function collectVideos(
   minStartTime = 0,
   onShadowRoot?: (root: ShadowRoot) => void
-): { videos: DetectedVideo[]; msePlayback: boolean } {
+): { videos: DetectedVideo[]; msePlayback: boolean; hasVideoElement: boolean } {
   scanPerformanceResources(minStartTime);
-  const { titles: elementTitles, msePlayback } = scanVideoElements(onShadowRoot);
+  const { titles: elementTitles, thumbs, msePlayback, hasVideoElement } = scanVideoElements(onShadowRoot);
   const structuredTitles = structuredVideoTitles();
+  const fallbackThumb = pageThumbnail();
 
   const videos = Array.from(resourceCache.values(), (video) => ({
     ...video,
     videoTitle: elementTitles.has(video.url) ? elementTitles.get(video.url) : structuredTitles.get(video.url),
+    ...(thumbs.get(video.url) ?? fallbackThumb
+      ? { thumbnailUrl: thumbs.get(video.url) ?? fallbackThumb }
+      : {}),
   })).sort((a, b) => b.detectedAt - a.detectedAt);
 
-  return { videos, msePlayback };
+  return { videos, msePlayback, hasVideoElement };
 }
 
 /** SPA 路由切换时清理旧页面 */

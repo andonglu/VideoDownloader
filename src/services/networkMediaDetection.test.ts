@@ -97,10 +97,20 @@ describe("classifyNetworkMediaResponse", () => {
     response(hls, { "Content-Range": "bytes 0-299/300" }, 206),
     { ...response(hls), url: "https://cdn.example.test/segment.m4s?token=2" },
     { ...response(hls), method: "HEAD" },
-    { ...response("application/octet-stream"), url: "https://cdn.example.test/index.m3u8" },
-    { ...response("application/octet-stream", { "Content-Length": "1024" }), url: "https://cdn.example.test/clip.flv" },
+    { ...response("application/octet-stream"), url: "https://cdn.example.test/clip.flv" },
   ])("rejects ambiguous, fragmented or non-successful responses: %#", (details) => {
     expect(classifyNetworkMediaResponse(details)).toBeNull();
+  });
+
+  it.each([
+    [{ ...response("application/octet-stream"), url: "https://cdn.example.test/index.m3u8" }, "hls"],
+    [{ ...response("text/plain"), url: "https://cdn.example.test/videos?id=1&format=m3u8" }, "hls"],
+    [{ ...response("application/octet-stream"), url: "https://cdn.example.test/hls/master" }, "hls"],
+    [{ ...response("application/json"), url: "https://cdn.example.test/api/playlist/master/61/index.m3u8" }, "hls"],
+    [{ ...response("application/octet-stream"), url: "https://cdn.example.test/manifest.mpd" }, "dash"],
+  ])("keeps manifest-like URLs as confirm candidates even with a non-manifest MIME: %#", (details, kind) => {
+    // confirm 候选必须在发布前拉取并解析清单确认，不能仅凭 URL 当可下载视频。
+    expect(classifyNetworkMediaResponse(details)).toEqual({ kind, mimeType: details.responseHeaders[0].value, confirm: true });
   });
 
   it("accepts a complete finite FLV, including an explicit full-range response", () => {

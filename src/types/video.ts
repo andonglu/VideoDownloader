@@ -56,6 +56,12 @@ export interface DetectedVideo {
   /** 页面标题 */
   pageTitle: string;
 
+  /** 卡片缩略图地址：video poster / 预览图 / og:image 一类，取不到则缺省用占位图。 */
+  thumbnailUrl?: string;
+
+  /** 明显短于正片的预览/广告候选：仅排序降权并标注，绝不自动删除。 */
+  previewSuspect?: boolean;
+
   /** 首次发现时间 */
   detectedAt: number;
 
@@ -71,6 +77,10 @@ export interface VideoQueryResponse {
   pageTitle: string;
   /** 页面用 blob: 地址喂流（MSE 播放），被动检测拿不到真实资源地址。 */
   msePlayback?: boolean;
+  /** 页面存在 video 元素（可能是流媒体页），被动检测为空时值得提示开启网络识别。 */
+  hasVideoElement?: boolean;
+  /** 页面级缩略图（poster / 预览图 / og:image），供没有专属封面的卡片兜底。 */
+  pageThumbUrl?: string;
   updatedAt: number;
 }
 
@@ -169,7 +179,7 @@ function urlFilenamePart(url: string): string {
 
 /** 页面标题尾部的「分隔符 + 站点名」后缀，如 `_哔哩哔哩_bilibili`、` - YouTube`。 */
 const PAGE_TITLE_SITE_SUFFIX =
-  /\s*[-_|–—/·]\s*(?:哔哩哔哩(?:_bilibili)?|bilibili|YouTube|抖音|微博|西瓜视频|好看视频|腾讯视频|爱奇艺|优酷|知乎|小红书|Vimeo|Twitch|TikTok|X)\s*$/i;
+  /\s*[-_|–—/·]\s*(?:哔哩哔哩(?:_bilibili)?|bilibili|YouTube|抖音|微博|西瓜视频|好看视频|腾讯视频|爱奇艺|优酷|知乎|小红书|Vimeo|Twitch|TikTok|X|MissAV|missav\.ws)\s*$/i;
 
 /** 去掉页面标题尾部的网站后缀；未命中或去除后为空时保留原样。 */
 export function stripPageTitleSuffix(title: string): string {

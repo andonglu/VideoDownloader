@@ -993,3 +993,401 @@ body {
   color: #9a6700;
   font-size: 12px;
 }
+
+
+/* —— 精简弹窗：横向卡片 + 底栏 —— */
+html,
+body,
+#root {
+  width: 420px;
+}
+
+.app {
+  padding: 12px 12px 0;
+  min-height: 160px;
+}
+
+.app-header-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.settings-panel {
+  border: 1px solid #d0d7de;
+  border-radius: 8px;
+  background: #f6f8fa;
+  padding: 10px;
+  margin-bottom: 10px;
+}
+
+.settings-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.settings-close {
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  color: #57606a;
+}
+
+.settings-row {
+  margin-bottom: 8px;
+}
+
+.video-card {
+  position: relative;
+  padding: 10px;
+}
+
+.video-card-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.video-thumb {
+  position: relative;
+  flex: none;
+  width: 96px;
+  height: 64px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #24292f;
+}
+
+.video-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.empty-hint-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.video-thumb-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: #fff;
+  font-size: 18px;
+  opacity: 0.9;
+}
+
+.video-thumb-badge {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 2px 4px;
+  border-radius: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.video-card-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.video-card-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.video-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #1f2328;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.video-card-dismiss {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: #8c959f;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.video-card-dismiss:hover {
+  color: #1f2328;
+}
+
+.video-card-legacy-meta {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.video-card-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.video-edit-filename {
+  border: 1px solid #d0d7de;
+  background: #f6f8fa;
+  border-radius: 6px;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+  color: #57606a;
+  font-size: 13px;
+  padding: 0;
+}
+
+.video-filename-input {
+  flex: 1 1 140px;
+  min-width: 0;
+  border: 1px solid #d0d7de;
+  border-radius: 6px;
+  padding: 4px 7px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.video-filename-input[hidden] {
+  display: none !important;
+}
+
+.video-filename-row {
+  margin-top: 6px;
+}
+
+.video-filename-reset {
+  border: 1px solid #d0d7de;
+  background: #f6f8fa;
+  border-radius: 6px;
+  padding: 3px 8px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.video-format-select,
+.video-resolution-select {
+  border: 1px solid #d0d7de;
+  background: #fff;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  max-width: 96px;
+}
+
+.video-card-controls .download-btn {
+  width: auto;
+  min-width: 72px;
+  padding: 6px 12px;
+  margin-left: auto;
+  border-radius: 6px;
+  background: #0969da;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.video-card-controls .download-btn:hover {
+  background: #0860ca;
+}
+
+.video-card-controls .download-btn:disabled {
+  background: #d0d7de;
+  color: #57606a;
+}
+
+.video-card .live-record-btn {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.video-card-advanced {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #57606a;
+}
+
+.video-card-advanced > summary {
+  cursor: pointer;
+  user-select: none;
+  padding: 4px 0;
+}
+
+.video-card-advanced[open] > summary {
+  margin-bottom: 6px;
+}
+
+.merge-tracks {
+  color: #1f2328;
+  background: #ddf4ff;
+  border-color: #54aeff;
+}
+
+.app-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 10px;
+  padding: 8px 4px;
+  border-top: 1px solid #eaeef2;
+  position: sticky;
+  bottom: 0;
+  background: #fff;
+}
+
+.toolbar-btn {
+  border: none;
+  background: transparent;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  color: #57606a;
+}
+
+.toolbar-btn:hover {
+  background: #f6f8fa;
+}
+
+.toolbar-btn.is-active {
+  background: #ddf4ff;
+  color: #0969da;
+}
+
+.toolbar-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.toolbar-spacer {
+  flex: 1;
+}
+
+.toolbar-version {
+  font-size: 11px;
+  color: #8c959f;
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+}
+
+.app-footer {
+  display: none;
+}
+
+.video-card-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #57606a;
+}
+
+.video-card-info-sep {
+  color: #8c959f;
+}
+
+.video-card-size,
+.video-card-duration {
+  font-variant-numeric: tabular-nums;
+}
+
+.video-card-tag {
+  color: #b45309;
+  background: rgba(180, 83, 9, 0.12);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.video-card-tag-downloaded {
+  color: #15803d;
+  background: rgba(21, 128, 61, 0.12);
+}
+
+.blacklist-editor {
+  flex: 1;
+  min-width: 0;
+}
+
+.blacklist-list {
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.blacklist-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.blacklist-list code {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blacklist-list button {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: #57606a;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+
+.blacklist-add {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.blacklist-add input {
+  flex: 1;
+  min-width: 120px;
+}

@@ -5,7 +5,7 @@ export interface NetworkMediaTarget {
 }
 
 type MediaResponse =
-  | { kind: "hls" | "dash"; mimeType: string }
+  | { kind: "hls" | "dash"; mimeType: string; /** 仅凭 URL 特征命中的候选：必须拉取并解析清单确认后才可发卡 */ confirm?: boolean }
   | { kind: "file"; format: "flv"; mimeType: string; sizeBytes: number }
   /** MSE 无清单分片：轨道类型、时长由探测阶段读取资源前缀决定 */
   | { kind: "mse"; sizeBytes: number };
@@ -68,6 +68,29 @@ function httpUrl(value: string): URL | null {
   }
 }
 
+/**
+ * URL 层面的 HLS/DASH 清单特征（与 MIME 无关，通用规则）：
+ * - 路径以 .m3u8 / .mpd 结尾（无 MIME 时也可能成立）
+ * - 路径或查询里明确出现 m3u8 / hls 清单段
+ * - /api/playlist/master/ 一类主清单路径
+ * 命中只表示「值得拉取确认」，不代表一定是可下载视频。
+ */
+export function manifestLikeKindFromUrl(value: string): "hls" | "dash" | null {
+  const parsed = httpUrl(value);
+  if (!parsed) return null;
+  const path = parsed.pathname.toLowerCase();
+  if (/\.(ts|m2ts|m4s|cmfv|cmfa|aac|mp4|m4a|webm|mov|mkv|ogv|flv)$/.test(path)) return null;
+  if (/\.m3u8$/.test(path)) return "hls";
+  if (/\.mpd$/.test(path)) return "dash";
+  if (/\/api\/playlist\/master\//.test(path)) return "hls";
+  if (/[?&][^&]*m3u8/i.test(parsed.search) || /(^|\/)playlist[^/]*\.m3u8/i.test(path) ||
+      /(^|\/)[^/?]*\.m3u8/i.test(path)) return "hls";
+  // URL 任意位置单独出现的 hls 片段（如 /hls/、?hls=1、-hls-master），与 Video DownloadHelper 对齐
+  if (/(^|[^a-z])hls([^a-z]|$)/i.test(path + parsed.search)) return "hls";
+  if (/[?&][^&]*\.mpd/i.test(parsed.search) || /manifest[^/?]*\.mpd/i.test(path)) return "dash";
+  return null;
+}
+
 function header(headers: chrome.webRequest.HttpHeader[], name: string): string | undefined | null {
   const matches = headers.filter((entry) => entry.name.toLowerCase() === name);
   if (matches.length === 0) return undefined;
@@ -102,10 +125,21 @@ export function classifyNetworkMediaResponse(
   if (/\.(?:ts|m2ts|m4s|cmfv|cmfa|aac|mp4|m4a|webm)$/i.test(parsed.pathname)) return null;
 
   const range = header(responseHeaders, "content-range");
-  if (!mimeType) return null;
+  if (!mimeType) {
+    // 没有 Content-Type 时，凭 URL 特征给出「待确认」候选；发布前必须拉取并解析清单。
+    if (statusCode === 200 && range === undefined) {
+      const kind = manifestLikeKindFromUrl(url);
+      if (kind) return { kind, mimeType: "", confirm: true };
+    }
+    return null;
+  }
   if (statusCode === 200 && range === undefined) {
     if (HLS_MIMES.has(mimeType)) return { kind: "hls", mimeType };
     if (mimeType === "application/dash+xml") return { kind: "dash", mimeType };
+    // Content-Type 不是清单 MIME（text/plain、octet-stream 等），但地址明确像清单：
+    // 交给待确认候选，发布前必须拉取并解析成功。
+    const kind = manifestLikeKindFromUrl(url);
+    if (kind) return { kind, mimeType, confirm: true };
   }
   // A .flv suffix does not make generic MIME evidence of an FLV file.
   if (mimeType !== "video/x-flv" && mimeType !== "video/flv") return null;

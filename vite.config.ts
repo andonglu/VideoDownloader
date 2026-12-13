@@ -7,7 +7,10 @@ import manifest from "./manifest.json";
 
 function gitSha() {
   try {
-    return execSync("git rev-parse --short HEAD", { encoding: "utf8" }).trim();
+    const sha = execSync("git rev-parse --short HEAD", { encoding: "utf8" }).trim();
+    // 工作区有未提交改动时加 “+”，构建标识与源码状态一一对应。
+    const dirty = execSync("git status --porcelain", { encoding: "utf8" }).trim().length > 0;
+    return dirty ? `${sha}+` : sha;
   } catch {
     return "unknown";
   }
@@ -51,6 +54,7 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
     __APP_GIT_SHA__: JSON.stringify(appGitSha),
+    __BUILD_TIME__: JSON.stringify(new Date().toISOString().slice(0, 16).replace("T", " ")),
   },
   test: {
     // e2e/artifacts 内有基线 tag 的 worktree 副本，避免把旧版测试扫进全量单测。

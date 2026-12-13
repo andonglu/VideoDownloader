@@ -12,6 +12,7 @@ import { parseHlsPlaylist } from "./services/hlsParser";
 import { parseDashManifest } from "./services/dashParser";
 import {
   registerNetworkMediaDetection,
+  manifestLikeKindFromUrl,
   type NetworkMediaCandidate,
 } from "./services/networkMediaDetection";
 import { MseProbeError, mseProbeErrorMessage, probeMseTrack, type MseProbeResult } from "./services/mseProbe";
@@ -131,6 +132,7 @@ type ActiveFrame = chrome.webNavigation.GetAllFrameResultDetails;
 interface TabMediaState {
   revision: number;
   networkRevision: number;
+  tabId: number;
   frames: Map<number, ActiveFrame>;
   reports: Map<number, VideoQueryResponse>;
   network: Map<number, Map<string, DetectedVideo>>;
@@ -319,6 +321,7 @@ function mediaState(tabId: number): TabMediaState {
     state = {
       revision: ++mediaRevision,
       networkRevision: 0,
+      tabId,
       frames: new Map(),
       reports: new Map(),
       network: new Map(),
@@ -485,16 +488,48 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
     report.videos.forEach(add);
   }
   for (const frameId of frameIds) state.network.get(frameId)?.forEach(add);
+
+  // 主清单已确认后，页面扫描到的子播放列表与 EXT-X-MEDIA 音轨清单不再单独占卡：
+  // 清晰度统一收进主卡片的下拉框。
+  const masterUrls = new Set<string>();
+  const childUrls = new Set<string>();
+  for (const result of tabHls.get(state.tabId)?.values() ?? []) {
+    if (!result.ok || result.playlist?.type !== "master") continue;
+    masterUrls.add(mediaUrl(result.url) ?? result.url);
+    for (const variant of result.playlist.variants) {
+      const uri = mediaUrl(variant.uri);
+      if (uri) childUrls.add(uri);
+    }
+    for (const rendition of result.playlist.renditions) {
+      if (!rendition.uri) continue;
+      const uri = mediaUrl(rendition.uri);
+      if (uri) childUrls.add(uri);
+    }
+  }
+  for (const [url, video] of videos) {
+    if (!childUrls.has(url) || masterUrls.has(url)) continue;
+    if (video.sources.length > 0 && video.sources.every((source) => source === "network")) continue;
+    videos.delete(url);
+  }
+
   const list = [...videos.values()];
   // 无自身标题（含标题冲突 null）的资源统一归属页面标题，不再限定整页单视频。
+  // 页面级缩略图给没有专属封面的卡片（如纯网络识别发现的地址）兜底。
+  const pageThumb = [...state.reports.values()]
+    .map((report) => report.pageThumbUrl)
+    .find((thumb): thumb is string => typeof thumb === "string" && thumb.length > 0);
   for (const video of list) {
     if (!video.videoTitle) video.filenamePageTitle = filenameTitle || undefined;
+    if (!video.thumbnailUrl && pageThumb) video.thumbnailUrl = pageThumb;
   }
   return {
     type: "VIDEOS_FOUND",
     videos: list,
     ...([...state.reports.values()].some((report) => report.msePlayback === true)
       ? { msePlayback: true }
+      : {}),
+    ...([...state.reports.values()].some((report) => report.hasVideoElement === true)
+      ? { hasVideoElement: true }
       : {}),
     pageUrl: state.frames.get(0)?.url ?? "",
     documentId: state.frames.get(0)?.documentId,
@@ -613,10 +648,21 @@ function onMediaNavigation(
   if (state.frames.has(0)) broadcastTabVideos(tabId, aggregateTabMedia(state));
 }
 
+/** 工具栏图标角标：有 N 条可下载媒体时显示数量，0 条时清除。 */
+function updateActionBadge(tabId: number, response: VideoQueryResponse) {
+  const count = Array.isArray(response?.videos) ? response.videos.length : 0;
+  const text = count > 0 ? String(Math.min(count, 99)) : "";
+  void chrome.action?.setBadgeText?.({ tabId, text }).catch(() => {});
+  if (count > 0) {
+    void chrome.action?.setBadgeBackgroundColor?.({ tabId, color: "#0b57d0" }).catch(() => {});
+  }
+}
+
 function broadcastTabVideos(
   tabId: number,
   response: VideoQueryResponse
 ) {
+  updateActionBadge(tabId, response);
   void chrome.runtime.sendMessage({
     type: "TAB_VIDEOS_UPDATED",
     tabId,
@@ -4185,6 +4231,115 @@ async function requestMediaManifest(
   return { ok: result.ok, result };
 }
 
+/** 该 URL 是否已被本标签页缓存中的某个主清单列为 Variant（子播放列表不单独发卡）。 */
+async function findCachedMasterFor(tabId: number, url: string): Promise<boolean> {
+  await refreshMediaFrames(tabId);
+  const normalized = mediaUrl(url);
+  if (!normalized) return false;
+  for (const result of tabHls.get(tabId)?.values() ?? []) {
+    if (!result.ok || result.playlist?.type !== "master") continue;
+    if (result.playlist.variants.some((variant) => variant.uri === normalized)) return true;
+  }
+  return false;
+}
+
+/** 发布一条已确认的网络候选卡片；identity 存在时顺带广播解析结果供弹窗实时更新。 */
+async function publishNetworkManifestCandidate(
+  candidate: NetworkMediaCandidate,
+  isSessionCurrent: () => boolean
+): Promise<boolean> {
+  const { tabId, url, detectedAt, kind } = candidate;
+  const video: DetectedVideo = {
+    id: stableId(url), url, kind, sources: ["network"],
+    pageTitle: "", detectedAt, updatedAt: detectedAt, sizeStatus: "unknown",
+    ...(candidate.kind === "file" && {
+      format: candidate.format, sizeBytes: candidate.sizeBytes, sizeStatus: "known" as const,
+    }),
+  };
+  const published = await upsertNetworkMedia(candidate, video, isSessionCurrent);
+  if (published && kind === "hls") {
+    await requestMediaManifest(tabId, url, kind, candidate, isSessionCurrent);
+  }
+  return published;
+}
+
+/**
+ * 主清单确认后，把已单独发卡的子播放列表收编：同一视频的多个清晰度只保留主清单一张卡，
+ * 清晰度在主卡片的下拉框里选择。
+ */
+async function reconcileMasterPlaylist(
+  tabId: number,
+  masterUrl: string,
+  result: HlsFetchResult | DashFetchResult
+): Promise<void> {
+  if (!result.ok || !("playlist" in result) || result.playlist?.type !== "master") return;
+  const state = await refreshMediaFrames(tabId);
+  if (!state || tabMedia.get(tabId) !== state) return;
+  const revision = state.revision;
+  const variantUrls = new Set(
+    result.playlist.variants
+      .map((variant: { uri: string }) => mediaUrl(variant.uri))
+      .filter((item): item is string => item !== null)
+  );
+  let removed = false;
+  for (const candidates of state.network.values()) {
+    for (const url of [...candidates.keys()]) {
+      if (url !== masterUrl && variantUrls.has(url)) {
+        candidates.delete(url);
+        removed = true;
+      }
+    }
+  }
+  if (!removed) return;
+  if (!await isCurrentMediaRead(tabId, state, revision)) return;
+  broadcastTabVideos(tabId, aggregateTabMedia(state));
+}
+
+/**
+ * 网络识别开启后的历史补扫：Performance 里已经发生的清单请求无法被 webRequest 追溯，
+ * 由 content 脚本回报候选 URL，按同一套「拉取并解析确认」流程补发卡。
+ */
+async function backfillExistingMediaRequests(tabId: number): Promise<void> {
+  const state = await refreshMediaFrames(tabId);
+  if (!state || tabMedia.get(tabId) !== state) return;
+  const revision = state.revision;
+  const isCurrent = () => tabMedia.get(tabId) === state && state.revision === revision;
+  const frames = [...state.frames.values()].filter((frame) => validHttpUrl(frame.url));
+  const results = await Promise.all(frames.map(async (frame) => {
+    const response = await chrome.tabs.sendMessage(tabId, { type: "REPORT_EXISTING_MEDIA" }, {
+      documentId: frame.documentId,
+    }).catch(() => undefined) as { urls?: unknown } | undefined;
+    const urls = Array.isArray(response?.urls)
+      ? response.urls.filter((item): item is string => typeof item === "string")
+      : [];
+    return { frame, urls };
+  }));
+  if (!isCurrent()) return;
+  for (const { frame, urls } of results) {
+    for (const raw of urls) {
+      if (!isCurrent()) return;
+      const normalized = mediaUrl(raw);
+      if (!normalized) continue;
+      const known = state.network.get(frame.frameId)?.has(normalized) ||
+        state.reports.get(frame.frameId)?.videos.some((video) => mediaUrl(video.url) === normalized);
+      if (known) continue;
+      const kind = manifestLikeKindFromUrl(normalized);
+      if (!kind) continue;
+      if (await findCachedMasterFor(tabId, normalized)) continue;
+      const candidate: NetworkMediaCandidate = {
+        url: normalized, tabId, frameId: frame.frameId, documentId: frame.documentId,
+        topDocumentId: state.frames.get(0)?.documentId ?? frame.documentId,
+        detectedAt: Date.now(), kind, mimeType: "", confirm: true,
+      };
+      const confirmed = await requestMediaManifest(tabId, normalized, kind, undefined, isCurrent);
+      if (!confirmed.ok || !isCurrent()) continue;
+      if (await publishNetworkManifestCandidate(candidate, isCurrent)) {
+        await reconcileMasterPlaylist(tabId, normalized, confirmed.result);
+      }
+    }
+  }
+}
+
 const networkDetection = chrome.permissions?.onAdded && chrome.storage?.session &&
   chrome.webNavigation?.onCommitted && chrome.tabs.onReplaced
   ? registerNetworkMediaDetection({
@@ -4193,18 +4348,22 @@ const networkDetection = chrome.permissions?.onAdded && chrome.storage?.session 
           void publishMseCandidate(candidate, isSessionCurrent).catch(() => {});
           return;
         }
-        const { tabId, url, detectedAt, kind } = candidate;
+        const { tabId, url } = candidate;
         void (async () => {
-          const video: DetectedVideo = {
-            id: stableId(url), url, kind, sources: ["network"],
-            pageTitle: "", detectedAt, updatedAt: detectedAt, sizeStatus: "unknown",
-            ...(candidate.kind === "file" && {
-              format: candidate.format, sizeBytes: candidate.sizeBytes, sizeStatus: "known" as const,
-            }),
-          };
-          if (await upsertNetworkMedia(candidate, video, isSessionCurrent) && kind === "hls") {
-            await requestMediaManifest(tabId, url, kind, candidate, isSessionCurrent);
+          if (candidate.kind === "hls" || candidate.kind === "dash") {
+            // 仅凭 URL 特征命中的候选：先拉取并解析清单确认，解析失败不发布卡片。
+            if (candidate.confirm) {
+              const confirmed = await requestMediaManifest(tabId, url, candidate.kind, undefined, isSessionCurrent);
+              if (!confirmed.ok || !isSessionCurrent()) return;
+              if (await publishNetworkManifestCandidate(candidate, isSessionCurrent)) {
+                await reconcileMasterPlaylist(tabId, url, confirmed.result);
+              }
+              return;
+            }
+            // MIME 已确认：媒体清单若已被某主清单收纳，不再单独发卡。
+            if (await findCachedMasterFor(tabId, url)) return;
           }
+          await publishNetworkManifestCandidate(candidate, isSessionCurrent);
         })().catch(() => {});
       },
       onClear(target) {
@@ -4417,6 +4576,7 @@ chrome.runtime.onMessage.addListener(
           return { ok: false, error: "页面已切换或网络识别权限不可用。" };
         }
         broadcastNetworkTarget(tabId);
+        void backfillExistingMediaRequests(tabId).catch(() => {});
         return { ok: true };
       })().then(sendResponse, () => sendResponse({ ok: false, error: "无法切换网络识别。" }));
       return true;
@@ -4600,6 +4760,25 @@ chrome.runtime.onMessage.addListener(
       }
       const query = message.type === "GET_TAB_MEDIA" ? queryTabMedia : getTabMedia;
       void query(message.tabId).then((response) => sendResponse({ response }));
+      return true;
+    }
+
+    // 弹窗「重新扫描本页」：强制各帧立即回报 + 网络识别开启时补扫 Performance 历史。
+    if (message?.type === "RESCAN_TAB_MEDIA") {
+      if (!validTabId(message.tabId)) {
+        sendResponse({ response: null });
+        return false;
+      }
+      const tabId = message.tabId;
+      void (async () => {
+        const first = await queryTabMedia(tabId);
+        if (networkDetection && (await networkDetection.getTarget())?.tabId === tabId) {
+          await backfillExistingMediaRequests(tabId);
+        }
+        // 补扫期间卡片已实时推送；这里再取一次快照，让调用方拿到最新计数。
+        const latest = await queryTabMedia(tabId);
+        return { response: latest ?? first };
+      })().then(sendResponse, () => sendResponse({ response: null }));
       return true;
     }
 
@@ -5229,11 +5408,13 @@ chrome.webNavigation?.onReferenceFragmentUpdated.addListener((details) => onMedi
 chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
   clearTabMedia(removedTabId);
   clearTabMedia(addedTabId);
+  void chrome.action?.setBadgeText?.({ tabId: removedTabId, text: "" }).catch(() => {});
 });
 
 // 标签页关闭时清理该标签页的检测缓存
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearTabMedia(tabId);
+  void chrome.action?.setBadgeText?.({ tabId, text: "" }).catch(() => {});
 
   const queue = getDefaultTaskQueue();
 

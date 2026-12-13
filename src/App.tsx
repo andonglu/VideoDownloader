@@ -72,6 +72,16 @@ import {
   type UnifiedDownloadTask,
 } from "./types/task";
 import { canBulkClearUnifiedTask, removeTaskById } from "./services/taskHistory";
+import {
+  MEDIA_BLACKLIST_KEY,
+  MEDIA_LIST_VIEW_KEY,
+  hostnameOf,
+  isBlacklistedMedia,
+  normalizeBlacklist,
+  normalizeMediaListView,
+  type MediaListViewPrefs,
+} from "./services/mediaListPrefs";
+import { meetsTier } from "./services/license";
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 import type { LicenseState, LicenseTier } from "./types/license";
 import { tierLabel } from "./services/license";
@@ -127,6 +137,67 @@ function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
       </form>}
       {message && <p role="status">{message}</p>}
     </details>
+  );
+}
+
+function BlacklistEditor({
+  hosts,
+  currentHost,
+  onAdd,
+  onRemove,
+}: {
+  hosts: string[];
+  currentHost: string;
+  onAdd: (host: string) => void;
+  onRemove: (host: string) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const submit = () => {
+    const value = draft.trim();
+    if (!value) return;
+    onAdd(value);
+    setDraft("");
+  };
+  return (
+    <div className="blacklist-editor">
+      {hosts.length > 0 && (
+        <ul className="blacklist-list">
+          {hosts.map((host) => (
+            <li key={host}>
+              <code>{host}</code>
+              <button type="button" onClick={() => onRemove(host)} title={t("移除", "Remove")}>
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="blacklist-add">
+        <input
+          type="text"
+          value={draft}
+          placeholder={t("输入域名，如 ads.example.com", "Enter a domain, e.g. ads.example.com")}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              submit();
+            }
+          }}
+        />
+        <button
+          type="button"
+          disabled={!currentHost || currentHost === "…"}
+          onClick={() => onAdd(currentHost)}
+          title={t("把当前页面站点加入黑名单", "Add the current page's domain")}
+        >
+          {t("添加当前站点", "Add current site")}
+        </button>
+        <button type="button" disabled={!draft.trim()} onClick={submit}>
+          {t("添加", "Add")}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -241,6 +312,13 @@ function LicensePanel({ onTierChange }: { onTierChange: (tier: LicenseTier) => v
 }
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.1";
+/** 版本标识：版本号 + git 短 SHA + 构建时间，便于确认当前测试的是哪次构建。 */
+const APP_BUILD_LABEL =
+  `${APP_VERSION} · ${typeof __APP_GIT_SHA__ === "string" ? __APP_GIT_SHA__ : "?"} · ` +
+  `${typeof __BUILD_TIME__ === "string" ? __BUILD_TIME__ : "?"}`;
+
+/** 「打开弹窗时自动开启当前标签页网络识别」设置项的存储键。 */
+const AUTO_NETWORK_DETECTION_KEY = "autoNetworkDetection";
 
 type BulkClearTarget = { kind: DownloadEngineKind; taskId: string };
 type BulkClearResult =
@@ -255,12 +333,42 @@ const KIND_ORDER: Record<DetectedVideo["kind"], number> = {
   mse: 4,
 };
 
+/** 正片判断：明显更短的预览/广告片段降权排到最后，不删除。 */
+function isDemotedPreview(video: DetectedVideo, maxDuration: number): boolean {
+  const duration = video.duration;
+  if (duration === undefined || !Number.isFinite(duration) || duration <= 0) return false;
+  return duration < 30 && maxDuration >= duration * 4;
+}
+
+/** 类型分组内部排序：正片优先，短预览/广告降权，其余按体积/时长从大到小。 */
+export function rankVideosWithinKind(list: DetectedVideo[]): DetectedVideo[] {
+  const durations = list
+    .map((video) => video.duration)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  const maxDuration = durations.length ? Math.max(...durations) : 0;
+  const score = (video: DetectedVideo) => {
+    if (isDemotedPreview(video, maxDuration)) return -1;
+    if (video.sizeBytes !== undefined && Number.isFinite(video.sizeBytes)) return video.sizeBytes;
+    if (video.duration !== undefined && Number.isFinite(video.duration)) return video.duration * 1e6;
+    return 0;
+  };
+  return list
+    .map((video, index) => ({ video, index, score: score(video) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.video);
+}
+
 export default function App() {
   const lang = useSyncExternalStore(subscribeUiLang, getUiLang, getUiLang);
   const [videos, setVideos] = useState<DetectedVideo[]>([]);
   /** 页面用 blob: 地址喂流（MSE 播放）：被动检测必然为空，需要网络识别。 */
   const [msePlayback, setMsePlayback] = useState(false);
+  /** 页面存在 video 元素（可能是流媒体页）：列表为空时提示开启网络识别。 */
+  const [hasVideoElement, setHasVideoElement] = useState(false);
   const [licenseTier, setLicenseTier] = useState<LicenseTier>("free");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [dismissedIds, setDismissedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pageUrl, setPageUrl] = useState("");
   const editPage = useRef<{ tabId: number; pageUrl: string; documentId?: string } | null>(null);
   const [filenameDrafts, setFilenameDrafts] = useState<ReadonlyMap<string, string>>(() => new Map());
@@ -277,6 +385,52 @@ export default function App() {
   const [networkTabId, setNetworkTabId] = useState<number | null>(null);
   const [networkBusy, setNetworkBusy] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  /** 会员设置项：打开弹窗时对当前标签页自动开启网络识别（需 webRequest 权限已授予）。 */
+  const [autoNetworkDetection, setAutoNetworkDetection] = useState(false);
+  const autoNetworkTried = useRef(0);
+
+  /** 列表视图偏好（隐藏预览候选 / 隐藏已下载）。 */
+  const [viewPrefs, setViewPrefs] = useState<MediaListViewPrefs>({ hidePreviews: false, hideDownloaded: false });
+  /** 域名黑名单：命中站点的媒体不出卡。 */
+  const [blacklist, setBlacklist] = useState<string[]>([]);
+  const [scanning, setScanning] = useState(false);
+
+  useEffect(() => {
+    void chrome.storage.local.get([AUTO_NETWORK_DETECTION_KEY, MEDIA_LIST_VIEW_KEY, MEDIA_BLACKLIST_KEY])
+      .then((stored) => {
+        setAutoNetworkDetection(stored[AUTO_NETWORK_DETECTION_KEY] === true);
+        setViewPrefs(normalizeMediaListView(stored[MEDIA_LIST_VIEW_KEY]));
+        setBlacklist(normalizeBlacklist(stored[MEDIA_BLACKLIST_KEY]));
+      })
+      .catch(() => {});
+  }, []);
+
+  const changeViewPref = useCallback((key: keyof MediaListViewPrefs, value: boolean) => {
+    setViewPrefs((prev) => {
+      const next = { ...prev, [key]: value };
+      void chrome.storage.local.set({ [MEDIA_LIST_VIEW_KEY]: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const addBlacklistHost = useCallback((host: string) => {
+    const normalized = hostnameOf(host.trim()) || host.trim().toLowerCase();
+    if (!normalized) return;
+    setBlacklist((prev) => {
+      if (prev.includes(normalized)) return prev;
+      const next = [...prev, normalized];
+      void chrome.storage.local.set({ [MEDIA_BLACKLIST_KEY]: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const removeBlacklistHost = useCallback((host: string) => {
+    setBlacklist((prev) => {
+      const next = prev.filter((item) => item !== host);
+      void chrome.storage.local.set({ [MEDIA_BLACKLIST_KEY]: next }).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const toggleNetwork = async () => {
     if (currentTabId === null || networkBusy) return;
@@ -412,18 +566,53 @@ export default function App() {
 
   const applyResponse = useCallback(
     (tabId: number, response: VideoQueryResponse) => {
-      const list = [...response.videos].sort(
-        (a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind]
-      );
+      // 同一类型内：正片优先，短预览/广告降权，其余按体积/时长降序。
+      const list = (Object.keys(KIND_ORDER) as DetectedVideo["kind"][])
+        .sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b])
+        .flatMap((kind) => rankVideosWithinKind(response.videos.filter((video) => video.kind === kind)));
+      // 明显短于正片的条目打「可能是预览」标注（只标注，不删除）。
+      const durations = response.videos
+        .map((video) => video.duration)
+        .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+      const maxDuration = durations.length ? Math.max(...durations) : 0;
+      if (maxDuration > 0) {
+        for (const video of list) {
+          if (isDemotedPreview(video, maxDuration)) video.previewSuspect = true;
+        }
+      }
       const url = response.pageUrl || editPage.current?.pageUrl || "";
       updateEditPage(tabId, url, response.documentId);
       setVideos(list);
       setMsePlayback(response.msePlayback === true);
+      setHasVideoElement(response.hasVideoElement === true);
       setPageUrl(url);
       setStatus(null);
     },
     [updateEditPage]
   );
+
+  // 「重新扫描本页」：强制帧回报 + 网络历史补扫，取回最新快照。
+  const rescanPage = useCallback(async () => {
+    if (currentTabId === null || scanning) return;
+    setScanning(true);
+    setStatus(null);
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "RESCAN_TAB_MEDIA",
+        tabId: currentTabId,
+      }) as { response: VideoQueryResponse | null } | undefined;
+      if (res?.response?.type === "VIDEOS_FOUND") {
+        applyResponse(currentTabId, res.response);
+        setStatus(`${t("扫描完成，发现")} ${res.response.videos.length} ${t("条媒体。")}`);
+      } else {
+        setStatus(t("扫描完成，未发现新的媒体。"));
+      }
+    } catch {
+      setStatus(t("扫描失败，请重试。"));
+    } finally {
+      setScanning(false);
+    }
+  }, [currentTabId, scanning, applyResponse]);
 
   // 合并后台返回的 HLS 缓存
   const applyHlsResults = useCallback(
@@ -665,6 +854,7 @@ export default function App() {
         updateEditPage(tab.id, url);
         setVideos([]);
         setMsePlayback(false);
+        setHasVideoElement(false);
       }
 
       // 标签页切换时清理旧数据
@@ -680,6 +870,20 @@ export default function App() {
       }
 
       setPageUrl(url);
+
+      // 会员设置「自动开启网络识别」：权限已授予时静默开启当前标签页；
+      // 权限未授予时不在后台偷偷申请，由用户在弹窗里点击开启。
+      if (autoNetworkDetection && autoNetworkTried.current !== tab.id &&
+          networkTabId !== tab.id && /^https?:\/\//i.test(url)) {
+        autoNetworkTried.current = tab.id;
+        const granted = await chrome.permissions.contains({ permissions: ["webRequest"] }).catch(() => false);
+        if (granted) {
+          const enabled = await chrome.runtime.sendMessage({
+            type: "SET_TAB_NETWORK_MEDIA", tabId: tab.id, enabled: true,
+          }).catch(() => undefined) as { ok?: boolean } | undefined;
+          if (enabled?.ok) setNetworkTabId(tab.id);
+        }
+      }
 
       update = mediaUpdate.current;
       const { response } = await chrome.runtime.sendMessage({
@@ -753,12 +957,14 @@ export default function App() {
       } else if (update === mediaUpdate.current) {
         setVideos([]);
         setMsePlayback(false);
+        setHasVideoElement(false);
         setStatus(t("当前页面暂不支持检测，请确认页面已加载完成。"));
       }
     } catch {
       if (request !== mediaRefresh.current || update !== mediaUpdate.current) return;
       setVideos([]);
       setMsePlayback(false);
+      setHasVideoElement(false);
       setStatus(t("当前页面暂不支持检测，请确认页面已加载完成。"));
     }
   }, [
@@ -770,6 +976,8 @@ export default function App() {
     applyTasks,
     applyLiveTasks,
     refreshGlobalTasks,
+    autoNetworkDetection,
+    networkTabId,
   ]);
 
   // 初始化
@@ -1521,6 +1729,28 @@ export default function App() {
     }
   };
 
+  // 已成功保存过的资源 URL（用于「已下载」标记与「隐藏已下载」过滤）。
+  const downloadedUrls = new Set<string>();
+  for (const item of globalTasks) {
+    if (canBulkClearUnifiedTask(item)) downloadedUrls.add(item.task.sourceUrl);
+  }
+
+  const visibleVideos = videos.filter((video) => {
+    if (dismissedIds.has(video.id)) return false;
+    if (isBlacklistedMedia(video.url, blacklist)) return false;
+    if (viewPrefs.hidePreviews && video.previewSuspect) return false;
+    if (viewPrefs.hideDownloaded && downloadedUrls.has(video.url)) return false;
+    return true;
+  });
+
+  const dismissVideo = useCallback((id: string) => {
+    setDismissedIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
   const hostname = (() => {
     try {
       return pageUrl ? new URL(pageUrl).hostname : "…";
@@ -1528,6 +1758,8 @@ export default function App() {
       return pageUrl || "…";
     }
   })();
+
+  const networkOn = currentTabId !== null && networkTabId === currentTabId;
 
   return (
     <div className="app">
@@ -1539,61 +1771,136 @@ export default function App() {
           </p>
         </div>
 
-        <button
-          className="refresh-btn"
-          type="button"
-          title={lang === "zh" ? "Switch to English" : "切换到中文"}
-          onClick={() => setUiLang(lang === "zh" ? "en" : "zh")}
-        >
-          {lang === "zh" ? "EN" : "中文"}
-        </button>
-        <button
-          className="refresh-btn"
-          onClick={() => void refresh()}
-          title={t("重新检测")}
-        >
-          ⟳
-        </button>
+        <div className="app-header-actions">
+          <button
+            className="refresh-btn"
+            type="button"
+            title={lang === "zh" ? "Switch to English" : "切换到中文"}
+            onClick={() => setUiLang(lang === "zh" ? "en" : "zh")}
+          >
+            {lang === "zh" ? "EN" : "中文"}
+          </button>
+          <button
+            className="refresh-btn"
+            onClick={() => void rescanPage()}
+            disabled={scanning || currentTabId === null}
+            title={t("重新扫描本页（含网络识别历史补扫）", "Re-scan this page (includes network history backfill)")}
+          >
+            {scanning ? t("扫描中…", "Scanning…") : t("扫描", "Scan")}
+          </button>
+          <button
+            className="refresh-btn"
+            onClick={() => void refresh()}
+            title={t("重新检测")}
+          >
+            ⟳
+          </button>
+        </div>
       </header>
 
-      <div className="summary">
-        <span>{t("检测到 ")}{videos.length}{t(" 个资源")}</span>
-        <span className="live-indicator">
-          <i />
-          {t("实时检测")}
-        </span>
-      </div>
-
-      <div className="summary">
-        <span title={t("仅识别授权标签页后续发起且可归属的请求；启用后可重新播放。")}>{t("当前标签页网络识别")}</span>
-        <button
-          type="button"
-          aria-pressed={currentTabId !== null && networkTabId === currentTabId}
-          disabled={networkBusy || !/^https?:\/\//i.test(pageUrl)}
-          onClick={() => void toggleNetwork()}
-        >
-          {currentTabId !== null && networkTabId === currentTabId ? t("关闭网络识别") : t("开启网络识别")}
-        </button>
-      </div>
-      {networkError && <p className="status" role="status">{networkError}</p>}
-      <LicensePanel onTierChange={setLicenseTier} />
-      <LiveVolumeSettings licenseTier={licenseTier} />
-
-      {status && (
-        <p className="status">{status}</p>
+      {settingsOpen && (
+        <section className="settings-panel" aria-label={t("设置")}>
+          <div className="settings-panel-head">
+            <strong>{t("设置")}</strong>
+            <button type="button" className="settings-close" onClick={() => setSettingsOpen(false)}>
+              ×
+            </button>
+          </div>
+          <div className="summary settings-row">
+            <span title={t("仅识别授权标签页后续发起且可归属的请求；启用后可重新播放。")}>
+              {t("当前标签页网络识别")}
+            </span>
+            <button
+              type="button"
+              aria-pressed={networkOn}
+              disabled={networkBusy || !/^https?:\/\//i.test(pageUrl)}
+              onClick={() => void toggleNetwork()}
+            >
+              {networkOn ? t("关闭网络识别") : t("开启网络识别")}
+            </button>
+          </div>
+          <div className="summary settings-row">
+            <span title={t("打开弹窗时自动为当前标签页开启网络识别；首次仍需手动授予 webRequest 权限。")}>
+              {t("自动开启网络识别")}
+            </span>
+            <label>
+              <input
+                type="checkbox"
+                checked={autoNetworkDetection}
+                disabled={!meetsTier(licenseTier, "member")}
+                onChange={(event) => {
+                  const next = event.currentTarget.checked;
+                  setAutoNetworkDetection(next);
+                  autoNetworkTried.current = 0;
+                  void chrome.storage.local.set({ [AUTO_NETWORK_DETECTION_KEY]: next }).catch(() => {});
+                }}
+              />
+              {t("启用")}
+            </label>
+          </div>
+          {!meetsTier(licenseTier, "member") && (
+            <p className="license-hint">{t("自动开启网络识别需会员，请在「会员」面板激活密钥。")}</p>
+          )}
+          <div className="summary settings-row">
+            <span>{t("隐藏「可能是预览」的条目", "Hide “possible preview” entries")}</span>
+            <label>
+              <input
+                type="checkbox"
+                checked={viewPrefs.hidePreviews}
+                onChange={(event) => changeViewPref("hidePreviews", event.currentTarget.checked)}
+              />
+              {t("启用", "Enable")}
+            </label>
+          </div>
+          <div className="summary settings-row">
+            <span title={t("已成功保存到磁盘的条目不再显示。", "Entries already saved to disk are hidden.")}>
+              {t("隐藏已下载的条目", "Hide downloaded entries")}
+            </span>
+            <label>
+              <input
+                type="checkbox"
+                checked={viewPrefs.hideDownloaded}
+                onChange={(event) => changeViewPref("hideDownloaded", event.currentTarget.checked)}
+              />
+              {t("启用", "Enable")}
+            </label>
+          </div>
+          <div className="summary settings-row" data-blacklist-editor>
+            <span title={t("黑名单站点的媒体不再生成卡片；子域名同样生效。", "Media from blacklisted domains no longer appears as cards; subdomains match too.")}>
+              {t("域名黑名单", "Domain blacklist")}
+            </span>
+            <BlacklistEditor
+              hosts={blacklist}
+              currentHost={hostname}
+              onAdd={addBlacklistHost}
+              onRemove={removeBlacklistHost}
+            />
+          </div>
+          {networkError && <p className="status" role="status">{networkError}</p>}
+          <LicensePanel onTierChange={setLicenseTier} />
+          <LiveVolumeSettings licenseTier={licenseTier} />
+        </section>
       )}
+
+      {status && <p className="status">{status}</p>}
       {tsCancelError && <p className="status" role="alert">{tsCancelError}</p>}
 
       <StreamOriginalTs.Provider value={{ onStart: streamOriginalTs, pending: pendingStreams }}>
       <PendingTsExportCancels.Provider value={pendingTsCancels}>
       <VideoList
-        videos={videos}
+        videos={visibleVideos}
         msePlayback={msePlayback}
-        networkDetectionEnabled={currentTabId !== null && networkTabId === currentTabId}
+        hasVideoElement={hasVideoElement}
+        networkDetectionEnabled={networkOn}
+        onEnableNetworkDetection={() => {
+          if (!networkOn) void toggleNetwork();
+        }}
         filenameDrafts={filenameDrafts}
         onFilenameDraftChange={changeFilenameDraft}
+        onDismissVideo={dismissVideo}
         currentTabId={currentTabId}
         unifiedTasks={globalTasks}
+        downloadedUrls={downloadedUrls}
         onDirectTaskAction={controlDirectTask}
         hlsResults={hlsResults}
         selectedVariants={selectedVariants}
@@ -1616,7 +1923,7 @@ export default function App() {
         onMergeTracks={handleMergeTracks}
       />
 
-      {/* 全局下载任务：与上方「当前页面检测结果」独立，浏览器重启后仍可见 */}
+      {tasksOpen && (
       <section className="download-tasks" aria-label={t("全局下载任务")}>
           <div className="summary download-tasks-head">
             <span>{t("其他下载任务 ")}{visibleTasks.length}</span>
@@ -1711,11 +2018,59 @@ export default function App() {
             ))}
           </div>
       </section>
+      )}
       </PendingTsExportCancels.Provider>
       </StreamOriginalTs.Provider>
 
-      <footer className="app-footer">
-        {APP_VERSION} · MP4 / WebM / FLV / HLS / DASH{t("（预览）")}
+      <footer className="app-toolbar" role="toolbar" aria-label={t("工具栏")}>
+        <button
+          type="button"
+          className={settingsOpen ? "toolbar-btn is-active" : "toolbar-btn"}
+          title={t("设置")}
+          aria-label={t("设置")}
+          aria-pressed={settingsOpen}
+          onClick={() => setSettingsOpen((open) => !open)}
+        >
+          ⚙
+        </button>
+        <button
+          type="button"
+          className={networkOn ? "toolbar-btn is-active" : "toolbar-btn"}
+          title={t("网络识别")}
+          aria-label={t("网络识别")}
+          aria-pressed={networkOn}
+          disabled={networkBusy || !/^https?:\/\//i.test(pageUrl)}
+          onClick={() => void toggleNetwork()}
+        >
+          📡
+        </button>
+        <button
+          type="button"
+          className={tasksOpen ? "toolbar-btn is-active" : "toolbar-btn"}
+          title={t("下载任务")}
+          aria-label={t("下载任务")}
+          aria-pressed={tasksOpen}
+          onClick={() => setTasksOpen((open) => !open)}
+        >
+          🕐
+        </button>
+        <button
+          type="button"
+          className="toolbar-btn"
+          title={t("清理已完成记录")}
+          aria-label={t("清理已完成记录")}
+          disabled={!clearableTasks.length || bulkClearConfirmation !== null || isBulkClearing}
+          onClick={() => {
+            setTasksOpen(true);
+            openBulkClearConfirmation();
+          }}
+        >
+          🗑
+        </button>
+        <span className="toolbar-spacer" />
+        <span className="toolbar-version" title={APP_BUILD_LABEL}>
+          {APP_BUILD_LABEL}
+        </span>
       </footer>
     </div>
   );

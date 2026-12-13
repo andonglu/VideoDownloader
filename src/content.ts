@@ -1,7 +1,9 @@
 import {
   collectVideos,
+  pageThumbnail,
   resetDetector,
 } from "./services/detector";
+import { manifestLikeKindFromUrl } from "./services/networkMediaDetection";
 
 import type {
   DetectedVideo,
@@ -19,7 +21,7 @@ const shadowRootCleanups = new Map<ShadowRoot, () => void>();
 
 function createReport(): VideoQueryResponse {
   const currentRoots = new Set<ShadowRoot>();
-  const { videos, msePlayback } = collectVideos(pageStartTime, (root) => {
+  const { videos, msePlayback, hasVideoElement } = collectVideos(pageStartTime, (root) => {
     currentRoots.add(root);
     if (!shadowRootCleanups.has(root)) {
       shadowRootCleanups.set(root, observeMediaScope(root));
@@ -33,12 +35,24 @@ function createReport(): VideoQueryResponse {
     }
   }
 
+  // 页面标题补全：document.title 缺失或占位时退到 og:title / meta 标题。
+  const metaAttr = (selector: string, name: string): string =>
+    (typeof document.querySelector === "function"
+      ? document.querySelector(selector)?.getAttribute?.(name)?.trim()
+      : undefined) ?? "";
+  const metaTitle = metaAttr('meta[property="og:title"]', "content") ||
+    metaAttr('meta[name="twitter:title"]', "content") ||
+    metaAttr('meta[itemprop="name"]', "content");
+  const pageTitle = document.title.trim() || metaTitle;
+
   return {
     type: "VIDEOS_FOUND",
     videos,
     msePlayback,
+    ...(hasVideoElement ? { hasVideoElement: true } : {}),
+    ...(pageThumbnail() ? { pageThumbUrl: pageThumbnail() } : {}),
     pageUrl: location.href,
-    pageTitle: document.title,
+    pageTitle,
     updatedAt: Date.now(),
   };
 }
@@ -191,6 +205,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       (message?.type === "QUERY_VIDEOS" && window === window.top)) {
     checkPageNavigation();
     sendResponse(sendReport(true));
+  } else if (message?.type === "REPORT_EXISTING_MEDIA") {
+    // 网络识别开启后补扫：把 Performance 里已发生的、像清单的 URL 交给 Background 确认。
+    checkPageNavigation();
+    sendReport(true);
+    const urls = new Set<string>();
+    for (const entry of performance.getEntriesByType("resource") as PerformanceResourceTiming[]) {
+      if (entry.name && manifestLikeKindFromUrl(entry.name)) urls.add(entry.name);
+    }
+    sendResponse({ urls: [...urls] });
   }
   return false;
 });

@@ -23,12 +23,18 @@ interface Props {
   videos: DetectedVideo[];
   /** 页面用 blob: 地址喂流（MSE 播放），被动检测拿不到资源。 */
   msePlayback: boolean;
+  /** 页面存在 video 元素（可能是流媒体页）。 */
+  hasVideoElement: boolean;
   /** 当前标签页已开启网络识别。 */
   networkDetectionEnabled: boolean;
+  /** 请求开启网络识别（触发权限申请）。 */
+  onEnableNetworkDetection?: () => void;
   filenameDrafts: ReadonlyMap<string, string>;
   onFilenameDraftChange: (url: string, draft: string | null) => void;
   currentTabId: number | null;
   unifiedTasks: readonly UnifiedDownloadTask[];
+  /** 已成功保存过的资源 URL，用于「已下载」标记。 */
+  downloadedUrls?: ReadonlySet<string>;
   onDirectTaskAction: DirectTaskActionHandler;
   hlsResults: Map<string, HlsFetchResult>;
   selectedVariants: Map<string, string>;
@@ -60,16 +66,20 @@ interface Props {
   licenseTier: LicenseTier;
   mergeBusy: boolean;
   onMergeTracks: (pair: TrackMergePair) => void;
+  onDismissVideo?: (id: string) => void;
 }
 
 export function VideoList({
   videos,
   msePlayback,
+  hasVideoElement,
   networkDetectionEnabled,
+  onEnableNetworkDetection,
   filenameDrafts,
   onFilenameDraftChange,
   currentTabId,
   unifiedTasks,
+  downloadedUrls,
   onDirectTaskAction,
   hlsResults,
   selectedVariants,
@@ -90,8 +100,10 @@ export function VideoList({
   licenseTier,
   mergeBusy,
   onMergeTracks,
+  onDismissVideo,
 }: Props) {
   if (videos.length === 0) {
+    const suggestNetwork = (msePlayback || hasVideoElement) && !networkDetectionEnabled;
     return (
       <div className="empty-hint">
         <div className="empty-icon">◉</div>
@@ -100,7 +112,17 @@ export function VideoList({
           <span>
             {networkDetectionEnabled
               ? t("已开启网络识别：请重新播放或拖动进度条，触发新的媒体请求后再查看。")
-              : t("该页面使用 MSE 播放，被动检测无法获取地址；点击上方「开启网络识别」后重新播放即可识别。")}
+              : t("该页面使用 MSE 播放，被动检测无法获取地址；开启网络识别后重新播放即可识别。")}
+          </span>
+        )}
+        {suggestNetwork && (
+          <span className="empty-hint-action">
+            {t("该页面看起来像流媒体页面，但被动检测没有拿到地址。")}
+            {onEnableNetworkDetection && (
+              <button type="button" onClick={onEnableNetworkDetection}>
+                {t("开启网络识别")}
+              </button>
+            )}
           </span>
         )}
         <span>{t("播放网页中的视频，检测结果会自动更新。")}</span>
@@ -158,6 +180,8 @@ export function VideoList({
           onLiveRecord={onLiveRecord}
           onLiveAction={onLiveAction}
           licenseTier={licenseTier}
+          downloaded={downloadedUrls?.has(video.url) ?? false}
+          onDismiss={onDismissVideo ? () => onDismissVideo(video.id) : undefined}
         />
       ))}
     </div>
