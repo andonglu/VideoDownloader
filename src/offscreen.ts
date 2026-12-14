@@ -159,15 +159,12 @@ import type {
   StoredLiveTrack,
 } from "./types/liveStorage";
 import { hasLiveRecordingContext, liveTaskFromRecord } from "./types/liveStorage";
+import { downloadBasename, isChromeDownloadId, resolveSaveOutcome, type ExportReceipt, type ExportSaveResponse, type ReconcileMergedExportMessage, type ReconcileMergedExportResponse } from "./services/exportReconcile";
 import {
-  downloadBasename,
-  isChromeDownloadId,
-  resolveSaveOutcome,
-  type ExportReceipt,
-  type ExportSaveResponse,
-  type ReconcileMergedExportMessage,
-  type ReconcileMergedExportResponse,
-} from "./services/exportReconcile";
+  isLocalMediaRuntime,
+  registerMediaRuntimeHandler,
+  sendToBackground as sendToBackgroundMessage,
+} from "./services/mediaRuntime";
 
 const CONCURRENCY = 4;
 const MAX_RETRIES = 3;
@@ -351,8 +348,7 @@ let documentTokenRequest: Promise<void> | null = null;
 function ensureDocumentToken(): Promise<void> {
   if (offscreenDocumentId) return Promise.resolve();
 
-  documentTokenRequest ??= chrome.runtime
-    .sendMessage({ type: "OFFSCREEN_RUNTIME_READY" })
+  documentTokenRequest ??= sendToBackgroundMessage({ type: "OFFSCREEN_RUNTIME_READY" })
     .then((response: unknown) => {
       const payload = response as
         | { ok?: boolean; documentId?: string }
@@ -377,8 +373,7 @@ function ensureDocumentToken(): Promise<void> {
  */
 function sendToBackground(message: Record<string, unknown>): void {
   void ensureDocumentToken().then(() => {
-    void chrome.runtime
-      .sendMessage({
+    void sendToBackgroundMessage({
         ...message,
         ...(offscreenDocumentId
           ? { documentId: offscreenDocumentId }
@@ -1968,7 +1963,7 @@ async function convertTsProduct(taskId: string, parts: AsyncIterable<Blob>): Pro
     if (!offscreenDocumentId) throw new Error("无法读取 TS 导出预算：未取得 Offscreen 文档令牌");
     let response: { ok?: boolean; budget?: unknown; error?: unknown } | undefined;
     try {
-      response = await waitForTsExportReply(chrome.runtime.sendMessage({ type: "GET_TS_EXPORT_BUDGET", documentId: offscreenDocumentId }), signal);
+      response = await waitForTsExportReply(sendToBackgroundMessage({ type: "GET_TS_EXPORT_BUDGET", documentId: offscreenDocumentId }), signal) as typeof response;
     } catch (error) {
       signal.throwIfAborted();
       throw new Error(`无法读取 TS 导出预算：${errorText(error)}`, { cause: error });
@@ -2191,7 +2186,7 @@ async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, form
       closeTsExportCancellation(taskId, attempt);
       signal.throwIfAborted();
       dispatched = true;
-      const response = (await chrome.runtime.sendMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
+      const response = (await sendToBackgroundMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
       const outcome = resolveSaveOutcome(response);
       journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity } : {}), updatedAt: Date.now() };
       await persist(journal);
@@ -2252,7 +2247,7 @@ async function saveMergedProduct(
       await persist({ ...intent, status: "saving", updatedAt: startedAt });
       attempt = intent;
 
-      const response = (await chrome.runtime.sendMessage({
+      const response = (await sendToBackgroundMessage({
         type: "EXPORT_MERGED_BLOB",
         taskId,
         tabId,
@@ -2423,7 +2418,7 @@ async function reconcileExportState<T extends ReconcilableExportState>(
       ...(isChromeDownloadId(chromeDownloadId) ? { chromeDownloadId } : {}),
       ...(state.attemptUrl !== undefined ? { attemptUrl: state.attemptUrl } : {}),
     };
-    const response = (await chrome.runtime.sendMessage(message)) as ReconcileMergedExportResponse | undefined;
+    const response = (await sendToBackgroundMessage(message)) as ReconcileMergedExportResponse | undefined;
     const matchedId = response?.chromeDownloadId;
     const trustedId = isChromeDownloadId(matchedId) && (isChromeDownloadId(chromeDownloadId)
       ? matchedId === chromeDownloadId
@@ -3255,7 +3250,7 @@ async function streamDashFmp4Core(taskId: string): Promise<{ ok: boolean; error?
     journal = intent;
     signal.throwIfAborted();
     dispatched = true;
-    const response = (await chrome.runtime.sendMessage({
+    const response = (await sendToBackgroundMessage({
       type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename,
     })) as ExportSaveResponse | undefined;
     const outcome = resolveSaveOutcome(response);
@@ -4612,7 +4607,7 @@ async function saveLiveVolumeCore(
     closeTsExportCancellation(taskId, attempt);
     signal.throwIfAborted();
     dispatched = true;
-    const response = (await chrome.runtime.sendMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
+    const response = (await sendToBackgroundMessage({ type: "EXPORT_MERGED_BLOB", taskId, tabId: task.tabId, url, filename })) as ExportSaveResponse | undefined;
     const outcome = resolveSaveOutcome(response);
     journal = { ...intent, ...outcome, ...(outcome.status === "saved" ? { integrity } : {}), updatedAt: Date.now() };
     await persist(journal);
@@ -5503,8 +5498,7 @@ async function mergeDetectedTracks(
 
         lastPhase = phase;
         lastPercent = percent;
-        void chrome.runtime
-          .sendMessage({ type: "TRACK_MERGE_PROGRESS", stage: phase, received, total })
+        void sendToBackgroundMessage({ type: "TRACK_MERGE_PROGRESS", stage: phase, received, total })
           .catch(() => {});
       },
     }).catch(async (error: unknown) => {
@@ -5515,7 +5509,7 @@ async function mergeDetectedTracks(
 
     const url = URL.createObjectURL(file.slice(0, file.size, "video/mp4"));
 
-    const response = (await chrome.runtime.sendMessage({
+    const response = (await sendToBackgroundMessage({
       type: "EXPORT_MERGED_BLOB",
       url,
       filename: name,
@@ -5583,8 +5577,13 @@ function runAfterDashRestore(
   return runAfterRestore(sendResponse, restoreDashTasks, "DASH 任务恢复失败", work, dispatchTaskId);
 }
 
-chrome.runtime.onMessage.addListener(
-  (message, _sender, sendResponse) => {
+type MediaRuntimeMessage = { type?: string; [key: string]: any };
+
+function handleMediaRuntimeMessage(
+  message: MediaRuntimeMessage,
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+): boolean | void {
     // Background 在创建本文档后用它确认监听已就绪：
     // createDocument 只保证文档创建完成，脚本可能还没跑到这里
     if (message?.type === "OFFSCREEN_PING") {
@@ -5952,9 +5951,14 @@ chrome.runtime.onMessage.addListener(
     }
 
     return false;
-  }
-);
+}
 
+if (isLocalMediaRuntime()) {
+  // Firefox：媒体运行时与后台页同上下文，直接注册本地处理器。
+  registerMediaRuntimeHandler(handleMediaRuntimeMessage);
+} else {
+  chrome.runtime.onMessage.addListener(handleMediaRuntimeMessage);
+}
 // 通知 Background 新运行实例已可接收消息，并在响应中取得本文档的令牌；
 // 之后的每次状态回传都会携带该令牌。不等待恢复完成。
 void ensureDocumentToken();

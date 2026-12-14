@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "StreamSnag Firefox Capability Probe",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "streamsnag-firefox-capability@example.com",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": ["storage", "webRequest", "webRequestBlocking"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  }
+}

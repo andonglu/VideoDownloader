@@ -41,6 +41,13 @@ import type {
   PaidLicenseTier,
 } from "./types/license";
 import {
+  LOCAL_MEDIA_DOCUMENT_ID,
+  isLocalMediaRuntime,
+  registerBackgroundMessageHandler,
+  sendToMediaRuntime,
+  waitForLocalMediaRuntime,
+} from "./services/mediaRuntime";
+import {
   deleteDashTask,
   deleteDirectTask,
   deleteLiveTask,
@@ -344,7 +351,8 @@ function invalidateMediaReads(tabId: number, state: TabMediaState) {
 
 function activeFrameTree(frames: ActiveFrame[]): Map<number, ActiveFrame> {
   const eligible = frames.filter((frame) =>
-    frame.documentLifecycle === "active" && frame.documentId && !frame.errorOccurred
+    (frame.documentLifecycle === "active" || (isLocalMediaRuntime() && !frame.documentLifecycle)) &&
+    frame.documentId && !frame.errorOccurred
   );
   const top = eligible.find((frame) => frame.frameId === 0);
   if (!top) return new Map();
@@ -416,8 +424,11 @@ function validMediaIdentity(identity: MediaDocumentIdentity): boolean {
 
 function senderMediaIdentity(sender: chrome.runtime.MessageSender): MediaDocumentIdentity | null {
   const { frameId, documentId, tab } = sender;
+  // Firefox 的 MessageSender 不提供 documentLifecycle，按活动文档处理。
+  const activeLifecycle = sender.documentLifecycle === "active" ||
+    (isLocalMediaRuntime() && !sender.documentLifecycle);
   if (sender.id !== chrome.runtime.id || !validTabId(tab?.id) || !validTabId(frameId) || !documentId ||
-      sender.documentLifecycle !== "active") return null;
+      !activeLifecycle) return null;
   return { tabId: tab.id, frameId, documentId };
 }
 
@@ -1076,6 +1087,23 @@ async function getDashManifest(
  */
 async function getOffscreenContexts(): Promise<chrome.runtime.ExtensionContext[]> {
   const epoch = offscreenEpoch;
+
+  // Firefox 媒体运行时运行在后台页内部，不存在独立的 offscreen 文档；
+  // 用固定的伪文档 ID 参与代际校验，保持与 Chromium 一致的状态机。
+  if (isLocalMediaRuntime()) {
+    observeOffscreenDocument(LOCAL_MEDIA_DOCUMENT_ID);
+    return [{
+      contextId: LOCAL_MEDIA_DOCUMENT_ID,
+      contextType: "OFFSCREEN_DOCUMENT",
+      documentId: LOCAL_MEDIA_DOCUMENT_ID,
+      documentOrigin: new URL(chrome.runtime.getURL("")).origin,
+      documentUrl: chrome.runtime.getURL(OFFSCREEN_PATH),
+      incognito: false,
+      tabId: -1,
+      windowId: -1,
+    }] as chrome.runtime.ExtensionContext[];
+  }
+
   const contexts = await chrome.runtime.getContexts({
     contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
     documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
@@ -1093,6 +1121,13 @@ async function hasOffscreenDocument(): Promise<boolean> {
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
+  if (isLocalMediaRuntime()) {
+    await waitForLocalMediaRuntime();
+    await waitForOffscreenReady();
+    await getOffscreenContexts();
+    return;
+  }
+
   if (!(await hasOffscreenDocument())) {
     // 并发创建时只允许一个，重复创建的错误可以忽略
     if (!offscreenCreating) {
@@ -1140,8 +1175,7 @@ async function waitForOffscreenReady(): Promise<void> {
   const deadline = Date.now() + OFFSCREEN_READY_TIMEOUT_MS;
 
   while (Date.now() < deadline) {
-    const response = (await chrome.runtime
-      .sendMessage({ type: "OFFSCREEN_PING" })
+    const response = (await sendToMediaRuntime({ type: "OFFSCREEN_PING" })
       .catch(() => undefined)) as { ok?: boolean } | undefined;
 
     if (response?.ok === true) return;
@@ -1228,7 +1262,7 @@ function isOffscreenPage(sender: chrome.runtime.MessageSender): boolean {
 
 async function acceptOffscreenSender(
   sender: chrome.runtime.MessageSender,
-  message: { documentId?: unknown }
+  message: { documentId?: unknown; [key: string]: any }
 ): Promise<boolean> {
   if (sender.url !== chrome.runtime.getURL(OFFSCREEN_PATH)) return false;
   const claimed =
@@ -1520,6 +1554,17 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
       enqueuedAt: task.startedAt,
     });
   }
+}
+
+export async function pocMediaDebug(tabId: number): Promise<unknown> {
+  const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch((error) => ({ error: String(error) }));
+  const state = tabMedia.get(tabId);
+  return {
+    frames,
+    stateFrames: state ? [...state.frames.keys()] : null,
+    stateReports: state ? [...state.reports.keys()] : null,
+    videos: state ? aggregateTabMedia(state).videos.map((video) => ({ url: video.url, kind: video.kind })) : null,
+  };
 }
 
 async function hydrateDownloadTasks(): Promise<void> {
@@ -2074,7 +2119,7 @@ async function probeOffscreenTasks(): Promise<OffscreenProbe> {
   const epoch = offscreenEpoch;
   await waitForOffscreenReady();
   assertOffscreenEpoch(epoch);
-  const snapshot = (await chrome.runtime.sendMessage({
+  const snapshot = (await sendToMediaRuntime({
     type: "OFFSCREEN_SYNC_TASKS",
   })) as OffscreenTaskSnapshot | undefined;
   assertOffscreenEpoch(epoch);
@@ -2141,7 +2186,7 @@ async function sendDispatchCommand(
     attempt.documentId = offscreenDocumentId;
     offscreenOwners.set(id, attempt.documentId);
     sent = true;
-    const response = await chrome.runtime.sendMessage(message).catch(() => undefined) as
+    const response = await sendToMediaRuntime(message).catch(() => undefined) as
       { ok?: boolean; error?: string } | undefined;
     const probe = response?.ok === undefined
       ? await probeOffscreenTasks().catch(() => undefined) : undefined;
@@ -2440,8 +2485,7 @@ function clearHlsForSource(tabId: number, sourceUrl: string): void {
     }
 
     if (!neverStarted) {
-      void chrome.runtime
-        .sendMessage({
+      void sendToMediaRuntime({
           type: "OFFSCREEN_CANCEL_TASK",
           taskId: id,
         })
@@ -2562,8 +2606,7 @@ function clearDashForSource(tabId: number, sourceUrl: string): void {
     }
 
     if (!neverStarted) {
-      void chrome.runtime
-        .sendMessage({
+      void sendToMediaRuntime({
           type: "OFFSCREEN_CANCEL_DASH_TASK",
           taskId: id,
         })
@@ -2593,8 +2636,7 @@ function clearLiveForSource(tabId: number, sourceUrl: string): void {
     }
 
     liveTasks.delete(id);
-    void chrome.runtime
-      .sendMessage({
+    void sendToMediaRuntime({
         type: "OFFSCREEN_STOP_LIVE",
         taskId: id,
       })
@@ -3306,7 +3348,7 @@ async function controlOffscreenExit(
   const slot = queue.get(taskId);
   if (offscreenDispatches.get(taskId)?.uncertain === false) return { ok: false, error: DISPATCH_PENDING };
   await ensureOffscreenDocument();
-  const response = await chrome.runtime.sendMessage({ type, taskId }).catch(() => undefined) as
+  const response = await sendToMediaRuntime({ type, taskId }).catch(() => undefined) as
     { ok?: boolean; error?: string } | undefined;
   if (response?.ok === false) return { ok: false, error: response.error ?? "操作失败" };
   if (response?.ok !== true) {
@@ -3440,7 +3482,7 @@ async function controlLiveRecording(
               ? "OFFSCREEN_CONFIRM_LIVE_VOLUME_EXPORT"
               : "OFFSCREEN_EXPORT_LIVE_TASK";
 
-    const result = (await chrome.runtime.sendMessage({
+    const result = (await sendToMediaRuntime({
       type,
       taskId,
       ...(action === "merge" && outputFormat !== undefined ? { outputFormat } : {}),
@@ -3739,7 +3781,7 @@ async function controlHlsDownload(
 
   await ensureOffscreenDocument();
 
-  const response = (await chrome.runtime.sendMessage({
+  const response = (await sendToMediaRuntime({
     type: target,
     taskId,
     ...(type === "MERGE_HLS_DOWNLOAD" && outputFormat !== undefined ? { outputFormat } : {}),
@@ -3970,7 +4012,7 @@ async function controlDashDownload(
 
   await ensureOffscreenDocument();
 
-  const response = (await chrome.runtime.sendMessage({
+  const response = (await sendToMediaRuntime({
     type: target,
     taskId,
   })) as { ok?: boolean; error?: string } | undefined;
@@ -4114,7 +4156,7 @@ async function deleteStreamHistory(
     ? await getStartFailureIsolation(taskId).catch(() => undefined) : undefined;
   await ensureOffscreenDocument();
 
-  const response = (await chrome.runtime.sendMessage(bulk ? {
+  const response = (await sendToMediaRuntime(bulk ? {
     type: "OFFSCREEN_BULK_CLEAR_COMPLETED_TASK",
     kind,
     taskId,
@@ -4535,8 +4577,11 @@ export async function resetLicenseStateForTests(state: LicenseState | null = nul
   getDefaultTaskQueue().setVodConcurrency(TIER_VOD_CONCURRENCY[currentLicenseTier()]);
 }
 
-chrome.runtime.onMessage.addListener(
-  (message, sender, sendResponse) => {
+function handleExtensionMessage(
+  message: { type?: string; [key: string]: any },
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+): boolean | void {
     if (sender.id !== chrome.runtime.id) return false;
     const fromPopup = sender.url === chrome.runtime.getURL("index.html");
     const fromOffscreen = isOffscreenPage(sender);
@@ -4667,7 +4712,7 @@ chrome.runtime.onMessage.addListener(
           return { ok: false, error: "无效的流式保存请求" };
         }
         await ensureOffscreenDocument();
-        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine, format })) ??
+        return (await sendToMediaRuntime({ type: "OFFSCREEN_STREAM_ORIGINAL_TS", taskId, engine, format })) ??
           { ok: false, error: "保存结果暂未确认，请检查任务状态" };
       })().then(sendResponse, () => sendResponse({ ok: false, error: "保存结果暂未确认，请检查任务状态" }));
       return true;
@@ -4679,7 +4724,7 @@ chrome.runtime.onMessage.addListener(
       void (async () => {
         if (typeof taskId !== "string" || !taskId || typeof attemptId !== "string" || !attemptId ||
             (engine !== "hls" && engine !== "live") || !(await hasOffscreenDocument())) return ended;
-        return (await chrome.runtime.sendMessage({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, attemptId, engine })) ?? ended;
+        return (await sendToMediaRuntime({ type: "OFFSCREEN_CANCEL_TS_EXPORT", taskId, attemptId, engine })) ?? ended;
       })().then(sendResponse, () => sendResponse(ended));
       return true;
     }
@@ -5139,7 +5184,7 @@ chrome.runtime.onMessage.addListener(
 
         try {
           await ensureOffscreenDocument();
-          const response = await chrome.runtime.sendMessage({
+          const response = await sendToMediaRuntime({
             type: "OFFSCREEN_MERGE_TRACKS",
             videoUrl,
             audioUrl,
@@ -5247,7 +5292,7 @@ chrome.runtime.onMessage.addListener(
     if (message?.type === "E2E_IDB_DELETE_HOOK") {
       ensureOffscreenDocument()
         .then(() =>
-          chrome.runtime.sendMessage({
+          sendToMediaRuntime({
             ...message,
             type: "OFFSCREEN_E2E_IDB_DELETE_HOOK",
           })
@@ -5395,8 +5440,11 @@ chrome.runtime.onMessage.addListener(
     }
 
     return false;
-  }
-);
+}
+
+chrome.runtime.onMessage.addListener(handleExtensionMessage);
+// Firefox 本地媒体运行时直接调用该处理器，绕过 runtime.sendMessage 的跨上下文投递限制。
+registerBackgroundMessageHandler(handleExtensionMessage);
 
 chrome.downloads.onChanged.addListener((delta) => {
   void onChromeDownloadChanged(delta);
@@ -5448,8 +5496,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       !neverStarted &&
       (task.status === "downloading" || task.status === "queued")
     ) {
-      void chrome.runtime
-        .sendMessage({
+      void sendToMediaRuntime({
           type: "OFFSCREEN_PAUSE_TASK",
           taskId: id,
         })

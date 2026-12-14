@@ -3,6 +3,7 @@ node_modules/
 
 # build output
 dist/
+dist-firefox/
 
 # logs
 *.log
@@ -17,6 +18,7 @@ Thumbs.db
 # e2e（Playwright 浏览器缓存与截图产物）
 .pw-browsers/
 e2e/artifacts/
+e2e/firefox-poc/artifacts/
 
 # D3-A / V0.3.1-E 真实媒体测试集：只入库脚本，样本与报告本地生成
 e2e/media/samples/

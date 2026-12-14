@@ -41,7 +41,15 @@
     "e2e:media:recovery": "node e2e/media/e2e-recovery.mjs",
     "e2e:media:playback": "node e2e/media/playback.mjs",
     "e2e:media:playback:browser": "node e2e/media/playback-browser.mjs",
-    "e2e:media:archive": "node e2e/media/archive.mjs"
+    "e2e:media:archive": "node e2e/media/archive.mjs",
+    "build:firefox": "npm run build && node e2e/firefox-poc/build-firefox.mjs",
+    "poc:firefox:fixtures": "node e2e/firefox-poc/make-fixtures.mjs",
+    "poc:firefox:main": "node e2e/firefox-poc/run-firefox.mjs --mode main",
+    "poc:firefox:direct": "node e2e/firefox-poc/run-firefox.mjs --mode direct",
+    "poc:firefox:restart": "node e2e/firefox-poc/run-firefox.mjs --mode restart",
+    "poc:firefox:chromium": "node e2e/firefox-poc/run-chromium.mjs",
+    "poc:firefox:capability": "node e2e/firefox-poc/capability-probe.mjs",
+    "poc:firefox:verify": "node e2e/firefox-poc/verify-results.mjs"
   },
   "dependencies": {
     "mux.js": "6.3.0",
