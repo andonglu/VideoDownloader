@@ -4,6 +4,7 @@ import {
   stableId,
   suggestedFilenameStem,
   type DetectedVideo,
+  type GetAllTabMediaResponse,
   type VideoQueryResponse,
   type VideoSizeResponse,
 } from "./types/video";
@@ -24,7 +25,8 @@ import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./service
 import {
   LICENSE_STORAGE_KEY,
   LICENSE_REVERIFY_TTL_MS,
-  TIER_VOD_CONCURRENCY,
+  VOD_CONCURRENCY_STORAGE_KEY,
+  clampVodConcurrency,
   effectiveTier,
   licenseApiBase,
   licenseGateError,
@@ -79,6 +81,13 @@ import {
   recordFromDirectTask,
 } from "./types/directStorage";
 import {
+  DEFAULT_DOWNLOAD_FOLDER,
+  DOWNLOAD_FOLDER_STORAGE_KEY,
+  NAMING_RULES_STORAGE_KEY,
+  resolveNamingDetails,
+} from "./services/namingRules";
+import { buildDownloadPath } from "./services/downloadPath";
+import {
   rebuildTaskSnapshot,
 } from "./services/hlsRecovery";
 import {
@@ -116,6 +125,9 @@ import {
   resetStartFailureIsolationForTests,
 } from "./services/startFailureIsolation";
 import type {
+  BulkDownloadItem,
+  BulkDownloadResponse,
+  BulkDownloadResult,
   DirectDownloadTask,
   DownloadEngineKind,
   UnifiedDownloadTask,
@@ -145,6 +157,9 @@ interface TabMediaState {
 
 const tabMedia = new Map<number, TabMediaState>();
 let mediaRevision = 0;
+
+/** 本会话 Background 启动时间；Worker 重启后随模块重新求值（C-A）。 */
+const sessionStartedAt = Date.now();
 
 // HLS 分片下载任务（按任务 ID）
 const downloadTasks = new Map<string, HlsDownloadTask>();
@@ -536,6 +551,28 @@ function aggregateTabMedia(state: TabMediaState, fallbackTitle = ""): VideoQuery
     pageTitle,
     updatedAt: updatedAt || Date.now(),
   };
+}
+
+/**
+ * 跨标签页只读快照（CORE-1 / C-A）：只读内存 `tabMedia`，不刷新帧树、
+ * 不写库、不派发任务，也不改角标。没有媒体的标签页不返回。
+ */
+function aggregateAllTabMedia(): GetAllTabMediaResponse {
+  const tabs: GetAllTabMediaResponse["tabs"] = [];
+  for (const state of tabMedia.values()) {
+    if (!state.frames.has(0)) continue;
+    const response = aggregateTabMedia(state);
+    if (!response.videos.length) continue;
+    tabs.push({
+      tabId: state.tabId,
+      pageUrl: response.pageUrl,
+      pageTitle: response.pageTitle,
+      videos: response.videos,
+      updatedAt: response.updatedAt,
+    });
+  }
+  tabs.sort((a, b) => a.tabId - b.tabId);
+  return { ok: true, sessionStartedAt, tabs };
 }
 
 // 网络模块只传入已完成 MIME/会话筛选的候选；归属验证和发布由同一聚合负责。
@@ -1366,6 +1403,8 @@ async function hydrateDashTasks(epoch: number): Promise<void> {
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
       filenameStem: task.filenameStem,
+      downloadFolder: task.downloadFolder,
+      audioOnly: task.audioOnly === true,
       videoRepresentationId: task.videoRepresentationId ?? null,
       audioRepresentationId: task.audioRepresentationId ?? null,
       priority: 0,
@@ -1419,6 +1458,8 @@ async function hydrateDashTasks(epoch: number): Promise<void> {
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
         filenameStem: task.filenameStem,
+        downloadFolder: task.downloadFolder,
+        audioOnly: task.audioOnly === true,
         videoRepresentationId: task.videoRepresentationId ?? null,
         audioRepresentationId: task.audioRepresentationId ?? null,
         priority: 0,
@@ -1454,6 +1495,7 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
       filenameStem: task.filenameStem,
+      downloadFolder: task.downloadFolder,
       variantUri: record.variantUri,
       priority: 0,
       enqueuedAt: task.startedAt,
@@ -1515,6 +1557,7 @@ async function hydrateQueuedLiveTasks(epoch: number): Promise<void> {
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
       filenameStem: task.filenameStem,
+      downloadFolder: task.downloadFolder,
       variantUri: record.variantUri,
       priority: 0,
       enqueuedAt: task.startedAt,
@@ -1579,6 +1622,8 @@ async function hydrateDownloadGeneration(epoch: number): Promise<void> {
         tabId: snapshot.tabId,
         sourceUrl: snapshot.sourceUrl,
         filenameStem: snapshot.filenameStem,
+        downloadFolder: snapshot.downloadFolder,
+        audioOnly: snapshot.audioOnly === true,
         variantUri: record.variantUri ?? null,
         priority: 0,
         enqueuedAt: snapshot.startedAt,
@@ -1623,6 +1668,8 @@ async function hydrateDownloadGeneration(epoch: number): Promise<void> {
           tabId: snapshot.tabId,
           sourceUrl: snapshot.sourceUrl,
           filenameStem: snapshot.filenameStem,
+          downloadFolder: snapshot.downloadFolder,
+          audioOnly: snapshot.audioOnly === true,
           variantUri: record.variantUri ?? null,
           priority: 0,
           enqueuedAt: snapshot.startedAt,
@@ -1842,6 +1889,8 @@ async function persistNeverStartedHls(
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
         filenameStem: task.filenameStem ?? saved?.filenameStem ?? previous?.filenameStem,
+        downloadFolder: task.downloadFolder ?? saved?.downloadFolder ?? previous?.downloadFolder,
+        audioOnly: task.audioOnly === true || previous?.audioOnly === true,
         variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
@@ -1914,6 +1963,7 @@ async function persistNeverStartedLive(
         tabId: task.tabId,
         sourceUrl: task.sourceUrl,
         filenameStem: task.filenameStem ?? saved?.filenameStem ?? previous?.filenameStem,
+        downloadFolder: task.downloadFolder ?? saved?.downloadFolder ?? previous?.downloadFolder,
         variantUri: saved?.variantUri ?? previous?.variantUri ?? null,
         startedAt: task.startedAt,
         updatedAt: updated.updatedAt,
@@ -2272,6 +2322,8 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         tabId: item.tabId,
         sourceUrl: item.sourceUrl,
         filenameStem: item.filenameStem,
+        ...(item.downloadFolder ? { downloadFolder: item.downloadFolder } : {}),
+        ...(item.audioOnly ? { audioOnly: true } : {}),
         variantUri: item.variantUri ?? null,
       });
     }
@@ -2291,6 +2343,8 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
         tabId: item.tabId,
         sourceUrl: item.sourceUrl,
         filenameStem: item.filenameStem,
+        ...(item.downloadFolder ? { downloadFolder: item.downloadFolder } : {}),
+        ...(item.audioOnly ? { audioOnly: true } : {}),
         videoRepresentationId: item.videoRepresentationId ?? null,
         audioRepresentationId: item.audioRepresentationId ?? null,
         manifestSnapshot: task?.manifestSnapshot,
@@ -2350,6 +2404,7 @@ async function dispatchQueueItem(item: TaskQueueItem): Promise<void> {
       tabId: item.tabId,
       sourceUrl: item.sourceUrl,
       filenameStem: item.filenameStem,
+      ...(item.downloadFolder ? { downloadFolder: item.downloadFolder } : {}),
       variantUri: item.variantUri ?? null,
       volumeSettings,
     });
@@ -2703,10 +2758,18 @@ async function startDirectChromeDownload(
     await persistDirectTask(attempt, true);
     upsertDirectTask({ ...attempt, error: directUnconfirmed }, false);
 
+    // 直链也走统一下载路径：目录在任务创建时解析，恢复时沿用记录值。
+    const dot = leaf.lastIndexOf(".");
+    const target = buildDownloadPath({
+      folder: task.downloadFolder,
+      stem: dot > 0 ? leaf.slice(0, dot) : leaf,
+      ext: dot > 0 ? leaf.slice(dot + 1) : "",
+    });
+
     // API 拒绝时交给明确失败路径；收到 ID 后，绑定失败不能按启动失败释放槽。
     const downloadId = await chrome.downloads.download({
       url: task.sourceUrl,
-      filename: `VideoDownloader/${leaf}`,
+      filename: target,
       saveAs: false,
       conflictAction: "uniquify",
     });
@@ -2910,10 +2973,17 @@ async function startDirectDownload(
   sourceUrl: string,
   kind: "file" | "unknown" | "hls" | "dash" = "file",
   extension?: "flv",
-  requestedStem?: unknown
+  requestedStem?: unknown,
+  stemIsSuggested = false
 ): Promise<DirectDownloadTask> {
-  const filename = fileNameFromUrl(sourceUrl, kind, extension, resolveFilenameStem(tabId, sourceUrl, requestedStem));
   await hydrateDownloadTasks();
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    requestedStem,
+    stemIsSuggested
+  );
+  const filename = fileNameFromUrl(sourceUrl, kind, extension, naming.stem);
 
   const now = Date.now();
   const task: DirectDownloadTask = {
@@ -2924,6 +2994,7 @@ async function startDirectDownload(
     bytes: 0,
     requestedFilename: filename,
     filename,
+    downloadFolder: naming.folder,
     startAttemptId: null,
     startedAt: now,
     updatedAt: now,
@@ -3136,13 +3207,22 @@ async function startHlsDownload(
   sourceUrl: string,
   variantUri: string | null,
   priority: number,
-  filenameStem: string
+  filenameStem: string,
+  audioOnly = false,
+  stemIsSuggested = false
 ): Promise<HlsDownloadTask> {
   await hydrateDownloadTasks();
   // 同一卡片重新下载时先清理旧任务，避免任务表累积
   clearHlsForSource(tabId, sourceUrl);
 
   const now = Date.now();
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
+  const downloadFolder = naming.folder;
 
   const task: HlsDownloadTask = {
     id: `dl-${now.toString(36)}-${Math.random()
@@ -3150,7 +3230,9 @@ async function startHlsDownload(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder,
+    ...(audioOnly ? { audioOnly: true } : {}),
     url: sourceUrl,
     status: "queued",
     total: 0,
@@ -3169,7 +3251,9 @@ async function startHlsDownload(
         taskId: task.id,
         tabId,
         sourceUrl,
-        filenameStem,
+        filenameStem: naming.stem,
+        downloadFolder,
+        audioOnly,
         variantUri,
         startedAt: now,
       })
@@ -3186,7 +3270,9 @@ async function startHlsDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder,
+    audioOnly,
     variantUri,
     priority,
   };
@@ -3214,12 +3300,20 @@ async function startLiveRecording(
   sourceUrl: string,
   variantUri: string | null,
   priority: number,
-  filenameStem: string
+  filenameStem: string,
+  stemIsSuggested = false
 ): Promise<LiveRecordingTask> {
   await hydrateDownloadTasks();
   clearLiveForSource(tabId, sourceUrl);
 
   const now = Date.now();
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
+  const downloadFolder = naming.folder;
 
   const task: LiveRecordingTask = {
     id: `live-${now.toString(36)}-${Math.random()
@@ -3227,7 +3321,8 @@ async function startLiveRecording(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder,
     url: sourceUrl,
     status: "queued",
     kind: "undetermined",
@@ -3249,7 +3344,8 @@ async function startLiveRecording(
         taskId: task.id,
         tabId,
         sourceUrl,
-        filenameStem,
+        filenameStem: naming.stem,
+        downloadFolder,
         variantUri,
         startedAt: now,
       })
@@ -3266,7 +3362,8 @@ async function startLiveRecording(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder,
     variantUri,
     priority,
   };
@@ -3712,6 +3809,8 @@ async function controlHlsDownload(
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
       filenameStem: task.filenameStem ?? saved?.filenameStem,
+      downloadFolder: task.downloadFolder ?? saved?.downloadFolder,
+      audioOnly: task.audioOnly === true || saved?.audioOnly === true,
       variantUri:
         saved?.variantUri ??
         (await getTask(taskId).catch(() => undefined))?.variantUri ??
@@ -3768,23 +3867,34 @@ async function startDashDownload(
   audioRepresentationId: string | null,
   priority: number,
   filenameStem: string,
+  /** 仅音频（C-E）：只规划音频 Representation */
+  audioOnly = false,
   /** MSE 任务（V0.4.1）：合成清单与页面 origin，随任务持久化 */
-  mse?: { manifestSnapshot: DashManifest; pageOrigin: string }
+  mse?: { manifestSnapshot: DashManifest; pageOrigin: string },
+  stemIsSuggested = false
 ): Promise<{ taskId: string }> {
   await hydrateDownloadTasks();
   clearDashForSource(tabId, sourceUrl);
 
   const now = Date.now();
   const taskId = `dash-${crypto.randomUUID()}`;
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
 
   const task: DashDownloadTask = {
     id: taskId,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder: naming.folder,
     status: "queued",
     videoRepresentationId: videoRepresentationId ?? undefined,
     audioRepresentationId: audioRepresentationId ?? undefined,
+    ...(audioOnly ? { audioOnly: true } : {}),
     video: emptyDashProgress(),
     retries: 0,
     startedAt: now,
@@ -3807,7 +3917,9 @@ async function startDashDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
+    downloadFolder: naming.folder,
+    audioOnly,
     videoRepresentationId,
     audioRepresentationId,
     priority,
@@ -3838,7 +3950,9 @@ async function startMseDownload(
   url: string,
   sizeBytes: number,
   priority: number,
-  filenameStem: string
+  filenameStem: string,
+  audioOnly = false,
+  stemIsSuggested = false
 ): Promise<{ taskId: string }> {
   const pageUrl = tabMedia.get(tabId)?.frames.get(0)?.url;
   const pageOrigin = pageUrl ? safeOrigin(pageUrl) : undefined;
@@ -3862,7 +3976,9 @@ async function startMseDownload(
     null,
     priority,
     filenameStem,
-    { manifestSnapshot: buildMseManifest(url, probed.base), pageOrigin }
+    audioOnly,
+    { manifestSnapshot: buildMseManifest(url, probed.base), pageOrigin },
+    stemIsSuggested
   );
 }
 
@@ -3880,6 +3996,297 @@ function safeHostname(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 任务创建时解析一次命名（C-D / CORE-4）。
+ *
+ * `pageHost` 取该标签页 `frameId = 0` 的页面 URL；缺失/非 http(s) 时由
+ * CORE-3 自动跳过第一轮。`requestedStem`（用户手改）优先于规则解析结果。
+ * `stemIsSuggested` 来自前端建议名标记（C-H）：true 时规则优先、建议名兜底；
+ * false/缺省时建议名优先、规则只提供目录；stem 为空时忽略标记。
+ * 结果随任务记录持久化，暂停/重启/重新导出不重新匹配。
+ */
+async function resolveTaskNaming(
+  tabId: number,
+  sourceUrl: string,
+  requestedStem?: unknown,
+  stemIsSuggested = false
+): Promise<{ stem: string; folder: string }> {
+  const requested = cleanFilenameStem(requestedStem);
+  let rules: unknown;
+  let folder: unknown;
+  try {
+    const stored = await chrome.storage.local.get([
+      NAMING_RULES_STORAGE_KEY,
+      DOWNLOAD_FOLDER_STORAGE_KEY,
+    ]);
+    rules = stored[NAMING_RULES_STORAGE_KEY];
+    folder = stored[DOWNLOAD_FOLDER_STORAGE_KEY];
+  } catch {
+    return {
+      stem: requested || resolveFilenameStem(tabId, sourceUrl, undefined),
+      folder: DEFAULT_DOWNLOAD_FOLDER,
+    };
+  }
+
+  const state = tabMedia.get(tabId);
+  const pageUrl = state?.frames.get(0)?.url;
+  const aggregated = state ? aggregateTabMedia(state) : undefined;
+  const normalized = mediaUrl(sourceUrl);
+  const video = aggregated && normalized
+    ? aggregated.videos.find(
+        (candidate) => mediaUrl(candidate.url) === normalized
+      )
+    : undefined;
+
+  const naming = resolveNamingDetails({
+    rules,
+    pageUrl,
+    mediaUrl: sourceUrl,
+    meta: {
+      videoTitle: video?.videoTitle,
+      // 未命中的资源保持既有「URL 兜底」行为，不把页面标题带进默认命名链。
+      pageTitle: video
+        ? aggregated?.pageTitle || video.filenamePageTitle || video.pageTitle
+        : undefined,
+      downloadFolder: folder,
+    },
+  });
+
+  return {
+    // 建议名：规则产出 > 前端建议名 > C-D 默认名；
+    // 手动名：原名 > C-D 默认名，规则只提供目录（C-B / C-D / C-H）。
+    // 空 stem 没有可保护的用户命名，忽略来源标记，始终按规则解析（C-H）。
+    stem: stemIsSuggested || !requested
+      ? naming.ruleStem || requested || naming.fallbackStem
+      : requested || naming.fallbackStem,
+    folder: naming.folder,
+  };
+}
+
+/** 批量下载去重策略：同批内按 `url + kind` 折叠，已存在的活动任务直接复用。 */
+const BULK_ACTIVE_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "downloading",
+  "paused",
+  // 直播录制状态
+  "starting",
+  "observing",
+  "recording",
+]);
+
+function isBulkKind(value: unknown): value is BulkDownloadItem["kind"] {
+  return (
+    value === "file" ||
+    value === "hls" ||
+    value === "dash" ||
+    value === "mse" ||
+    value === "unknown" ||
+    value === "live"
+  );
+}
+
+function activeBulkTaskId(
+  kind: BulkDownloadItem["kind"],
+  url: string
+): string | undefined {
+  const canonical = mediaUrl(url);
+  if (!canonical) return undefined;
+  const matches = (sourceUrl: string, status: string) =>
+    BULK_ACTIVE_STATUSES.has(status) && mediaUrl(sourceUrl) === canonical;
+
+  if (kind === "hls") {
+    for (const task of downloadTasks.values()) {
+      if (matches(task.sourceUrl, task.status)) return task.id;
+    }
+    return undefined;
+  }
+
+  if (kind === "live") {
+    for (const task of liveTasks.values()) {
+      if (matches(task.sourceUrl, task.status)) return task.id;
+    }
+    return undefined;
+  }
+
+  if (kind === "dash" || kind === "mse") {
+    for (const task of dashTasks.values()) {
+      // MSE 任务带合成清单；DASH 任务没有。避免两种类型互相复用。
+      if ((kind === "mse") !== Boolean(task.manifestSnapshot)) continue;
+      if (matches(task.sourceUrl, task.status)) return task.id;
+    }
+    return undefined;
+  }
+
+  for (const task of directTasks.values()) {
+    if (matches(task.sourceUrl, task.status)) return task.id;
+  }
+  return undefined;
+}
+
+/**
+ * 顺序编排一批下载：每条独立创建、独立回执，单条失败不回滚整批。
+ * `live` 走直播池与会员门控，其余走点播池；同批重复项与已有活动任务
+ * 返回同一 taskId。
+ */
+async function bulkDownload(
+  tabId: number,
+  rawItems: unknown[]
+): Promise<BulkDownloadResponse> {
+  await hydrateDownloadTasks();
+  const media = await getTabMedia(tabId).catch(() => null);
+
+  const results: BulkDownloadResult[] = [];
+  const batch = new Map<string, BulkDownloadResult>();
+
+  for (const raw of rawItems) {
+    const item = (raw ?? {}) as Partial<BulkDownloadItem>;
+    const url = typeof item.url === "string" ? mediaUrl(item.url) : null;
+    const kind = item.kind;
+    // 跨标签页批量：逐条归属标签页；缺省继承消息级 tabId（C-B）。
+    const itemTabId = validTabId(item.tabId) ? item.tabId : tabId;
+
+    if (!url) {
+      results.push({
+        url: typeof item.url === "string" ? item.url : "",
+        ok: false,
+        error: "无效的下载地址",
+      });
+      continue;
+    }
+    if (!isBulkKind(kind)) {
+      results.push({ url, ok: false, error: "不支持的下载类型" });
+      continue;
+    }
+
+    // 直播录制需要会员：单条门控失败只回执该条，不中断整批（C-B）。
+    if (kind === "live") {
+      const gate = await licenseGate("member");
+      if (gate) {
+        results.push({
+          url,
+          ok: false,
+          error: gate.error,
+          code: "LICENSE_REQUIRED",
+        });
+        continue;
+      }
+    }
+
+    const key = `${kind}:${url}`;
+    const known = batch.get(key);
+    if (known) {
+      // 同批重复项：成功回执标记复用，失败回执原样返回。
+      results.push(known.ok ? { ...known, url, reused: true } : { ...known, url });
+      continue;
+    }
+
+    const existing = activeBulkTaskId(kind, url);
+    if (existing) {
+      const reused: BulkDownloadResult = {
+        url,
+        ok: true,
+        taskId: existing,
+        reused: true,
+      };
+      batch.set(key, reused);
+      results.push(reused);
+      continue;
+    }
+
+    try {
+      const itemMedia = itemTabId === tabId
+        ? media
+        : await getTabMedia(itemTabId).catch(() => null);
+      const detected = (itemMedia?.videos ?? []).find(
+        (video) => mediaUrl(video.url) === url
+      );
+      let taskId: string;
+
+      if (kind === "hls") {
+        const task = await startHlsDownload(
+          itemTabId,
+          url,
+          item.variantUri ? String(item.variantUri) : null,
+          0,
+          item.filenameStem ?? "",
+          item.audioOnly === true,
+          item.filenameStemIsSuggested === true
+        );
+        taskId = task.id;
+      } else if (kind === "dash") {
+        const task = await startDashDownload(
+          itemTabId,
+          url,
+          item.videoRepresentationId ? String(item.videoRepresentationId) : null,
+          item.audioRepresentationId ? String(item.audioRepresentationId) : null,
+          0,
+          item.filenameStem ?? "",
+          item.audioOnly === true,
+          undefined,
+          item.filenameStemIsSuggested === true
+        );
+        taskId = task.taskId;
+      } else if (kind === "live") {
+        const task = await startLiveRecording(
+          itemTabId,
+          url,
+          item.variantUri ? String(item.variantUri) : null,
+          0,
+          item.filenameStem ?? "",
+          item.filenameStemIsSuggested === true
+        );
+        taskId = task.id;
+      } else if (kind === "mse") {
+        const sizeBytes = detected?.sizeBytes;
+        if (!Number.isSafeInteger(sizeBytes) || (sizeBytes ?? 0) <= 0) {
+          throw new Error("缺少 MSE 分片大小，请重新检测后再试");
+        }
+        const task = await startMseDownload(
+          itemTabId,
+          url,
+          sizeBytes!,
+          0,
+          item.filenameStem ?? "",
+          item.audioOnly === true,
+          item.filenameStemIsSuggested === true
+        );
+        taskId = task.taskId;
+      } else {
+        const leaf = new URL(url).pathname.toLowerCase();
+        if (leaf.endsWith(".flv") && detected?.format !== "flv") {
+          throw new Error(
+            "未确认是有限 FLV 文件，请开启当前标签页网络识别后重新播放。"
+          );
+        }
+        const task = await startDirectDownload(
+          itemTabId,
+          url,
+          kind,
+          detected?.format === "flv" ? "flv" : undefined,
+          item.filenameStem,
+          item.filenameStemIsSuggested === true
+        );
+        if (hasUnboundDirectAttempt(task)) throw new Error(directUnconfirmed);
+        taskId = task.id;
+      }
+
+      const success: BulkDownloadResult = { url, ok: true, taskId };
+      batch.set(key, success);
+      results.push(success);
+    } catch (error) {
+      const failure: BulkDownloadResult = {
+        url,
+        ok: false,
+        error: persistErrorMessage(error),
+      };
+      batch.set(key, failure);
+      results.push(failure);
+    }
+  }
+
+  return { ok: true, results };
 }
 
 const DASH_CONTROL_TARGETS: Record<string, string> = {
@@ -3938,6 +4345,8 @@ async function controlDashDownload(
       tabId: local.tabId,
       sourceUrl: local.sourceUrl,
       filenameStem: local.filenameStem ?? saved?.filenameStem,
+      downloadFolder: local.downloadFolder ?? saved?.downloadFolder,
+      audioOnly: local.audioOnly === true || saved?.audioOnly === true,
       videoRepresentationId:
         saved?.videoRepresentationId ??
         local.videoRepresentationId ??
@@ -4387,14 +4796,19 @@ let licenseState: LicenseState | null = null;
 let licenseLoaded: Promise<void> | null = null;
 let licenseReverifyInFlight: Promise<void> | null = null;
 
+/** `vodConcurrency` 原始设置值；每次准入前与档位上限一起夹紧（C-G）。 */
+let vodConcurrencySetting: unknown;
+
 function currentLicenseTier(): LicenseTier {
   return effectiveTier(licenseState, Date.now());
 }
 
-/** 档位变化统一收口：设队列 cap，升档后提升等待中的点播任务。 */
+/** 档位 / 并发设置变化统一收口：设队列 cap，升上限后提升等待中的点播任务。 */
 function applyLicenseTier(): void {
   const queue = getDefaultTaskQueue();
-  queue.setVodConcurrency(TIER_VOD_CONCURRENCY[currentLicenseTier()]);
+  queue.setVodConcurrency(
+    clampVodConcurrency(vodConcurrencySetting, currentLicenseTier())
+  );
   const starts: Promise<void>[] = [];
   for (let next = queue.promote("vod"); next; next = queue.promote("vod")) {
     starts.push(startAdmittedMaybe(next));
@@ -4428,6 +4842,10 @@ function ensureLicenseLoaded(): Promise<void> {
         .get(LICENSE_STORAGE_KEY)
         .catch((): Record<string, unknown> => ({}));
       licenseState = normalizeLicenseState(stored[LICENSE_STORAGE_KEY]);
+      const settings = await chrome.storage.local
+        .get(VOD_CONCURRENCY_STORAGE_KEY)
+        .catch((): Record<string, unknown> => ({}));
+      vodConcurrencySetting = settings[VOD_CONCURRENCY_STORAGE_KEY];
       applyLicenseTier();
       maybeReverifyLicense();
     })().catch(() => {});
@@ -4525,6 +4943,7 @@ export async function resetLicenseStateForTests(state: LicenseState | null = nul
   await licenseReverifyInFlight?.catch(() => {});
   licenseReverifyInFlight = null;
   licenseState = state;
+  vodConcurrencySetting = undefined;
   if (state) {
     await chrome.storage.local.set({ [LICENSE_STORAGE_KEY]: state }).catch(() => {});
     licenseLoaded = Promise.resolve();
@@ -4532,7 +4951,9 @@ export async function resetLicenseStateForTests(state: LicenseState | null = nul
     licenseLoaded = null;
     await chrome.storage.local.remove(LICENSE_STORAGE_KEY).catch(() => {});
   }
-  getDefaultTaskQueue().setVodConcurrency(TIER_VOD_CONCURRENCY[currentLicenseTier()]);
+  getDefaultTaskQueue().setVodConcurrency(
+    clampVodConcurrency(undefined, currentLicenseTier())
+  );
 }
 
 chrome.runtime.onMessage.addListener(
@@ -4753,6 +5174,12 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 跨标签页只读快照：复用内存聚合，不触发帧刷新、派发或恢复（CORE-1）。
+    if (message?.type === "GET_ALL_TAB_MEDIA") {
+      sendResponse(aggregateAllTabMedia());
+      return false;
+    }
+
     if (message?.type === "GET_TAB_MEDIA" || message?.type === "GET_TAB_VIDEOS") {
       if (!validTabId(message.tabId)) {
         sendResponse({ response: null });
@@ -4817,7 +5244,8 @@ chrome.runtime.onMessage.addListener(
           sourceUrl,
           variantUri,
           readPriority(message.priority),
-          resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+          message.filenameStem,
+          message.filenameStemIsSuggested === true
         );
         return { ok: true, task };
       })().then(sendResponse, (error) =>
@@ -4933,6 +5361,19 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
+    // 批量下载：逐条独立创建任务，单条失败不回滚已入队任务（CORE-2）。
+    if (message?.type === "BULK_DOWNLOAD") {
+      const tabId = Number(message.tabId);
+      if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(message.items)) {
+        sendResponse({ ok: false, error: "无效的批量下载参数" });
+        return false;
+      }
+      void bulkDownload(tabId, message.items).then(sendResponse, (error) =>
+        sendResponse({ ok: false, error: persistErrorMessage(error) })
+      );
+      return true;
+    }
+
     // 启动 HLS 分片下载
     if (message?.type === "START_HLS_DOWNLOAD") {
       const tabId = Number(message.tabId);
@@ -4955,7 +5396,9 @@ chrome.runtime.onMessage.addListener(
         sourceUrl,
         variantUri,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+        message.filenameStem,
+        message.audioOnly === true,
+        message.filenameStemIsSuggested === true
       )
         .then((task) => {
           sendResponse({
@@ -5024,7 +5467,10 @@ chrome.runtime.onMessage.addListener(
         videoRepresentationId,
         audioRepresentationId,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+        message.filenameStem,
+        message.audioOnly === true,
+        undefined,
+        message.filenameStemIsSuggested === true
       )
         .then((result) => {
           sendResponse({ ok: true, ...result });
@@ -5053,7 +5499,9 @@ chrome.runtime.onMessage.addListener(
         sourceUrl,
         sizeBytes,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+        message.filenameStem,
+        message.audioOnly === true,
+        message.filenameStemIsSuggested === true
       )
         .then((result) => {
           sendResponse({ ok: true, ...result });
@@ -5467,6 +5915,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     void startAdmittedMaybe(next);
     dashTasks.delete(id);
   }
+});
+
+// 弹窗写设置后由 Background 生效：并发只影响后续准入，不打断在途任务（C-G）。
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName !== "local" || !changes || !("vodConcurrency" in changes)) return;
+  vodConcurrencySetting = changes.vodConcurrency?.newValue;
+  applyLicenseTier();
 });
 
 // Service Worker 启动时先对账运行者，再恢复等待队列。

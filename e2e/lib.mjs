@@ -231,6 +231,21 @@ export async function openPopup(context, extensionId) {
 }
 
 /**
+ * 固定扩展 UI 语言。写着 popup 入口的 initUiLang() 会优先读取该存储值，
+ * 避免用例依赖宿主浏览器的系统语言。
+ */
+export async function setExtensionUiLanguage(context, lang = "zh") {
+  const worker = context.serviceWorkers().find((item) =>
+    item.url().startsWith("chrome-extension://")
+  );
+  if (!worker) throw new Error("extension service worker unavailable");
+  await worker.evaluate(
+    (value) => chrome.storage.local.set({ uiLang: value }),
+    lang
+  );
+}
+
+/**
  * 让测试页成为 active tab，并主动触发 Popup 重新检测。
  *
  * 扩展 action 弹窗无法被程序化打开，所以 Popup 是当普通标签页打开的；
@@ -240,7 +255,9 @@ export async function refreshFrom(popup, testPage) {
   await testPage.bringToFront();
 
   await popup.evaluate(() => {
-    const btn = document.querySelector(".refresh-btn");
+    // 头部语言切换/扫描/重新检测共用 .refresh-btn；刷新入口固定为最后一个按钮。
+    const buttons = document.querySelectorAll(".refresh-btn");
+    const btn = buttons[buttons.length - 1];
     if (btn instanceof HTMLElement) btn.click();
   });
 }

@@ -17,6 +17,7 @@ export interface StoredDirectTask {
   startAttemptId?: DirectDownloadTask["startAttemptId"];
   requestedFilename?: string;
   filename?: string;
+  downloadFolder?: string;
   error?: string;
   startedAt: number;
   updatedAt: number;
@@ -36,6 +37,7 @@ export function directTaskFromRecord(
     startAttemptId: record.startAttemptId,
     requestedFilename: record.requestedFilename,
     filename: record.filename,
+    downloadFolder: record.downloadFolder,
     error: record.error,
     startedAt: record.startedAt,
     updatedAt: record.updatedAt,
@@ -56,6 +58,7 @@ export function recordFromDirectTask(
     startAttemptId: task.startAttemptId,
     requestedFilename: task.requestedFilename,
     filename: task.filename,
+    downloadFolder: task.downloadFolder,
     error: task.error,
     startedAt: task.startedAt,
     updatedAt: task.updatedAt,

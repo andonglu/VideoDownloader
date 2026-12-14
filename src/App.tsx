@@ -7,6 +7,9 @@ import {
 } from "react";
 
 import { VideoList } from "./components/VideoList";
+import type { VideoGroup } from "./components/VideoList";
+import { VodConcurrencySetting } from "./components/VodConcurrencySetting";
+import { NamingSettings } from "./components/NamingSettings";
 import {
   DashDownloadStatus,
   DirectDownloadStatus,
@@ -33,7 +36,9 @@ import {
 
 import {
   suggestedFilenameStem,
+  type AllTabMediaEntry,
   type DetectedVideo,
+  type GetAllTabMediaResponse,
   type VideoQueryResponse,
   type VideoSizeResponse,
   type TabVideosUpdatedMessage,
@@ -84,9 +89,27 @@ import {
 import { meetsTier } from "./services/license";
 import { LIVE_VOLUME_SETTINGS_KEY, normalizeLiveVolumeSettings } from "./services/liveVolumes";
 import type { LicenseState, LicenseTier } from "./types/license";
-import { tierLabel } from "./services/license";
+import { tierLabel, VOD_CONCURRENCY_STORAGE_KEY } from "./services/license";
 import { type TrackMergePair } from "./services/trackMerge";
 import { getUiLang, setUiLang, subscribeUiLang, t } from "./services/uiI18n";
+import { normalizeErrorMessage } from "./services/taskProgress";
+import {
+  filenameStemPayload,
+  isSuggestedFilenameStem,
+} from "./services/filenameSource";
+import {
+  bulkItemFromDraft,
+  countDraftsByPool,
+  createBulkDraft,
+  foldDuplicateDrafts,
+  groupDraftsByTab,
+  selectionKey,
+  summarizeBulkResponse,
+  type BulkDraft,
+  type BulkFailure,
+  type BulkOutcome,
+  type BulkResponseLike,
+} from "./services/bulkSelection";
 
 function LiveVolumeSettings({ licenseTier }: { licenseTier: LicenseTier }) {
   const volumeAllowed = licenseTier === "premium";
@@ -358,6 +381,31 @@ export function rankVideosWithinKind(list: DetectedVideo[]): DetectedVideo[] {
     .map((entry) => entry.video);
 }
 
+/** 类型分组 + 组内排序 + 「可能是预览」标注（跨标签页分组复用同一顺序）。 */
+function orderVideos(list: DetectedVideo[]): DetectedVideo[] {
+  const ordered = (Object.keys(KIND_ORDER) as DetectedVideo["kind"][])
+    .sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b])
+    .flatMap((kind) => rankVideosWithinKind(list.filter((video) => video.kind === kind)));
+  const durations = list
+    .map((video) => video.duration)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  const maxDuration = durations.length ? Math.max(...durations) : 0;
+  if (maxDuration <= 0) return ordered;
+  return ordered.map((video) =>
+    isDemotedPreview(video, maxDuration) ? { ...video, previewSuspect: true } : video
+  );
+}
+
+/** 卡片勾选禁用与批量候选共用的在途状态集合。 */
+const ACTIVE_TASK_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "downloading",
+  "paused",
+  "starting",
+  "observing",
+  "recording",
+]);
+
 export default function App() {
   const lang = useSyncExternalStore(subscribeUiLang, getUiLang, getUiLang);
   const [videos, setVideos] = useState<DetectedVideo[]>([]);
@@ -395,12 +443,51 @@ export default function App() {
   const [blacklist, setBlacklist] = useState<string[]>([]);
   const [scanning, setScanning] = useState(false);
 
+  /** 跨标签页视图（FE-1）：视图模式与分组折叠都只存内存，不引入新存储键。 */
+  const [viewMode, setViewMode] = useState<"current" | "all">("current");
+  const [allTabs, setAllTabs] = useState<AllTabMediaEntry[]>([]);
+  const [tabMeta, setTabMeta] = useState<ReadonlyMap<number, { title: string; favIconUrl?: string }>>(
+    () => new Map()
+  );
+  const [allTabsLoading, setAllTabsLoading] = useState(false);
+  const [allTabsResetNotice, setAllTabsResetNotice] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<number>>(() => new Set());
+  const allTabsRequest = useRef(0);
+  const sessionStartedRef = useRef<number | null>(null);
+  const popupOpenedAt = useRef(Date.now());
+
+  /** 多选与批量提交（FE-2 / FE-6）：选择态只在内存，刷新弹窗即清空。 */
+  const [selection, setSelection] = useState<ReadonlyMap<string, BulkDraft>>(() => new Map());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
+
+  /** 并发设置（FE-4）：存储缺省时显示档位上限，不写默认值。 */
+  const [vodConcurrency, setVodConcurrency] = useState<number | undefined>(undefined);
+
+  /** 仅音频（原格式，FE-5）：按资源 URL 记录开关，只在内存中保留。 */
+  const [audioOnlySelections, setAudioOnlySelections] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map()
+  );
+  const audioOnlyUrls = new Set<string>();
+  for (const [url, enabled] of audioOnlySelections) {
+    if (enabled) audioOnlyUrls.add(url);
+  }
+
   useEffect(() => {
-    void chrome.storage.local.get([AUTO_NETWORK_DETECTION_KEY, MEDIA_LIST_VIEW_KEY, MEDIA_BLACKLIST_KEY])
+    void chrome.storage.local.get([
+      AUTO_NETWORK_DETECTION_KEY,
+      MEDIA_LIST_VIEW_KEY,
+      MEDIA_BLACKLIST_KEY,
+      VOD_CONCURRENCY_STORAGE_KEY,
+    ])
       .then((stored) => {
         setAutoNetworkDetection(stored[AUTO_NETWORK_DETECTION_KEY] === true);
         setViewPrefs(normalizeMediaListView(stored[MEDIA_LIST_VIEW_KEY]));
         setBlacklist(normalizeBlacklist(stored[MEDIA_BLACKLIST_KEY]));
+        const concurrency = stored[VOD_CONCURRENCY_STORAGE_KEY];
+        setVodConcurrency(
+          typeof concurrency === "number" && Number.isFinite(concurrency) ? concurrency : undefined
+        );
       })
       .catch(() => {});
   }, []);
@@ -567,19 +654,7 @@ export default function App() {
   const applyResponse = useCallback(
     (tabId: number, response: VideoQueryResponse) => {
       // 同一类型内：正片优先，短预览/广告降权，其余按体积/时长降序。
-      const list = (Object.keys(KIND_ORDER) as DetectedVideo["kind"][])
-        .sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b])
-        .flatMap((kind) => rankVideosWithinKind(response.videos.filter((video) => video.kind === kind)));
-      // 明显短于正片的条目打「可能是预览」标注（只标注，不删除）。
-      const durations = response.videos
-        .map((video) => video.duration)
-        .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
-      const maxDuration = durations.length ? Math.max(...durations) : 0;
-      if (maxDuration > 0) {
-        for (const video of list) {
-          if (isDemotedPreview(video, maxDuration)) video.previewSuspect = true;
-        }
-      }
+      const list = orderVideos(response.videos);
       const url = response.pageUrl || editPage.current?.pageUrl || "";
       updateEditPage(tabId, url, response.documentId);
       setVideos(list);
@@ -782,15 +857,74 @@ export default function App() {
     }
   }, [syncPendingTsCancel]);
 
+  // 跨标签页只读快照（C-A）：同时读取标签页元信息（favicon / 标题）与各组解析缓存。
+  const loadAllTabs = useCallback(async () => {
+    const request = ++allTabsRequest.current;
+    setAllTabsLoading(true);
+    try {
+      const [rawSnapshot, tabs] = await Promise.all([
+        chrome.runtime.sendMessage({ type: "GET_ALL_TAB_MEDIA" }).catch(() => undefined),
+        chrome.tabs.query({}).catch((): chrome.tabs.Tab[] => []),
+      ]);
+      if (request !== allTabsRequest.current) return;
+
+      const snapshot = rawSnapshot as GetAllTabMediaResponse | undefined;
+      if (!snapshot?.ok) return;
+
+      const meta = new Map<number, { title: string; favIconUrl?: string }>();
+      for (const tab of tabs) {
+        if (typeof tab.id !== "number") continue;
+        meta.set(tab.id, { title: tab.title ?? "", favIconUrl: tab.favIconUrl });
+      }
+      setTabMeta(meta);
+
+      const previousSession = sessionStartedRef.current;
+      sessionStartedRef.current = snapshot.sessionStartedAt;
+      setAllTabsResetNotice(
+        snapshot.tabs.length === 0 &&
+          ((previousSession !== null && previousSession !== snapshot.sessionStartedAt) ||
+            snapshot.sessionStartedAt > popupOpenedAt.current)
+      );
+      setAllTabs(snapshot.tabs);
+
+      // 关闭的标签页不再持有选择，避免提交已失效的条目。
+      setSelection((previous) => {
+        if (previous.size === 0) return previous;
+        const alive = new Set(snapshot.tabs.map((entry) => entry.tabId));
+        const next = new Map<string, BulkDraft>();
+        for (const [key, draft] of previous) {
+          if (alive.has(draft.tabId)) next.set(key, draft);
+        }
+        return next.size === previous.size ? previous : next;
+      });
+
+      // 各组的 HLS / DASH 解析缓存：清晰度选择与「直播」类型判定都依赖它。
+      const infos = await Promise.all(snapshot.tabs.slice(0, 8).map(async (entry) => {
+        const [hls, dash] = await Promise.all([
+          chrome.runtime.sendMessage({ type: "GET_TAB_HLS_INFO", tabId: entry.tabId })
+            .catch(() => undefined) as Promise<{ results?: HlsFetchResult[] } | undefined>,
+          chrome.runtime.sendMessage({ type: "GET_TAB_DASH_INFO", tabId: entry.tabId })
+            .catch(() => undefined) as Promise<{ results?: DashFetchResult[] } | undefined>,
+        ]);
+        return { hls, dash };
+      }));
+      if (request !== allTabsRequest.current) return;
+      for (const info of infos) {
+        if (Array.isArray(info.hls?.results)) applyHlsResults(info.hls.results);
+        if (Array.isArray(info.dash?.results)) applyDashResults(info.dash.results);
+      }
+    } finally {
+      if (request === allTabsRequest.current) setAllTabsLoading(false);
+    }
+  }, [applyHlsResults, applyDashResults]);
+
   // 请求某个 M3U8（例如 Variant 对应的子播放列表）
   const requestPlaylist = useCallback(
-    async (url: string) => {
-      if (currentTabId === null) return;
-
+    async (tabId: number, url: string) => {
       try {
         const res = (await chrome.runtime.sendMessage({
           type: "GET_HLS_PLAYLIST",
-          tabId: currentTabId,
+          tabId,
           url,
         })) as { result?: HlsFetchResult };
 
@@ -807,7 +941,7 @@ export default function App() {
         });
       }
     },
-    [currentTabId, applyHlsResult]
+    [applyHlsResult]
   );
 
   // 选择清晰度：uri 为 null 表示恢复自动选择
@@ -835,6 +969,7 @@ export default function App() {
 
     // 全局任务列表与当前标签页无关，始终刷新
     void refreshGlobalTasks();
+    if (viewMode === "all") void loadAllTabs();
 
     try {
       const [tab] = await chrome.tabs.query({
@@ -978,6 +1113,8 @@ export default function App() {
     refreshGlobalTasks,
     autoNetworkDetection,
     networkTabId,
+    viewMode,
+    loadAllTabs,
   ]);
 
   // 初始化
@@ -1008,6 +1145,34 @@ export default function App() {
       chrome.runtime.onMessage.removeListener(listener);
     };
   }, [applyResponse]);
+
+  // 全部标签页视图：媒体推送、标签页增删/标题变化后轻量重取快照（节流）。
+  useEffect(() => {
+    if (viewMode !== "all") return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void loadAllTabs();
+      }, 400);
+    };
+    const listener = (message: { type?: string }) => {
+      if (message?.type === "TAB_VIDEOS_UPDATED") schedule();
+    };
+
+    chrome.runtime.onMessage.addListener(listener);
+    chrome.tabs.onRemoved.addListener(schedule);
+    chrome.tabs.onUpdated.addListener(schedule);
+
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+      chrome.tabs.onRemoved.removeListener(schedule);
+      chrome.tabs.onUpdated.removeListener(schedule);
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [viewMode, loadAllTabs]);
 
   // 监听 Background 推送的 HLS 解析结果
   useEffect(() => {
@@ -1235,26 +1400,33 @@ export default function App() {
     }
   }, [videos, currentTabId]);
 
-  // 下载
+  // 下载（tabId 来自卡片所在的标签页，跨标签页视图也能正确归档）
   const handleDownload = useCallback(
-    async (video: DetectedVideo, filenameStem: string) => {
+    async (
+      tabId: number,
+      video: DetectedVideo,
+      filenameStem: string,
+      audioOnly = false
+    ) => {
       setDownloadingId(video.id);
       setStatus(null);
+
+      // C-H：未手改文件名 → 建议名（后台按 C-D 规则解析）；手改 → 手动名。
+      const naming = filenameStemPayload(
+        filenameStem,
+        isSuggestedFilenameStem(filenameDrafts.get(video.url))
+      );
 
       try {
         // MSE：后台重新探测分片后合成单轨清单，走 DASH 分片下载链路
         if (video.kind === "mse") {
-          if (currentTabId === null) {
-            setStatus(t("找不到当前标签页"));
-            return;
-          }
-
           const result = (await chrome.runtime.sendMessage({
             type: "START_MSE_DOWNLOAD",
-            tabId: currentTabId,
+            tabId,
             url: video.url,
             sizeBytes: video.sizeBytes,
-            filenameStem,
+            ...naming,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1268,22 +1440,18 @@ export default function App() {
 
         // DASH：把当前选中的视频 / 音频 Representation 一起交给后台
         if (video.kind === "dash") {
-          if (currentTabId === null) {
-            setStatus(t("找不到当前标签页"));
-            return;
-          }
-
           const result = (await chrome.runtime.sendMessage({
             type: "START_DASH_DOWNLOAD",
-            tabId: currentTabId,
+            tabId,
             url: video.url,
-            filenameStem,
-            videoRepresentationId:
-              selectedRepresentations.get(`${video.url}|video`) ??
-              null,
+            ...naming,
+            videoRepresentationId: audioOnly
+              ? null
+              : selectedRepresentations.get(`${video.url}|video`) ?? null,
             audioRepresentationId:
               selectedRepresentations.get(`${video.url}|audio`) ??
               null,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1297,17 +1465,15 @@ export default function App() {
 
         // HLS：走分片下载引擎，手动选择的清晰度会覆盖自动选择
         if (video.kind === "hls") {
-          if (currentTabId === null) {
-            setStatus(t("找不到当前标签页"));
-            return;
-          }
-
           const result = (await chrome.runtime.sendMessage({
             type: "START_HLS_DOWNLOAD",
-            tabId: currentTabId,
+            tabId,
             url: video.url,
-            filenameStem,
-            variantUri: selectedVariants.get(video.url) ?? null,
+            ...naming,
+            variantUri: audioOnly
+              ? null
+              : selectedVariants.get(video.url) ?? null,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1325,7 +1491,7 @@ export default function App() {
           filenameStem,
           kind: video.kind,
           format: video.format,
-          tabId: currentTabId,
+          tabId,
         })) as {
           ok?: boolean;
           error?: string;
@@ -1345,7 +1511,7 @@ export default function App() {
         setDownloadingId(null);
       }
     },
-    [currentTabId, selectedVariants, selectedRepresentations]
+    [filenameDrafts, selectedVariants, selectedRepresentations]
   );
 
   // 合并当前页面检测到的独立视频轨与音频轨（无清单 MSE 分片）
@@ -1412,24 +1578,24 @@ export default function App() {
   // 启动 HLS 直播录制
   const handleLiveRecord = useCallback(
     async (
+      tabId: number,
       video: DetectedVideo,
       variantUri: string | null,
       filenameStem: string
     ) => {
-      if (currentTabId === null) {
-        setStatus(t("找不到当前标签页"));
-        return;
-      }
-
       setStatus(null);
 
       try {
         const result = (await chrome.runtime.sendMessage({
           type: "START_LIVE_RECORDING",
-          tabId: currentTabId,
+          tabId,
           url: video.url,
           variantUri,
-          filenameStem,
+          // C-H：直播入口同样按「是否手改」传标记，未手改时规则接管文件名。
+          ...filenameStemPayload(
+            filenameStem,
+            isSuggestedFilenameStem(filenameDrafts.get(video.url))
+          ),
         })) as { ok?: boolean; error?: string };
 
         if (!result?.ok) {
@@ -1441,7 +1607,7 @@ export default function App() {
         setStatus(`${t("启动直播录制失败：")}${String(err)}`);
       }
     },
-    [currentTabId]
+    [filenameDrafts]
   );
 
   const streamOriginalTs = useCallback(async (
@@ -1735,13 +1901,252 @@ export default function App() {
     if (canBulkClearUnifiedTask(item)) downloadedUrls.add(item.task.sourceUrl);
   }
 
-  const visibleVideos = videos.filter((video) => {
+  const isVisibleVideo = (video: DetectedVideo) => {
     if (dismissedIds.has(video.id)) return false;
     if (isBlacklistedMedia(video.url, blacklist)) return false;
     if (viewPrefs.hidePreviews && video.previewSuspect) return false;
     if (viewPrefs.hideDownloaded && downloadedUrls.has(video.url)) return false;
     return true;
-  });
+  };
+
+  const visibleVideos = videos.filter(isVisibleVideo);
+
+  // 全部标签页视图：按标签页分组，组内顺序与当前页一致；空组不渲染。
+  const tabGroups: VideoGroup[] = viewMode === "all"
+    ? allTabs
+        .map((entry) => {
+          const meta = tabMeta.get(entry.tabId);
+          return {
+            tabId: entry.tabId,
+            pageUrl: entry.pageUrl,
+            pageTitle: entry.pageTitle || meta?.title || "",
+            favIconUrl: meta?.favIconUrl,
+            isCurrent: entry.tabId === currentTabId,
+            videos: orderVideos(entry.videos).filter(isVisibleVideo),
+          };
+        })
+        .filter((group) => group.videos.length > 0)
+    : [];
+
+  // 在途任务（任意引擎）的卡片不能再被批量勾选。
+  const activeTaskKeys = new Set<string>();
+  for (const item of globalTasks) {
+    if (ACTIVE_TASK_STATUSES.has(item.task.status)) {
+      activeTaskKeys.add(selectionKey(item.task.tabId, item.task.sourceUrl));
+    }
+  }
+
+  const isSelectableVideo = (video: DetectedVideo, tabId: number): boolean => {
+    const supported =
+      video.kind === "file" ||
+      video.kind === "unknown" ||
+      video.kind === "hls" ||
+      video.kind === "dash" ||
+      (video.kind === "mse" && !video.mseError);
+    return (
+      supported &&
+      downloadingId !== video.id &&
+      !activeTaskKeys.has(selectionKey(tabId, video.url))
+    );
+  };
+
+  const selectionCandidates: Array<{ tabId: number; video: DetectedVideo }> =
+    viewMode === "all"
+      ? tabGroups
+          .flatMap((group) => group.videos.map((video) => ({ tabId: group.tabId, video })))
+          .filter((candidate) => isSelectableVideo(candidate.video, candidate.tabId))
+      : currentTabId === null
+        ? []
+        : visibleVideos
+            .map((video) => ({ tabId: currentTabId, video }))
+            .filter((candidate) => isSelectableVideo(candidate.video, candidate.tabId));
+
+  const selectionCounts = countDraftsByPool([...selection.values()]);
+  // 提交前按 url + kind 折叠跨标签页重复，让计数与实际任务一致（C-B 第 7 条）。
+  const foldedSelection = foldDuplicateDrafts([...selection.values()]);
+  const allVisibleSelected =
+    selectionCandidates.length > 0 &&
+    selectionCandidates.every((candidate) =>
+      selection.has(selectionKey(candidate.tabId, candidate.video.url))
+    );
+
+  const toggleSelection = (tabId: number, video: DetectedVideo) => {
+    setSelection((previous) => {
+      const key = selectionKey(tabId, video.url);
+      const next = new Map(previous);
+      if (next.has(key)) next.delete(key);
+      else next.set(key, createBulkDraft(tabId, video, hlsResults, selectedVariants));
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelection((previous) => {
+      const next = new Map(previous);
+      const allSelected =
+        selectionCandidates.length > 0 &&
+        selectionCandidates.every((candidate) =>
+          previous.has(selectionKey(candidate.tabId, candidate.video.url))
+        );
+      for (const candidate of selectionCandidates) {
+        const key = selectionKey(candidate.tabId, candidate.video.url);
+        if (allSelected) next.delete(key);
+        else if (!next.has(key)) {
+          next.set(key, createBulkDraft(candidate.tabId, candidate.video, hlsResults, selectedVariants));
+        }
+      }
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelection(new Map());
+
+  const toggleAudioOnly = (url: string, next: boolean) => {
+    setAudioOnlySelections((previous) => {
+      const map = new Map(previous);
+      if (next) map.set(url, true);
+      else map.delete(url);
+      return map;
+    });
+  };
+
+  const toggleGroupCollapsed = (tabId: number) => {
+    setCollapsedGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(tabId)) next.delete(tabId);
+      else next.add(tabId);
+      return next;
+    });
+  };
+
+  const openTab = (tabId: number) => {
+    void chrome.tabs.update(tabId, { active: true })
+      .then(() => window.close())
+      .catch(() => setStatus(t("无法跳转到该标签页，请手动切换。")));
+  };
+
+  // 逐标签页提交；先按 url + kind 折叠重复，回执按 items 顺序解释，
+  // 成功项（含复用）连同被折叠的重复选择一起移出选择集。
+  const submitBulkDrafts = async (drafts: BulkDraft[]): Promise<BulkOutcome> => {
+    const context = {
+      hlsResults,
+      filenameDrafts,
+      selectedVariants,
+      selectedRepresentations,
+      audioOnlyUrls,
+    };
+    const folded = foldDuplicateDrafts(drafts);
+    const failures: BulkFailure[] = [];
+    const succeededKeys: string[] = [];
+    let created = 0;
+    let reused = 0;
+
+    for (const [tabId, tabDrafts] of groupDraftsByTab(folded.drafts)) {
+      const items = tabDrafts.map((draft) => bulkItemFromDraft(draft, context));
+      let response: BulkResponseLike | undefined;
+      let transportError: string | undefined;
+      try {
+        response = (await chrome.runtime.sendMessage({
+          type: "BULK_DOWNLOAD",
+          tabId,
+          items,
+        })) as BulkResponseLike | undefined;
+      } catch (error) {
+        transportError = normalizeErrorMessage(error);
+      }
+
+      const summary = summarizeBulkResponse(
+        tabDrafts,
+        items,
+        transportError ? { ok: false, error: transportError } : response
+      );
+      created += summary.created;
+      reused += summary.reused;
+      failures.push(...summary.failed);
+      succeededKeys.push(...summary.succeededKeys);
+    }
+
+    if (succeededKeys.length > 0) {
+      const succeeded = new Set(succeededKeys);
+      setSelection((previous) => {
+        const next = new Map(previous);
+        for (const key of previous.keys()) {
+          const primary = folded.primaryKeyByKey.get(key) ?? key;
+          if (succeeded.has(primary)) next.delete(key);
+        }
+        return next;
+      });
+    }
+    return { created, reused, failed: failures, merged: folded.mergedCount };
+  };
+
+  const downloadSelected = async () => {
+    if (bulkBusy || selection.size === 0) return;
+    setBulkBusy(true);
+    setStatus(null);
+    try {
+      const outcome = await submitBulkDrafts([...selection.values()]);
+      setBulkOutcome(outcome);
+      void refreshGlobalTasks();
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const retryBulkFailure = async (failure: BulkFailure) => {
+    if (bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const response = (await chrome.runtime.sendMessage({
+        type: "BULK_DOWNLOAD",
+        tabId: failure.tabId,
+        items: [failure.item],
+      }).catch(() => undefined)) as BulkResponseLike | undefined;
+      const result = response?.results?.[0];
+      const retried = result?.ok === true;
+      const reused = result?.ok === true && result.reused === true;
+      const errorText = result?.ok === false
+        ? result.error
+        : response?.ok === false
+          ? response.error || t("批量请求未被后台接受")
+          : t("未收到该条回执");
+
+      setBulkOutcome((previous) => {
+        if (!previous) return previous;
+        if (retried) {
+          return {
+            ...previous,
+            created: previous.created + (reused ? 0 : 1),
+            reused: previous.reused + (reused ? 1 : 0),
+            failed: previous.failed.filter((item) => item.key !== failure.key),
+          };
+        }
+        return {
+          ...previous,
+          failed: previous.failed.map((item) =>
+            item.key === failure.key
+              ? {
+                  ...item,
+                  error: errorText,
+                  ...(result?.ok === false && result.code ? { code: result.code } : {}),
+                }
+              : item
+          ),
+        };
+      });
+
+      if (retried) {
+        setSelection((previous) => {
+          const next = new Map(previous);
+          next.delete(failure.key);
+          return next;
+        });
+        void refreshGlobalTasks();
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const dismissVideo = useCallback((id: string) => {
     setDismissedIds((prev) => {
@@ -1798,6 +2203,28 @@ export default function App() {
         </div>
       </header>
 
+      <div className="view-switch" role="tablist" aria-label={t("媒体视图", "Media view")}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "current"}
+          className={viewMode === "current" ? "is-active" : undefined}
+          onClick={() => setViewMode("current")}
+        >
+          {t("当前页", "This page")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "all"}
+          className={viewMode === "all" ? "is-active" : undefined}
+          onClick={() => setViewMode("all")}
+        >
+          {t("全部标签页", "All tabs")}
+          {allTabs.length > 0 && <span className="view-switch-count">{allTabs.length}</span>}
+        </button>
+      </div>
+
       {settingsOpen && (
         <section className="settings-panel" aria-label={t("设置")}>
           <div className="settings-panel-head">
@@ -1841,6 +2268,18 @@ export default function App() {
           {!meetsTier(licenseTier, "member") && (
             <p className="license-hint">{t("自动开启网络识别需会员，请在「会员」面板激活密钥。")}</p>
           )}
+          <VodConcurrencySetting
+            tier={licenseTier}
+            stored={vodConcurrency}
+            onChange={(value) => {
+              setVodConcurrency(value);
+              void chrome.storage.local.set({ [VOD_CONCURRENCY_STORAGE_KEY]: value }).catch(() => {});
+            }}
+            onReset={() => {
+              setVodConcurrency(undefined);
+              void chrome.storage.local.remove(VOD_CONCURRENCY_STORAGE_KEY).catch(() => {});
+            }}
+          />
           <div className="summary settings-row">
             <span>{t("隐藏「可能是预览」的条目", "Hide “possible preview” entries")}</span>
             <label>
@@ -1877,6 +2316,12 @@ export default function App() {
             />
           </div>
           {networkError && <p className="status" role="status">{networkError}</p>}
+          <NamingSettings
+            pageUrl={pageUrl}
+            pageTitle={videos[0]?.pageTitle}
+            videoTitle={videos[0]?.videoTitle ?? undefined}
+            mediaUrls={videos.map((video) => video.url)}
+          />
           <LicensePanel onTierChange={setLicenseTier} />
           <LiveVolumeSettings licenseTier={licenseTier} />
         </section>
@@ -1889,7 +2334,29 @@ export default function App() {
       <PendingTsExportCancels.Provider value={pendingTsCancels}>
       <VideoList
         videos={visibleVideos}
+        tabId={currentTabId}
+        groups={viewMode === "all" ? tabGroups : undefined}
+        collapsedGroupIds={collapsedGroups}
+        onToggleGroup={toggleGroupCollapsed}
+        onOpenTab={openTab}
+        allTabsResetNotice={allTabsResetNotice}
+        allTabsLoading={allTabsLoading}
+        selectedKeys={new Set(selection.keys())}
+        onToggleSelect={toggleSelection}
+        onSelectAllVisible={toggleSelectAllVisible}
+        onClearSelection={clearSelection}
+        onDownloadSelected={() => void downloadSelected()}
+        selectionCounts={selectionCounts}
+        selectionDuplicateCount={foldedSelection.mergedCount}
+        allVisibleSelected={allVisibleSelected}
+        selectableCount={selectionCandidates.length}
+        bulkBusy={bulkBusy}
+        bulkOutcome={bulkOutcome}
+        onRetryBulkFailure={(failure) => void retryBulkFailure(failure)}
+        onDismissBulkOutcome={() => setBulkOutcome(null)}
         msePlayback={msePlayback}
+        audioOnlyUrls={audioOnlyUrls}
+        onAudioOnlyChange={toggleAudioOnly}
         hasVideoElement={hasVideoElement}
         networkDetectionEnabled={networkOn}
         onEnableNetworkDetection={() => {

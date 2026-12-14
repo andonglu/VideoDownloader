@@ -44,6 +44,8 @@ export interface StoredLiveTask {
   tabId?: number;
   sourceUrl: string;
   filenameStem?: string;
+  /** 任务创建时解析的下载目录；旧记录缺省即默认目录。 */
+  downloadFolder?: string;
   playlistUrl: string;
   variantUri: string | null;
   status: LiveRecordingStatus;
@@ -100,6 +102,7 @@ export function liveTaskFromRecord(
     tabId: record.tabId ?? 0,
     sourceUrl: record.sourceUrl,
     filenameStem: record.filenameStem,
+    downloadFolder: record.downloadFolder,
     url: record.playlistUrl,
     status: record.status,
     kind: record.kind,

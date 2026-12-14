@@ -23,6 +23,7 @@ import {
   closeServer,
   launchExtension,
   openPopup,
+  setExtensionUiLanguage,
   refreshFrom,
   waitForCard,
   shoot,
@@ -245,6 +246,12 @@ await testPage.goto(`${BASE}/hls-network-test.html`, {
   waitUntil: "load",
 });
 
+// 用例沿用 0.2.5-C 的默认文件名期望；夹具页标题固定为 podcast，避免页面标题后续变更。
+await testPage.evaluate(() => {
+  document.title = "podcast";
+});
+
+await setExtensionUiLanguage(context, "zh");
 const popup = await openPopup(context, extensionId);
 
 // ---------- 浏览器上下文内执行的自包含函数 ----------

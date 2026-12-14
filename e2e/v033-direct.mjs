@@ -15,6 +15,7 @@ import {
   closeServer,
   launchExtension,
   openPopup,
+  setExtensionUiLanguage,
   refreshFrom,
   shoot,
   createChecker,
@@ -124,6 +125,7 @@ try {
   const testPage = await session.context.newPage();
   await testPage.goto(`${BASE}${PAGE}`, { waitUntil: "load" });
 
+  await setExtensionUiLanguage(session.context, "zh");
   let popup = await openPopup(session.context, session.extensionId);
   popup.setDefaultTimeout(15000);
   const cdp = await session.context.newCDPSession(popup);
@@ -139,6 +141,7 @@ try {
   const sampleUrl = `${BASE}${SAMPLE}`;
   const secondUrl = `${BASE}${SECOND}`;
   const firstCard = cardFor(popup, sampleUrl);
+  await firstCard.locator(".video-edit-filename").click();
   const firstInput = firstCard.getByRole("textbox", { name: filenameLabel, exact: true });
   await firstInput.waitFor({ timeout: 20000 });
   assert.equal(await firstInput.inputValue(), "默认视频标题");
@@ -192,6 +195,7 @@ try {
   await popup.close();
   popup = await openPopup(session.context, session.extensionId);
   popup.setDefaultTimeout(15000);
+  await refreshFrom(popup, testPage);
   await cardFor(popup, sampleUrl).locator(`${directRow}[data-task-status="completed"]`).waitFor();
   const afterReload = await popup.evaluate(readDirectRowFn, sampleUrl);
   check(
@@ -247,6 +251,7 @@ try {
 
   stage = "手改名与媒体元数据刷新";
   const currentCard = cardFor(popup, sampleUrl);
+  await currentCard.locator(".video-edit-filename").click();
   const currentInput = currentCard.getByRole("textbox", { name: filenameLabel, exact: true });
   const customStem = "手动命名测试";
   await currentInput.fill(customStem);
@@ -263,6 +268,7 @@ try {
   check("N4", "下载采用手改名而非更新后的推荐名", true, manual.filename);
 
   const secondCard = cardFor(popup, secondUrl);
+  await secondCard.locator(".video-edit-filename").click();
   const secondInput = secondCard.getByRole("textbox", { name: filenameLabel, exact: true });
   assert.equal(await secondInput.inputValue(), "第二段视频标题");
   await secondInput.fill(customStem);

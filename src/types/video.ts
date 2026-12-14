@@ -90,6 +90,26 @@ export interface TabVideosUpdatedMessage {
   response: VideoQueryResponse;
 }
 
+/** 跨标签页媒体快照（阶段 1 C-A）：只读、纯内存，Worker 重启后为空。 */
+export interface AllTabMediaEntry {
+  tabId: number;
+  pageUrl: string;
+  pageTitle: string;
+  videos: DetectedVideo[];
+  updatedAt: number;
+}
+
+export interface GetAllTabMediaMessage {
+  type: "GET_ALL_TAB_MEDIA";
+}
+
+export interface GetAllTabMediaResponse {
+  ok: true;
+  /** Background 本次启动时间；UI 据此判断快照是否已被 Worker 重启重置。 */
+  sessionStartedAt: number;
+  tabs: AllTabMediaEntry[];
+}
+
 export interface VideoSizeResponse {
   ok: boolean;
   url: string;

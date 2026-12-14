@@ -647,4 +647,36 @@ describe("V0.2.5-D2.2 初始化段数据有效性", () => {
       8, 12, 16,
     ]);
   });
+
+  it("CORE-6 恢复时沿用 audioOnly 与下载目录，旧记录缺省不报错", () => {
+    const taskId = "core6-audio-only";
+
+    const rec = record(taskId, {
+      status: "paused",
+      format: "ts",
+      totalSegments: 1,
+      completedSegments: 1,
+      audioOnly: true,
+      downloadFolder: "Shows/2026",
+      plan: plan(["a0.ts"]),
+    });
+    const segments = [segment(taskId, "media", 0, "a0.ts", 8)];
+
+    expect(rebuildTaskSnapshot(rec, segments)).toMatchObject({
+      audioOnly: true,
+      downloadFolder: "Shows/2026",
+      filenameStem: rec.filenameStem,
+    });
+
+    const legacy = rebuildTaskSnapshot(record(`${taskId}-legacy`, {
+      status: "paused",
+      format: "ts",
+      totalSegments: 1,
+      completedSegments: 1,
+      plan: plan(["s0.ts"]),
+    }), [segment(`${taskId}-legacy`, "media", 0, "s0.ts", 8)]);
+
+    expect(legacy.audioOnly).toBeUndefined();
+    expect(legacy.downloadFolder).toBeUndefined();
+  });
 });

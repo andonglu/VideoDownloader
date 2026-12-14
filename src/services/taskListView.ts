@@ -46,8 +46,54 @@ export function latestDirectTasksForTab(
   return tasks;
 }
 
-export function engineKindLabel(kind: DownloadEngineKind): string {
-  switch (kind) {
+export interface TabTaskMaps {
+  hls: Map<string, HlsDownloadTask>;
+  dash: Map<string, DashDownloadTask>;
+  live: Map<string, LiveRecordingTask>;
+  direct: Map<string, DirectDownloadTask>;
+}
+
+function keepLatest<T extends { sourceUrl: string; updatedAt: number; id: string }>(
+  map: Map<string, T>,
+  task: T
+): void {
+  const previous = map.get(task.sourceUrl);
+  if (
+    !previous ||
+    task.updatedAt > previous.updatedAt ||
+    (task.updatedAt === previous.updatedAt && task.id > previous.id)
+  ) {
+    map.set(task.sourceUrl, task);
+  }
+}
+
+/**
+ * 跨标签页视图按标签页取每个 URL 的最新任务，供卡片绑定进度面板。
+ * 与 `latestDirectTasksForTab` 同源，只读、不复制任务对象。
+ */
+export function latestTasksForTab(
+  items: readonly UnifiedDownloadTask[],
+  tabId: number | null
+): TabTaskMaps {
+  const maps: TabTaskMaps = {
+    hls: new Map(),
+    dash: new Map(),
+    live: new Map(),
+    direct: new Map(),
+  };
+  if (tabId === null) return maps;
+
+  for (const item of items) {
+    if (item.task.tabId !== tabId) continue;
+    if (item.kind === "hls") keepLatest(maps.hls, item.task);
+    else if (item.kind === "dash") keepLatest(maps.dash, item.task);
+    else if (item.kind === "hls-live") keepLatest(maps.live, item.task);
+    else keepLatest(maps.direct, item.task);
+  }
+  return maps;
+}
+
+export function engineKindLabel(kind: DownloadEngineKind): string {  switch (kind) {
     case "hls":
       return "HLS";
     case "dash":

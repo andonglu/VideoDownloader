@@ -158,25 +158,48 @@ try {
   requireCheck("W1", "真实扩展 Worker/CDP 与隔离 fixture 可用", tabId && initialIdentity.nonce === "worker-original" && (await page.title()).includes("V034"), { extensionId: session.extensionId, initialIdentity, tabId });
 
   const ids = {};
-  for (const kind of ["hls", "dash"]) {
-    const res = await message({ type: `START_${kind.toUpperCase()}_DOWNLOAD`, tabId, url: BASE + (kind === "hls" ? "/hls/index.m3u8" : "/dash/manifest.mpd") });
-    ids[kind] = res?.taskId ?? res?.task?.id;
-    requireCheck(`start-${kind}`, "启动真实部分下载", res?.ok === true && ids[kind], res);
-    await until(`${kind} partial IDB`, async () => {
-      const s = await snapshot(ids[kind], kind);
-      return [0, 1].every(i => s.segments.some(x => x.uri?.endsWith(`/seg${i}.${kind === "hls" ? "ts" : "m4s"}`) && x.hash)) && s;
-    });
-  }
+  const license = await popup.evaluate(() => chrome.storage.local.get("licenseState"));
+  requireCheck("W0", "保持 free 档：未写入任何许可证状态", !license.licenseState, license);
+
+  const hlsStart = await message({ type: "START_HLS_DOWNLOAD", tabId, url: BASE + "/hls/index.m3u8" });
+  ids.hls = hlsStart?.taskId ?? hlsStart?.task?.id;
+  requireCheck("start-hls", "启动真实部分下载", hlsStart?.ok === true && ids.hls, hlsStart);
+  await until("hls partial IDB", async () => {
+    const s = await snapshot(ids.hls, "hls");
+    return [0, 1].every(i => s.segments.some(x => x.uri?.endsWith(`/seg${i}.ts`) && x.hash)) && s;
+  });
+
+  const dashStart = await message({ type: "START_DASH_DOWNLOAD", tabId, url: BASE + "/dash/manifest.mpd" });
+  ids.dash = dashStart?.taskId ?? dashStart?.task?.id;
+  requireCheck("start-dash", "启动真实部分下载", dashStart?.ok === true && ids.dash, dashStart);
+
   const q = await message({ type: "START_HLS_DOWNLOAD", tabId, url: BASE + "/queue/index.m3u8" });
   ids.queue = q?.taskId ?? q?.task?.id;
-  requireCheck("W2", "两个点播槽占满后第三个任务真实排队", q?.ok === true && ids.queue && (await tasks()).find(t => t.id === ids.queue)?.status === "queued", { q });
+  const queuedList = await tasks();
+  requireCheck(
+    "W2",
+    "free 单槽占满后 DASH 与第三个任务按序排队",
+    q?.ok === true && ids.queue &&
+      queuedList.filter(t => ["running", "downloading"].includes(t.status)).length === 1 &&
+      queuedList.find(t => t.id === ids.hls)?.status !== "queued" &&
+      queuedList.find(t => t.id === ids.dash)?.status === "queued" &&
+      queuedList.find(t => t.id === ids.queue)?.status === "queued",
+    { q, statuses: queuedList.map(t => ({ id: t.id, status: t.status })) }
+  );
   const beforeDocument = await offscreenContext();
-  const before = { hls: await snapshot(ids.hls, "hls"), dash: await snapshot(ids.dash, "dash") };
+  const before = { hls: await snapshot(ids.hls, "hls") };
   const retained = {
     hls: [0, 1].map(i => `/hls/seg${i}.ts`),
     dash: [0, 1].map(i => `/dash/seg${i}.m4s`),
   };
-  requireCheck("W3", "重启前已保存分片各请求一次", Object.values(retained).flat().every(url => countOf(url) === 1), { hits });
+  requireCheck(
+    "W3",
+    "单槽启动后仅 HLS 已保存分片各请求一次，DASH 尚未取片",
+    retained.hls.every(url => countOf(url) === 1) &&
+      retained.dash.every(url => countOf(url) === 0) &&
+      countOf("/queue/seg0.ts") === 0,
+    { hits }
+  );
 
   // 只终止扩展 Service Worker；Offscreen 文档与在途下载保留。
   // ServiceWorker 域挂在页面级 CDP 会话上（浏览器级会话不支持该域）。
@@ -232,13 +255,31 @@ try {
   });
   const active = ["running", "downloading"];
   const running = list.filter(t => active.includes(t.status));
-  requireCheck("W7", "恢复后任务状态一致且运行槽位不超额", running.length <= 2 && active.includes(list.find(t => t.id === ids.hls)?.status) && active.includes(list.find(t => t.id === ids.dash)?.status) && list.find(t => t.id === ids.queue)?.status === "queued", { statuses: list.map(t => ({ id: t.id, status: t.status })) });
-  requireCheck("W8", "重启后不重抓已保存分片", Object.values(retained).flat().every(url => countOf(url) === 1), { retained, hits });
-  requireCheck("W9", "槽位未释放前排队任务不派发", countOf("/queue/seg0.ts") === 0, { queueHits: countOf("/queue/seg0.ts") });
+  requireCheck("W7", "恢复后 free 单槽不超额且任务顺序保持", running.length === 1 && active.includes(list.find(t => t.id === ids.hls)?.status) && list.find(t => t.id === ids.dash)?.status === "queued" && list.find(t => t.id === ids.queue)?.status === "queued", { statuses: list.map(t => ({ id: t.id, status: t.status })) });
+  requireCheck("W8", "重启后不重抓 HLS 已保存分片，DASH 仍未取片", retained.hls.every(url => countOf(url) === 1) && retained.dash.every(url => countOf(url) === 0), { retained, hits });
+  requireCheck("W9", "唯一槽位未释放前 DASH 与第三个任务均不派发", countOf("/queue/seg0.ts") === 0 && retained.dash.every(url => countOf(url) === 0), { queueHits: countOf("/queue/seg0.ts"), dashHits: retained.dash.map(url => countOf(url)) });
 
-  // 取消 DASH 释放一个点播槽，排队任务应恰好派发一次。
-  const cancel = await message({ type: "CANCEL_DASH_DOWNLOAD", taskId: ids.dash, tabId });
-  requireCheck("W10", "释放槽位前可正常取消运行任务", cancel?.ok === true, cancel);
+  // 清空在途 HLS 任务，释放 free 档唯一槽位；DASH 按入队顺序获得槽位。
+  const cancelHls = await message({ type: "CANCEL_HLS_DOWNLOAD", taskId: ids.hls, tabId });
+  requireCheck("W10", "释放槽位前可正常取消运行中的 HLS 任务", cancelHls?.ok === true, cancelHls);
+  const dashPartial = await until("dash partial IDB after hls cancel", async () => {
+    const s = await snapshot(ids.dash, "dash");
+    return [0, 1].every(i => s.segments.some(x => x.uri?.endsWith(`/seg${i}.m4s`) && x.hash)) && s;
+  }, 30000);
+  const afterHlsCancel = await tasks();
+  requireCheck(
+    "W10b",
+    "HLS 释放后仅 DASH 获得唯一槽位，第三个任务继续排队",
+    active.includes(afterHlsCancel.find(t => t.id === ids.dash)?.status) &&
+      afterHlsCancel.find(t => t.id === ids.queue)?.status === "queued" &&
+      retained.dash.every(url => countOf(url) === 1) &&
+      countOf("/queue/seg0.ts") === 0,
+    { statuses: afterHlsCancel.map(t => ({ id: t.id, status: t.status })), dashSegments: dashPartial.segments.length }
+  );
+
+  // 再清空 DASH，让第三个任务按序获得槽位并恰好派发一次。
+  const cancelDash = await message({ type: "CANCEL_DASH_DOWNLOAD", taskId: ids.dash, tabId });
+  requireCheck("W10c", "DASH 完成后可正常清空并继续释放槽位", cancelDash?.ok === true, cancelDash);
   const promoted = await until("queued task promoted", async () => {
     const l = await tasks();
     const t = l.find(x => x.id === ids.queue);
@@ -246,7 +287,7 @@ try {
   }, 20000);
   await until("queued task transport request", async () => countOf("/queue/seg0.ts") === 1);
   await new Promise(resolve => setTimeout(resolve, 500));
-  requireCheck("W11", "排队任务在 Worker 重启后恰好派发一次", countOf("/queue/seg0.ts") === 1 && promoted.status !== "queued", { queueHits: countOf("/queue/seg0.ts"), promoted });
+  requireCheck("W11", "排队任务在槽位按序释放后恰好派发一次", countOf("/queue/seg0.ts") === 1 && promoted.status !== "queued", { queueHits: countOf("/queue/seg0.ts"), promoted });
   releaseAll("queue");
   await until("queued task completed", async () => (await tasks()).find(t => t.id === ids.queue && t.status === "completed"), 30000);
   requireCheck("W12", "排队任务正常完成且仍只请求一次", countOf("/queue/seg0.ts") === 1, { queueHits: countOf("/queue/seg0.ts") });

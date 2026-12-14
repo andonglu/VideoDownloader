@@ -56,6 +56,9 @@ export interface DirectDownloadTask {
   /** 首次派发所请求的名称，不随浏览器重名编号变化。 */
   requestedFilename?: string;
 
+  /** 任务创建时解析的下载目录；旧记录缺省即默认目录。 */
+  downloadFolder?: string;
+
   filename?: string;
 
   error?: string;
@@ -125,6 +128,40 @@ export interface GetAllUnifiedTasksMessage {
 
 export interface GetAllUnifiedTasksResponse {
   tasks: UnifiedDownloadTask[];
+}
+
+/** 批量下载条目（阶段 1 C-B）。 */
+export interface BulkDownloadItem {
+  url: string;
+  kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
+  filenameStem: string;
+  /** true=前端建议名，后台按 C-D 规则解析；false/缺省=用户手动名，仅应用目录规则。 */
+  filenameStemIsSuggested?: boolean;
+  /** 归属标签页；缺省继承消息级 tabId（供 C-D 解析 pageHost）。 */
+  tabId?: number;
+  /** HLS / live（录制变体） */
+  variantUri?: string | null;
+  /** DASH 视频 / 音频 Representation */
+  videoRepresentationId?: string | null;
+  audioRepresentationId?: string | null;
+  /** 仅音频（原格式）；阶段 1 后续批次透传，本批不做轨选择。kind 为 live 时忽略。 */
+  audioOnly?: boolean;
+}
+
+export interface BulkDownloadMessage {
+  type: "BULK_DOWNLOAD";
+  tabId: number;
+  items: BulkDownloadItem[];
+}
+
+export type BulkDownloadResult =
+  | { url: string; ok: true; taskId: string; reused?: boolean }
+  | { url: string; ok: false; error: string; code?: "LICENSE_REQUIRED" };
+
+export interface BulkDownloadResponse {
+  ok: true;
+  /** 与请求 items 一一对应，逐条独立回执。 */
+  results: BulkDownloadResult[];
 }
 
 /** 从包装后的任务读取共享字段，不修改原对象。 */
