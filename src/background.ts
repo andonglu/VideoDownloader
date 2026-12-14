@@ -84,7 +84,7 @@ import {
   DEFAULT_DOWNLOAD_FOLDER,
   DOWNLOAD_FOLDER_STORAGE_KEY,
   NAMING_RULES_STORAGE_KEY,
-  resolveNaming,
+  resolveNamingDetails,
 } from "./services/namingRules";
 import { buildDownloadPath } from "./services/downloadPath";
 import {
@@ -2973,10 +2973,16 @@ async function startDirectDownload(
   sourceUrl: string,
   kind: "file" | "unknown" | "hls" | "dash" = "file",
   extension?: "flv",
-  requestedStem?: unknown
+  requestedStem?: unknown,
+  stemIsSuggested = false
 ): Promise<DirectDownloadTask> {
   await hydrateDownloadTasks();
-  const naming = await resolveTaskNaming(tabId, sourceUrl, requestedStem);
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    requestedStem,
+    stemIsSuggested
+  );
   const filename = fileNameFromUrl(sourceUrl, kind, extension, naming.stem);
 
   const now = Date.now();
@@ -3202,14 +3208,20 @@ async function startHlsDownload(
   variantUri: string | null,
   priority: number,
   filenameStem: string,
-  audioOnly = false
+  audioOnly = false,
+  stemIsSuggested = false
 ): Promise<HlsDownloadTask> {
   await hydrateDownloadTasks();
   // 同一卡片重新下载时先清理旧任务，避免任务表累积
   clearHlsForSource(tabId, sourceUrl);
 
   const now = Date.now();
-  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
   const downloadFolder = naming.folder;
 
   const task: HlsDownloadTask = {
@@ -3288,13 +3300,19 @@ async function startLiveRecording(
   sourceUrl: string,
   variantUri: string | null,
   priority: number,
-  filenameStem: string
+  filenameStem: string,
+  stemIsSuggested = false
 ): Promise<LiveRecordingTask> {
   await hydrateDownloadTasks();
   clearLiveForSource(tabId, sourceUrl);
 
   const now = Date.now();
-  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
   const downloadFolder = naming.folder;
 
   const task: LiveRecordingTask = {
@@ -3850,14 +3868,20 @@ async function startDashDownload(
   /** 仅音频（C-E）：只规划音频 Representation */
   audioOnly = false,
   /** MSE 任务（V0.4.1）：合成清单与页面 origin，随任务持久化 */
-  mse?: { manifestSnapshot: DashManifest; pageOrigin: string }
+  mse?: { manifestSnapshot: DashManifest; pageOrigin: string },
+  stemIsSuggested = false
 ): Promise<{ taskId: string }> {
   await hydrateDownloadTasks();
   clearDashForSource(tabId, sourceUrl);
 
   const now = Date.now();
   const taskId = `dash-${crypto.randomUUID()}`;
-  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
+  const naming = await resolveTaskNaming(
+    tabId,
+    sourceUrl,
+    filenameStem,
+    stemIsSuggested
+  );
 
   const task: DashDownloadTask = {
     id: taskId,
@@ -3925,7 +3949,8 @@ async function startMseDownload(
   sizeBytes: number,
   priority: number,
   filenameStem: string,
-  audioOnly = false
+  audioOnly = false,
+  stemIsSuggested = false
 ): Promise<{ taskId: string }> {
   const pageUrl = tabMedia.get(tabId)?.frames.get(0)?.url;
   const pageOrigin = pageUrl ? safeOrigin(pageUrl) : undefined;
@@ -3950,7 +3975,8 @@ async function startMseDownload(
     priority,
     filenameStem,
     audioOnly,
-    { manifestSnapshot: buildMseManifest(url, probed.base), pageOrigin }
+    { manifestSnapshot: buildMseManifest(url, probed.base), pageOrigin },
+    stemIsSuggested
   );
 }
 
@@ -3980,7 +4006,8 @@ function safeHostname(url: string): string | undefined {
 async function resolveTaskNaming(
   tabId: number,
   sourceUrl: string,
-  requestedStem?: unknown
+  requestedStem?: unknown,
+  stemIsSuggested = false
 ): Promise<{ stem: string; folder: string }> {
   const requested = cleanFilenameStem(requestedStem);
   let rules: unknown;
@@ -4009,7 +4036,7 @@ async function resolveTaskNaming(
       )
     : undefined;
 
-  const naming = resolveNaming({
+  const naming = resolveNamingDetails({
     rules,
     pageUrl,
     mediaUrl: sourceUrl,
@@ -4024,7 +4051,11 @@ async function resolveTaskNaming(
   });
 
   return {
-    stem: requested || naming.stem,
+    // 建议名：规则产出 > 前端建议名 > C-D 默认名；
+    // 手动名：原名 > C-D 默认名，规则只提供目录（C-B / C-D）。
+    stem: stemIsSuggested
+      ? naming.ruleStem || requested || naming.fallbackStem
+      : requested || naming.fallbackStem,
     folder: naming.folder,
   };
 }
@@ -4141,13 +4172,19 @@ async function bulkDownload(
     const key = `${kind}:${url}`;
     const known = batch.get(key);
     if (known) {
-      results.push({ ...known, url });
+      // 同批重复项：成功回执标记复用，失败回执原样返回。
+      results.push(known.ok ? { ...known, url, reused: true } : { ...known, url });
       continue;
     }
 
     const existing = activeBulkTaskId(kind, url);
     if (existing) {
-      const reused: BulkDownloadResult = { url, ok: true, taskId: existing };
+      const reused: BulkDownloadResult = {
+        url,
+        ok: true,
+        taskId: existing,
+        reused: true,
+      };
       batch.set(key, reused);
       results.push(reused);
       continue;
@@ -4169,7 +4206,8 @@ async function bulkDownload(
           item.variantUri ? String(item.variantUri) : null,
           0,
           item.filenameStem ?? "",
-          item.audioOnly === true
+          item.audioOnly === true,
+          item.filenameStemIsSuggested === true
         );
         taskId = task.id;
       } else if (kind === "dash") {
@@ -4180,7 +4218,9 @@ async function bulkDownload(
           item.audioRepresentationId ? String(item.audioRepresentationId) : null,
           0,
           item.filenameStem ?? "",
-          item.audioOnly === true
+          item.audioOnly === true,
+          undefined,
+          item.filenameStemIsSuggested === true
         );
         taskId = task.taskId;
       } else if (kind === "live") {
@@ -4189,7 +4229,8 @@ async function bulkDownload(
           url,
           item.variantUri ? String(item.variantUri) : null,
           0,
-          item.filenameStem ?? ""
+          item.filenameStem ?? "",
+          item.filenameStemIsSuggested === true
         );
         taskId = task.id;
       } else if (kind === "mse") {
@@ -4203,7 +4244,8 @@ async function bulkDownload(
           sizeBytes!,
           0,
           item.filenameStem ?? "",
-          item.audioOnly === true
+          item.audioOnly === true,
+          item.filenameStemIsSuggested === true
         );
         taskId = task.taskId;
       } else {
@@ -4218,7 +4260,8 @@ async function bulkDownload(
           url,
           kind,
           detected?.format === "flv" ? "flv" : undefined,
-          item.filenameStem
+          item.filenameStem,
+          item.filenameStemIsSuggested === true
         );
         if (hasUnboundDirectAttempt(task)) throw new Error(directUnconfirmed);
         taskId = task.id;

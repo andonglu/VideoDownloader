@@ -135,6 +135,8 @@ export interface BulkDownloadItem {
   url: string;
   kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
+  /** true=前端建议名，后台按 C-D 规则解析；false/缺省=用户手动名，仅应用目录规则。 */
+  filenameStemIsSuggested?: boolean;
   /** 归属标签页；缺省继承消息级 tabId（供 C-D 解析 pageHost）。 */
   tabId?: number;
   /** HLS / live（录制变体） */
@@ -153,7 +155,7 @@ export interface BulkDownloadMessage {
 }
 
 export type BulkDownloadResult =
-  | { url: string; ok: true; taskId: string }
+  | { url: string; ok: true; taskId: string; reused?: boolean }
   | { url: string; ok: false; error: string; code?: "LICENSE_REQUIRED" };
 
 export interface BulkDownloadResponse {

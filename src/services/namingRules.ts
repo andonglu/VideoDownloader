@@ -255,7 +255,7 @@ export function applyNamingTemplate(
   });
 }
 
-function ruleStem(rule: NamingRule, context: NamingContext): string {
+function ruleStemFor(rule: NamingRule, context: NamingContext): string {
   switch (rule.source) {
     case "video-title":
       return cleanFilenameStem(context.meta.videoTitle);
@@ -274,6 +274,25 @@ function ruleStem(rule: NamingRule, context: NamingContext): string {
 
 /** 解析文件名主体与下载目录；命中规则后不再借用默认命名链。 */
 export function resolveNaming(input: ResolveNamingInput): NamingResolution {
+  const { stem, folder } = resolveNamingDetails(input);
+  return { stem, folder };
+}
+
+export interface NamingResolutionDetails extends NamingResolution {
+  /** 规则产出的名字；未命中或清洗后为空时为空串。 */
+  ruleStem: string;
+  /** C-D 默认建议名（不含规则产出），已清洗并保证非空。 */
+  fallbackStem: string;
+}
+
+/**
+ * 与 `resolveNaming` 同口径，额外暴露「规则产出」与「默认建议名」，
+ * 供 C-B 区分建议名/手动名：`filenameStemIsSuggested` 为 true 时
+ * 规则产出优先、前端建议名兜底；为 false 时忽略规则产出。
+ */
+export function resolveNamingDetails(
+  input: ResolveNamingInput
+): NamingResolutionDetails {
   const mediaUrl =
     typeof input.mediaUrl === "string" ? input.mediaUrl.trim() : "";
   const meta = input.meta ?? {};
@@ -284,16 +303,21 @@ export function resolveNaming(input: ResolveNamingInput): NamingResolution {
   });
 
   const context: NamingContext = { mediaUrl, pageHost, mediaHost, meta };
-  const rawStem = rule
-    ? ruleStem(rule, context)
-    : suggestedFilenameStem({
+  const ruleStem = rule ? cleanFilenameStem(ruleStemFor(rule, context)) : "";
+  const fallbackStem =
+    cleanFilenameStem(
+      suggestedFilenameStem({
         url: mediaUrl,
         videoTitle: meta.videoTitle,
         filenamePageTitle: meta.pageTitle,
-      });
+      })
+    ) || DEFAULT_FILENAME_STEM;
 
   return {
-    stem: cleanFilenameStem(rawStem) || DEFAULT_FILENAME_STEM,
+    // 命中规则后即使产出为空也回落内置默认名；未命中才走默认建议链。
+    stem: rule ? ruleStem || DEFAULT_FILENAME_STEM : fallbackStem,
+    ruleStem,
+    fallbackStem,
     folder:
       normalizeDownloadFolder(rule?.folder) ??
       normalizeDownloadFolder(meta.downloadFolder) ??

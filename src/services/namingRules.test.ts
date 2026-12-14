@@ -9,6 +9,7 @@ import {
   normalizeNamingRules,
   resolveDownloadFolder,
   resolveNaming,
+  resolveNamingDetails,
   type NamingRule,
 } from "./namingRules";
 
@@ -403,5 +404,32 @@ describe("resolveDownloadFolder（CORE-4）", () => {
         mediaUrl: "not-a-url",
       })
     ).toBe("SettingDir");
+  });
+});
+
+describe("resolveNamingDetails", () => {
+  it("区分规则产出与默认建议名，供 C-B 选择命名来源", () => {
+    const input = {
+      rules: [rule({ source: "video-title" as const })],
+      pageUrl: "https://example.com/watch",
+      mediaUrl: "https://cdn.test/clip.m3u8",
+      meta: { videoTitle: "规则标题", pageTitle: "媒体标题" },
+    };
+
+    expect(resolveNamingDetails(input)).toMatchObject({
+      stem: "规则标题",
+      ruleStem: "规则标题",
+      fallbackStem: "规则标题",
+      folder: DEFAULT_DOWNLOAD_FOLDER,
+    });
+
+    const noRule = resolveNamingDetails({
+      ...input,
+      rules: undefined,
+      meta: { pageTitle: "媒体标题" },
+    });
+    expect(noRule.ruleStem).toBe("");
+    expect(noRule.stem).toBe(noRule.fallbackStem);
+    expect(noRule.folder).toBe(DEFAULT_DOWNLOAD_FOLDER);
   });
 });

@@ -685,10 +685,10 @@ describe("后台媒体聚合", () => {
         type: "BULK_DOWNLOAD",
         tabId: tabA,
         items: [
-          { url: `https://cdn-a.test/a.m3u8`, kind: "hls", filenameStem: "", tabId: tabA },
-          { url: `https://cdn-b.test/b.m3u8`, kind: "hls", filenameStem: "", tabId: tabB },
+          { url: `https://cdn-a.test/a.m3u8`, kind: "hls", filenameStem: "", filenameStemIsSuggested: true, tabId: tabA },
+          { url: `https://cdn-b.test/b.m3u8`, kind: "hls", filenameStem: "", filenameStemIsSuggested: true, tabId: tabB },
           // 缺省继承消息级 tabId（tabA）
-          { url: `https://cdn-a.test/inherit.m3u8`, kind: "hls", filenameStem: "" },
+          { url: `https://cdn-a.test/inherit.m3u8`, kind: "hls", filenameStem: "", filenameStemIsSuggested: true },
         ],
       }) as { ok: boolean; results: Array<{ ok: boolean; taskId?: string }> };
 
@@ -2798,6 +2798,7 @@ describe("CORE-2 批量下载编排", () => {
       url: string;
       ok: boolean;
       taskId?: string;
+      reused?: boolean;
       error?: string;
       code?: string;
     }>;
@@ -2861,17 +2862,76 @@ describe("CORE-2 批量下载编排", () => {
       items: [item, { ...item }],
     })) as BulkShape;
     expect(first.results[0]).toMatchObject({ ok: true });
+    expect(first.results[0].reused).toBeUndefined();
     const taskId = first.results[0].taskId;
-    expect(first.results[1]).toMatchObject({ ok: true, taskId });
+    expect(first.results[1]).toMatchObject({ ok: true, taskId, reused: true });
 
     const second = (await send({
       type: "BULK_DOWNLOAD",
       tabId: 51,
       items: [item],
     })) as BulkShape;
-    expect(second.results[0]).toMatchObject({ ok: true, taskId });
+    expect(second.results[0]).toMatchObject({ ok: true, taskId, reused: true });
 
     expect(await getDownloadTasks(51)).toHaveLength(1);
+  });
+
+  it("filenameStemIsSuggested 决定规则是否改名，手动名只应用目录", async () => {
+    mockQueueOffscreen();
+    env.chromeMock.storage.local._data.namingRules = [
+      { hostname: "cdn.test", source: "url", folder: "规则目录" },
+    ];
+    try {
+      await send({
+        type: "BULK_DOWNLOAD",
+        tabId: 56,
+        items: [
+          {
+            url: `${BASE}/suggested-name.m3u8`,
+            kind: "hls",
+            filenameStem: "建议名",
+            filenameStemIsSuggested: true,
+          },
+          {
+            url: `${BASE}/manual-name.m3u8`,
+            kind: "hls",
+            filenameStem: "手动名",
+            filenameStemIsSuggested: false,
+          },
+        ],
+      });
+
+      const listed = await getDownloadTasks(56);
+      expect(
+        listed.find((task) => task.sourceUrl === `${BASE}/suggested-name.m3u8`)
+      ).toMatchObject({ filenameStem: "suggested-name", downloadFolder: "规则目录" });
+      expect(
+        listed.find((task) => task.sourceUrl === `${BASE}/manual-name.m3u8`)
+      ).toMatchObject({ filenameStem: "手动名", downloadFolder: "规则目录" });
+
+      // 规则产出为空时，建议名兜底。
+      env.chromeMock.storage.local._data.namingRules = [
+        { hostname: "cdn.test", source: "template", template: "", folder: "规则目录" },
+      ];
+      await send({
+        type: "BULK_DOWNLOAD",
+        tabId: 56,
+        items: [
+          {
+            url: `${BASE}/empty-rule.m3u8`,
+            kind: "hls",
+            filenameStem: "建议兜底",
+            filenameStemIsSuggested: true,
+          },
+        ],
+      });
+      const after = await getDownloadTasks(56);
+      expect(
+        after.find((task) => task.sourceUrl === `${BASE}/empty-rule.m3u8`)
+      ).toMatchObject({ filenameStem: "建议兜底", downloadFolder: "规则目录" });
+    } finally {
+      delete env.chromeMock.storage.local._data.namingRules;
+    }
   });
 
   it("单条非法或类型不支持只影响该条，已入队任务不回滚", async () => {
