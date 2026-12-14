@@ -395,13 +395,15 @@ Offscreen（媒体运行时，无 UI）
 **目标**：一次为多条已检测媒体创建任务，行为与逐条点击一致。
 
 - **交互**：卡片左侧多选框；列表顶部出现「已选 N 条」操作条（下载所选 / 取消选择）；全选仅作用于当前筛选结果。
-- **编排**：新增 `BULK_DOWNLOAD` 消息，参数 `{ tabId, items: [{ url, kind, filenameStem, variantUri?, representationIds?, audioOnly? }] }`。`kind` 支持 `file/hls/dash/mse/unknown/live`：`live` 路由到 `startLiveRecording` 并占**直播池**，其余走 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload` 并占点播池；逐条返回 `{ ok, taskId | error, code? }` 聚合成汇总回包。
+- **编排**：新增 `BULK_DOWNLOAD` 消息，参数 `{ tabId, items: [{ url, kind, filenameStem, filenameStemIsSuggested?, tabId?, variantUri?, representationIds?, audioOnly? }] }`。`kind` 支持 `file/hls/dash/mse/unknown/live`：`live` 路由到 `startLiveRecording` 并占**直播池**，其余走 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload` 并占点播池；逐条返回 `{ ok, taskId | error, code? }` 聚合成汇总回包。
+- **命名**：`filenameStemIsSuggested: true` 表示前端建议名，后台按按域名规则生成文件名，建议值只在规则产出为空时兜底；`false`/缺省表示用户手动名，规则**只提供目录、不改名**。
+- **去重**：前端提交前按 `url + kind` 折叠跨标签页重复选择；后台命中已有活动任务时复用并返回 `reused: true`，汇总计为「已存在」而非「新建成功」。
 - **队列**：不改 [taskQueue.ts](../src/services/taskQueue.ts) 语义。超出池上限的自动排队，文案沿用「等待下载空位…」；直播条目不得被降级为点播。
 - **涉及文件**：`src/App.tsx`（选择态、汇总提示）、`src/components/VideoList.tsx`、`src/components/VideoCard.tsx`（复选框）、`src/background.ts`（消息与顺序编排）、`src/services/taskListView.ts`（汇总展示）。
 - **风险**：
   - 部分失败（某条清单解析失败）必须逐条可见，不能整体回滚已入队任务。
   - 批量触发时的许可证门控要逐条判断（直播录制需 member），不能一条失败阻断全部；直播条目失败返回 `LICENSE_REQUIRED`，同批其余条目照常入队。
-- **验收**：选 5 条（3 直链 + 2 HLS）→ 点播池最多 2 个运行、其余排队；混合批次含 1 条直播时，非会员该条被逐条拒绝而其余成功；取消其中 2 条不影响其余；刷新弹窗后选择态清空但任务在列表。
+- **验收**：选 5 条（3 直链 + 2 HLS）→ 点播池最多 2 个运行、其余排队；混合批次含 1 条直播时，非会员该条被逐条拒绝而其余成功；跨标签页同一媒体只产生 1 个任务且汇总显示「已存在」；未手动改名的条目应用命名规则，手动改名的仅套目录；取消其中 2 条不影响其余；刷新弹窗后选择态清空但任务在列表。
 
 ### 5.3 跨标签页媒体视图
 
@@ -756,6 +758,16 @@ PoC 结论（通过/降级/需要哪些妥协）回填本文档 §8 并与测试
 | 配套字段 | `BulkItem.tabId?` 可选、缺省继承消息级 `tabId`，用于跨标签页批量时确定各条的页面 URL |
 
 影响：上游 §5.4 与[阶段 1 实施任务书](./phase1-implementation-task-book.md) C-B、C-D、CORE-3、CORE-4、FE-3 已同步。
+
+### D5 · 批量命名与跨标签页去重（2026-12-14 已定稿）
+
+| 项 | 结论 |
+| --- | --- |
+| 批量命名 | C-B 增加可选 `filenameStemIsSuggested`：`true`＝前端建议名，后台按按域名规则生成文件名，建议值仅在规则产出为空时兜底；`false`/缺省＝用户手动名，规则**只提供目录、不改名**。单条下载沿用「有草稿即手动名」语义，不受影响 |
+| 跨标签页重复 | **前端提交前**按 `url + kind` 折叠重复选择，操作条提示「已合并 N 条重复」；后台仍按同一键去重/复用，回执新增 `reused: true`，汇总必须区分「新建 / 已存在 / 失败」，`reused` 不计入新建 |
+| 原因 | 前端总会填建议名，若后台一律按手动名处理，`video-title`/`page-title`/模板对批量失效；仅前端去重不足以解释回执，需双端一致口径 |
+
+影响：上游 §5.2 与[阶段 1 实施任务书](./phase1-implementation-task-book.md) C-B、C-D、CORE-2、CORE-4、FE-2、FE-3 已同步。
 
 ### 决策变更流程
 

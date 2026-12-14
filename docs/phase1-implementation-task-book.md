@@ -58,6 +58,7 @@ interface BulkItem {
   url: string;
   kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
+  filenameStemIsSuggested?: boolean;      // true=前端建议名，后台应用 C-D 命名规则；false/缺省=用户手动名
   tabId?: number;                         // 归属标签页；缺省继承消息级 tabId（供 C-D 解析 pageHost）
   variantUri?: string | null;             // HLS / live（录制变体）
   videoRepresentationId?: string | null;  // DASH
@@ -67,7 +68,7 @@ interface BulkItem {
 
 // 响应
 { ok: true; results: Array<
-  { url: string; ok: true; taskId: string } |
+  { url: string; ok: true; taskId: string; reused?: boolean } |
   { url: string; ok: false; error: string; code?: "LICENSE_REQUIRED" }
 > }
 ```
@@ -79,6 +80,8 @@ interface BulkItem {
 3. `audioOnly` 仅对 file/hls/dash/mse 生效；`kind: "live"` 时忽略该字段（不报错、不录制纯音频）。
 4. 混合批次按 `items` 顺序逐条派发；「顺序一致」只约束同一池内的准入顺序，两池之间不保证先后。
 5. `BulkItem.tabId?` 为**新增可选字段（向后兼容）**：跨标签页批量时逐条携带归属标签页，供 C-D 解析 `pageHost`；缺省继承消息级 `tabId`。旧调用方不带该字段时行为不变。
+6. **命名来源**：`filenameStemIsSuggested === true` → 后台按 C-D 规则解析文件名，`filenameStem` 仅在规则产出为空时兜底；`false`/缺省 → 视为用户手动名，规则**只提供 `folder`，不改名**。单条下载（非 `BULK_DOWNLOAD`）沿用现有的「有草稿即手动名」语义，不受本字段影响。
+7. **去重与计数**：后台仍按 `url + kind` 去重或复用活动任务；命中已有任务时返回同一 `taskId` 且 `reused: true`，前端必须计为「已存在（复用）」而不是「新建成功」。前端提交前也应按 `url + kind` 折叠重复选择，避免把重复项当成两条成功。
 
 ### C-C 设置键（`chrome.storage.local`）
 
@@ -117,6 +120,7 @@ interface NamingRule {
 - 示例：播放页 `youtube.com` + 媒体 `rr1---sn-xx.googlevideo.com` → 命中 `youtube.com`；若只配了 `googlevideo.com` 且无页面规则，则第二轮命中。
 - 模板变量 `{site}` 取 `pageHost`，不可用时取 `mediaHost`。
 - 批量下载按每条 item 的归属标签页解析页面 URL；`BulkItem.tabId?` 缺省继承消息级 `tabId`（见 C-B）。
+- **命名来源优先级**：用户手动名（`filenameStemIsSuggested` 为 `false`/缺省）> 规则 `source`/`template` > 前端建议名（`filenameStemIsSuggested: true` 时作为规则产出的兜底）> 内置默认名。目录（`folder`）始终按规则解析，与命名来源无关。
 
 结果一律经 `cleanFilenameStem` 清洗；空结果回落 `"video"`；`folder` 非法或为空时回落 `downloadFolder`。
 
@@ -198,6 +202,9 @@ M4 收尾
 - **验收**：
   - 选择 5 条混合类型（含至少 1 条 `live`）提交后，逐条回执可见，失败条目仍保持选中可重试。
   - 非会员批量含直播时，直播条目单独返回 `LICENSE_REQUIRED` 与文案，**同批其余条目照常入队**，不得整批失败或静默剔除直播。
+  - **提交前去重**：跨标签页选中同一媒体（`url + kind` 相同）两次时折叠为 1 条，操作条提示「已合并 N 条重复」，只产生 1 个任务。
+  - **计数口径**：汇总区分「新建 / 已存在（`reused`）/ 失败」三类；`reused` 不得计入新建，也不得把两条选择都移除后只剩一条任务却显示两条成功。
+  - **命名标记**：未手动改名的条目标记 `filenameStemIsSuggested: true`，用户编辑过的为 `false`/缺省；两者可同批混合提交。
   - 下载中的卡片不可重复勾选；直播条目计入直播池而非点播池的「已选 N 条」计数说明中需分别呈现。
   - 刷新弹窗后选择态清空，任务在「其他下载任务」中仍在。
 
@@ -213,6 +220,8 @@ M4 收尾
   - 在 `youtube.com` 播放页添加规则（媒体在 `googlevideo.com`）后，预览示例即命中该规则；只添加 CDN 域名时，预览提示其为「回退规则」。
   - 编辑器提供「使用当前页面域名」快捷填入，并展示该页面已检测媒体的媒体域名供对照。
   - 模板产生空结果或非法字符时，预览显示回落后的文件名；目录仅接受相对路径，非法值就地提示且不写入存储。
+  - **建议名 vs 手动名**：未编辑卡片提交时 `filenameStemIsSuggested: true`，后台规则生效（`video-title`/`page-title`/模板均改变文件名）；用户编辑过的条目为 `false`，保留用户输入但目录仍按规则。
+  - 预览区分两种状态：建议名显示「规则生效后的最终名」，手动名显示「仅目录生效，文件名保持不变」。
 
 #### FE-4 并发设置项
 
@@ -272,7 +281,8 @@ M4 收尾
   - `kind: "live"` 占直播池、不占点播槽；非会员的直播条目返回 `LICENSE_REQUIRED`，同批其它条目照常创建。
   - 单条清单解析失败只影响该条；已入队任务不被回滚；错误码与文案明确。
   - 直播条目不会被静默转成点播、也不会因门控失败被静默丢弃。
-  - 重复提交同一批不产生重复任务（按 `url + kind` 去重或复用已有活动任务，策略需在实现前定稿并写入单测）。
+  - **去重回执**：`url + kind` 命中已有活动任务时复用同一 `taskId` 并返回 `reused: true`，不新建第二个任务；`results` 条数与去重后 `items` 一致、顺序一致。
+  - **命名透传**：`filenameStemIsSuggested` 原样交给 CORE-4 解析，不在编排层改写；单条命名解析失败只回落默认名，不阻断任务创建。
 
 #### CORE-3 命名规则解析服务
 
@@ -298,6 +308,7 @@ M4 收尾
 - **验收**：
   - 直链、HLS、DASH、直播、独立音轨、分卷产物的 `filename` 均带配置目录。
   - 命名**只解析一次**：同一任务在暂停/重启/重新导出后产物名不变，不因规则改动或页面状态变化重新匹配；旧任务缺少记录时回落默认命名。
+  - **建议名 vs 手动名**：`filenameStemIsSuggested: true` 时按 C-D 规则产出文件名（规则为空才用 `filenameStem` 兜底）；`false`/缺省时保留 `filenameStem` 原名，**只应用规则的 `folder`**；两者都仍受 `cleanFilenameStem` 与 180 字节限制。
   - 页面域名优先命中：播放页 `youtube.com` + CDN 媒体 → 使用 `youtube.com` 规则；标签页已关闭/detached/pageUrl 非 `http(s)` → 回退媒体域名，不报错。
   - 目录含非法字符或为空时回落 `VideoDownloader`；不产生空文件名或绝对路径。
   - 既有 `exportReconcile` 对账仍能按文件名匹配（含 Chrome ` (1)` 后缀）。
