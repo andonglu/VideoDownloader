@@ -30,7 +30,7 @@ import {
 } from "./services/hlsLiveSegments";
 import { pickAutoVariant } from "./services/hlsSelection";
 import { defaultTaskIoLock } from "./services/taskIoLock";
-import { pickAudioRendition } from "./services/hlsAudio";
+import { pickAudioOnlyRendition, pickAudioRendition } from "./services/hlsAudio";
 import {
   planHlsFragments,
   planHlsMap,
@@ -180,6 +180,9 @@ interface StartTaskMessage {
   sourceUrl: string;
   filenameStem?: string;
   variantUri: string | null;
+
+  /** 仅音频（原格式）：只解析并下载 EXT-X-MEDIA:TYPE=AUDIO 的 rendition 清单 */
+  audioOnly?: boolean;
 }
 
 type RuntimeState =
@@ -474,11 +477,16 @@ async function fetchPlaylistText(
  * Master 播放列表会先按「手动选择 → 自动最高码率」确定目标 Variant，
  * 再取一次对应的子播放列表；目标 Variant 若关联独立音轨
  * （EXT-X-MEDIA:TYPE=AUDIO），同时解析出音轨的媒体播放列表。
+ *
+ * `audioOnly` 时跳过全部视频 Variant，只解析 `EXT-X-MEDIA:TYPE=AUDIO`
+ * 的 rendition 清单并把它作为唯一下载目标；没有独立音轨直接报错，
+ * 不降级下载视频。
  */
 async function resolveMediaPlaylist(
   sourceUrl: string,
   variantUri: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  audioOnly = false
 ): Promise<{
   playlistUrl: string;
   plan: HlsFragmentPlan;
@@ -494,6 +502,39 @@ async function resolveMediaPlaylist(
     await fetchPlaylistText(playlistUrl, signal),
     playlistUrl
   );
+
+  if (audioOnly) {
+    if (playlist.type !== "master") {
+      throw new Error(
+        "仅音频下载需要主播放列表：该地址无法确认独立音轨，已取消下载（不会降级下载视频）"
+      );
+    }
+
+    const rendition = pickAudioOnlyRendition(playlist);
+
+    if (!rendition?.uri) {
+      throw new Error(
+        "该主播放列表没有独立音轨（EXT-X-MEDIA:TYPE=AUDIO），无法仅下载音频；不会降级下载视频"
+      );
+    }
+
+    const audioPlaylist = parseHlsPlaylist(
+      await fetchPlaylistText(rendition.uri, signal),
+      rendition.uri
+    );
+
+    if (audioPlaylist.type !== "media") {
+      throw new Error("音轨地址不是媒体播放列表，无法仅下载音频");
+    }
+
+    const audioPlan = planHlsFragments(audioPlaylist);
+
+    if (audioPlan.segments.length === 0) {
+      throw new Error("音轨播放列表没有分片");
+    }
+
+    return { playlistUrl: rendition.uri, plan: audioPlan };
+  }
 
   let audio:
     | {
@@ -1289,6 +1330,7 @@ async function startTask(message: StartTaskMessage) {
     retries: 0,
     startedAt: now,
     updatedAt: now,
+    ...(message.audioOnly ? { audioOnly: true } : {}),
   };
 
   tasks.set(message.taskId, base);
@@ -1298,7 +1340,9 @@ async function startTask(message: StartTaskMessage) {
     const { playlistUrl, plan, audio } =
       await resolveMediaPlaylist(
         message.sourceUrl,
-        message.variantUri
+        message.variantUri,
+        undefined,
+        message.audioOnly === true
       );
 
     if (tasks.get(message.taskId) !== base) return;
@@ -2054,8 +2098,15 @@ async function exportTrack(
     return message;
   }
 
-  const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
-  return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
+  // 仅音频任务的产物流在视频轨位置（分片也已按主轨落库），
+  // 但容器类型与文件名必须按音轨生成：`.audio.ts` / `.audio.m4a`。
+  const nameKind: HlsExportKind = task.audioOnly ? "audio" : kind;
+  // 纯音频 fMP4 必须给 audio/mp4，否则浏览器会按 MIME 校正扩展名。
+  const exportProduct = nameKind === "audio" && product.format === "fmp4" && product.mimeType !== "audio/mp4"
+    ? { ...product, mimeType: "audio/mp4", blob: product.blob.slice(0, product.bytes, "audio/mp4") }
+    : product;
+  const filename = buildExportFilename(task.sourceUrl, product.format, "download", nameKind, task.filenameStem);
+  return saveMergedProduct(taskId, task.tabId, exportProduct, filename, priorAttempt,
     (state, fallback) => setExportState(taskId, kind, state, fallback), tsAttempt);
 }
 
@@ -2149,8 +2200,11 @@ async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, form
 
     const attempt: TsExportAttempt = { id: crypto.randomUUID(), engine, mode: "stream", controller: new AbortController(), cancellable: true };
     const signal = attempt.controller.signal;
+    // 仅音频任务（HLS）的产物按音轨命名与 MIME 落盘；直播录制没有该模式。
+    const kind: HlsExportKind =
+      engine === "hls" && (task as HlsDownloadTask).audioOnly ? "audio" : "video";
     const stage = `${attempt.id}.${format === "ts" ? "ts" : "mp4"}`;
-    const mime = format === "ts" ? "video/mp2t" : "video/mp4";
+    const mime = format === "ts" ? "video/mp2t" : kind === "audio" ? "audio/mp4" : "video/mp4";
     const integrity = format === "ts" ? STREAM_INTEGRITY : STREAM_FMP4_INTEGRITY;
     tsExportAttempts.set(taskId, attempt);
     publishTsExportAttempt(taskId, engine, attempt);
@@ -2183,7 +2237,7 @@ async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, form
       // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定容器 MIME，不读取媒体字节。
       const url = URL.createObjectURL(file.slice(0, file.size, mime));
       streamUrls.set(stage, url);
-      const filename = buildExportFilename(task.sourceUrl, format === "ts" ? "ts" : "fmp4", engine === "hls" ? "download" : "live", "video", task.filenameStem);
+      const filename = buildExportFilename(task.sourceUrl, format === "ts" ? "ts" : "fmp4", engine === "hls" ? "download" : "live", kind, task.filenameStem);
       const startedAt = Date.now();
       const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
       await persist(intent);
@@ -2480,6 +2534,8 @@ interface StartDashTaskMessage {
   filenameStem?: string;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
+  /** 仅音频（原格式）：只规划音频 Representation，没有音轨即报错 */
+  audioOnly?: boolean;
   /** MSE 任务：合成清单快照，有了它就不再请求 sourceUrl */
   manifestSnapshot?: DashManifest;
   /** MSE 任务：分片防盗链所用的页面来源 */
@@ -2884,6 +2940,7 @@ async function startDashTask(
       video: { total: 0, completed: 0, failed: 0, bytes: 0 },
       videoRepresentationId: message.videoRepresentationId ?? undefined,
       audioRepresentationId: message.audioRepresentationId ?? undefined,
+      ...(message.audioOnly ? { audioOnly: true } : {}),
       ...(message.manifestSnapshot
         ? { manifestSnapshot: message.manifestSnapshot, pageOrigin: message.pageOrigin }
         : {}),
@@ -5073,7 +5130,9 @@ async function rebuildDashTracks(
     manifest = parseDashManifest(text, finalUrl);
   }
 
-  const plan = buildDashPlan(manifest, task.videoRepresentationId, task.audioRepresentationId);
+  const plan = buildDashPlan(manifest, task.videoRepresentationId, task.audioRepresentationId, {
+    audioOnly: task.audioOnly === true,
+  });
 
   // 两轨都没有进度的占位记录尚未解析清单，不约束轨道结构。
   const hadVideo = task.video.total > 0;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { pickAudioRendition } from "./hlsAudio";
+import { pickAudioOnlyRendition, pickAudioRendition } from "./hlsAudio";
 import type {
   HlsMasterPlaylist,
   HlsRendition,
@@ -134,5 +134,48 @@ describe("HLS 独立音轨选择", () => {
     ]);
 
     expect(pickAudioRendition(list, variant())).toBeUndefined();
+  });
+});
+
+describe("HLS 仅音频选轨", () => {
+  it("不依赖视频变体声明，跨音轨组直接挑 DEFAULT", () => {
+    const list = master([
+      rendition({ groupId: "a1", name: "en", uri: "en.m3u8" }),
+      rendition({
+        groupId: "a2",
+        name: "zh",
+        uri: "zh.m3u8",
+        isDefault: true,
+      }),
+    ]);
+    // 变体只声明 a1，但仅音频模式不看变体
+    expect(pickAudioOnlyRendition(list)?.uri).toBe("zh.m3u8");
+  });
+
+  it("无 DEFAULT 时回落到 AUTOSELECT，再回落到第一个带 URI 的音轨", () => {
+    const autoselect = master([
+      rendition({ name: "en", uri: "en.m3u8" }),
+      rendition({ name: "zh", uri: "zh.m3u8", autoselect: true }),
+    ]);
+    expect(pickAudioOnlyRendition(autoselect)?.uri).toBe("zh.m3u8");
+
+    const plain = master([
+      rendition({ name: "en" }),
+      rendition({ name: "zh", uri: "zh.m3u8" }),
+    ]);
+    expect(pickAudioOnlyRendition(plain)?.uri).toBe("zh.m3u8");
+  });
+
+  it("跳过非 AUDIO 渲染项与无 URI 的渲染项", () => {
+    const list = master([
+      rendition({ type: "SUBTITLES", name: "sub", uri: "sub.m3u8", isDefault: true }),
+      rendition({ name: "内嵌", isDefault: false }),
+    ]);
+
+    expect(pickAudioOnlyRendition(list)).toBeUndefined();
+  });
+
+  it("没有独立音轨时返回 undefined（调用方必须报错，不降级下载视频）", () => {
+    expect(pickAudioOnlyRendition(master([]))).toBeUndefined();
   });
 });

@@ -218,6 +218,13 @@ export interface DashDownloadTask {
   /** 当前下载的音频 Representation（纯视频清单时缺省） */
   audioRepresentationId?: string;
 
+  /**
+   * 仅音频（原格式）：只规划音频 Representation。
+   *
+   * 清单没有独立音轨时直接报错，不会降级下载视频。
+   */
+  audioOnly?: boolean;
+
   /** 保留必填结构；video.total === 0 且 audio 存在表示纯音频任务 */
   video: DashTrackProgress;
 

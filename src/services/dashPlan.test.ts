@@ -157,3 +157,98 @@ describe("buildDashPlan", () => {
     ).toThrow(/没有可用分片/);
   });
 });
+
+describe("buildDashPlan 仅音频", () => {
+  const options = { audioOnly: true };
+
+  it("双轨清单只规划音频轨，跳过视频 Representation", () => {
+    const plan = buildDashPlan(manifest, null, null, options);
+
+    expect(plan.video).toBeUndefined();
+    expect(plan.audio?.representationId).toBe("a128");
+    expect(plan.audio?.segments).toHaveLength(3);
+    expect(plan.audio?.init?.uri).toBe(
+      "https://cdn.example.com/dash/a128/init.mp4"
+    );
+  });
+
+  it("尊重手动选择的音频 Representation", () => {
+    const dual = parseDashManifest(
+      AUDIO_MPD.replace(
+        "</AdaptationSet>",
+        '<Representation id="a256" bandwidth="256000"/></AdaptationSet>'
+      ),
+      MPD_URL
+    );
+
+    expect(
+      buildDashPlan(dual, "v1080", "a128", options).audio?.representationId
+    ).toBe("a128");
+    expect(buildDashPlan(dual, null, null, options).audio?.representationId)
+      .toBe("a256");
+  });
+
+  it("没有音频轨时明确报错，不降级下载视频", () => {
+    const videoOnly = parseDashManifest(
+      `<MPD mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" media="v-$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`,
+      MPD_URL
+    );
+
+    expect(() => buildDashPlan(videoOnly, "v0", null, options)).toThrow(
+      /没有音频轨/
+    );
+  });
+
+  it("音频轨不可用时沿用既有拒绝规则（缺初始化段 / 非 fMP4 / 已加密）", () => {
+    expect(() =>
+      buildDashPlan(
+        parseDashManifest(
+          AUDIO_MPD.replace(/initialization="[^"]*"/, ""),
+          MPD_URL
+        ),
+        null,
+        null,
+        options
+      )
+    ).toThrow(/缺少初始化段/);
+
+    expect(() =>
+      buildDashPlan(
+        parseDashManifest(
+          AUDIO_MPD.replace("audio/mp4", "audio/ogg"),
+          MPD_URL
+        ),
+        null,
+        null,
+        options
+      )
+    ).toThrow(/仅支持 fMP4/);
+
+    expect(() =>
+      buildDashPlan(
+        parseDashManifest(
+          AUDIO_MPD.replace(
+            '<Representation id="a128" bandwidth="128000"/>',
+            '<Representation id="a128" bandwidth="128000"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/></Representation>'
+          ),
+          MPD_URL
+        ),
+        null,
+        null,
+        options
+      )
+    ).toThrow(/已加密/);
+  });
+
+  it("缺省不加该选项时保持双轨计划", () => {
+    expect(buildDashPlan(manifest).video).toBeDefined();
+    expect(buildDashPlan(manifest, null, null, {}).video).toBeDefined();
+  });
+});
