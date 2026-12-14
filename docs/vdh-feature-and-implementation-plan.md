@@ -429,7 +429,8 @@ interface NamingRule {
 }
 ```
 
-- **解析顺序**：命中规则的 `hostname` → 规则来源；未命中 → 现有 `suggestedFilenameStem`（video title → page title（去站点后缀）→ URL）。清洗复用 [types/video.ts](../src/types/video.ts) 的 `cleanFilenameStem`（保留字、长度 180 字节、非法字符）。
+- **hostname 匹配口径（定稿）**：先用**播放页** URL 的 hostname（该标签页顶层页面）做精确/父域匹配，同轮取最长；命中即停。未命中再用**媒体资源** URL 的 hostname 匹配，规则同上；两者均未命中才回落 `suggestedFilenameStem`（video title → page title（去站点后缀）→ URL）。页面 URL 不可用（标签页已关闭、detached、非 `http(s)`）时直接走媒体域名一轮。**不跨轮比较长度**，避免 CDN 通用规则覆盖站点规则；`{site}` 取页面域名，不可用时取媒体域名。
+- **解析时点**：命名在**创建任务时解析一次**并写入任务记录，暂停/重启/重新导出不再重新匹配，保证产物名稳定。清洗复用 [types/video.ts](../src/types/video.ts) 的 `cleanFilenameStem`（保留字、长度 180 字节、非法字符）。
 - **下载前缀**：所有产物统一经一个函数生成 `folder/filename`（现在硬编码在 [background.ts](../src/background.ts) `VideoDownloader/${leaf}`），四引擎与分卷产物都改为读取设置。
 - **设置 UI**：设置面板新增「命名与保存位置」折叠块：规则列表（hostname + 来源 + 模板 + 目录）、添加/删除、当前页预览示例、恢复默认。
 - **涉及文件**：新增 `src/services/namingRules.ts`（纯函数 + 单测）、`src/App.tsx`（编辑器）、`src/background.ts`（前缀与规则读取）、`src/types/video.ts`（如需扩展）。
@@ -744,6 +745,17 @@ PoC 结论（通过/降级/需要哪些妥协）回填本文档 §8 并与测试
 | C-B `BulkItem.kind` | 增加 `"live"`，由 `BULK_DOWNLOAD` 路由到 `START_LIVE_RECORDING` 并占直播池；逐条返回 `LICENSE_REQUIRED`，同批其余条目照常入队；直播不得被静默降级为点播或整批拒绝 |
 
 影响：上游 §5.2、§5.5 与[阶段 1 实施任务书](./phase1-implementation-task-book.md) C-B、C-C、C-G、FE-2、FE-4、CORE-2、CORE-5 已同步。
+
+### D4 · 命名规则 hostname 匹配口径（2026-12-14 已定稿）
+
+| 项 | 结论 |
+| --- | --- |
+| 匹配对象 | 先播放页 URL 的 hostname（标签页顶层页面），未命中再回退媒体资源 URL 的 hostname；两轮均为精确/父域匹配、同轮取最长、命中即停，**不跨轮比长度** |
+| 不可用兜底 | 标签页已关闭 / detached / 非 `http(s)` → 跳过页面一轮，直接用媒体域名 |
+| 解析时点 | 创建任务时解析一次并写入任务记录；恢复、重新导出不重新匹配，产物名稳定 |
+| 配套字段 | `BulkItem.tabId?` 可选、缺省继承消息级 `tabId`，用于跨标签页批量时确定各条的页面 URL |
+
+影响：上游 §5.4 与[阶段 1 实施任务书](./phase1-implementation-task-book.md) C-B、C-D、CORE-3、CORE-4、FE-3 已同步。
 
 ### 决策变更流程
 

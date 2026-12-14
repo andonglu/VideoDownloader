@@ -58,6 +58,7 @@ interface BulkItem {
   url: string;
   kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
+  tabId?: number;                         // 归属标签页；缺省继承消息级 tabId（供 C-D 解析 pageHost）
   variantUri?: string | null;             // HLS / live（录制变体）
   videoRepresentationId?: string | null;  // DASH
   audioRepresentationId?: string | null;  // DASH
@@ -77,6 +78,7 @@ interface BulkItem {
 2. `kind: "live"` 路由到 `START_LIVE_RECORDING`，占**直播池**（上限 2），与 Direct/HLS/DASH 共用的点播池互不影响；不得为凑批量把直播静默降级为点播或直接拒绝整批。
 3. `audioOnly` 仅对 file/hls/dash/mse 生效；`kind: "live"` 时忽略该字段（不报错、不录制纯音频）。
 4. 混合批次按 `items` 顺序逐条派发；「顺序一致」只约束同一池内的准入顺序，两池之间不保证先后。
+5. `BulkItem.tabId?` 为**新增可选字段（向后兼容）**：跨标签页批量时逐条携带归属标签页，供 C-D 解析 `pageHost`；缺省继承消息级 `tabId`。旧调用方不带该字段时行为不变。
 
 ### C-C 设置键（`chrome.storage.local`）
 
@@ -92,14 +94,31 @@ interface BulkItem {
 
 ```ts
 interface NamingRule {
-  hostname: string;   // 精确或父域匹配（如 example.com 命中 a.example.com）
+  hostname: string;   // 播放页或媒体域名，精确或父域匹配（如 example.com 命中 a.example.com）
   source: "video-title" | "page-title" | "url" | "template";
   template?: string;  // 支持 {title} {pageTitle} {site} {date} {quality} {index}
   folder?: string;    // 覆盖 downloadFolder
 }
 ```
 
-解析顺序：最长 `hostname` 匹配 → 规则 `source`；未命中 → 现有 `suggestedFilenameStem`。结果一律经 `cleanFilenameStem` 清洗；空结果回落 `"video"`；`folder` 非法或为空时回落 `downloadFolder`。
+**hostname 匹配口径（定稿）**
+
+| 步骤 | 规则 |
+| --- | --- |
+| 1 | 取两个候选：`pageHost` = 该任务**所属标签页顶层页面 URL** 的 hostname（`tabMedia` 中 `frameId = 0` 的 `pageUrl`）；`mediaHost` = 媒体资源 URL 的 hostname |
+| 2 | 第一轮只用 `pageHost` 匹配（精确或父域），命中多条取最长 `hostname` 后**停止**，不再看媒体域名 |
+| 3 | 第一轮未命中，第二轮才用 `mediaHost` 匹配，规则同上 |
+| 4 | 两轮均未命中 → 走默认命名 `suggestedFilenameStem`；`folder` 随命中规则解析 |
+| 5 | `pageHost` 不可用（detached / 标签页已关闭 / 非 `http(s)`）→ 跳过第一轮，直接第二轮 |
+
+补充约束：
+
+- **不跨轮比较长度**：页面域名规则永远优先于 CDN 域名规则，避免 `googlevideo.com` 这类通用 CDN 规则覆盖 `youtube.com` 的站点规则；同一轮内才取最长匹配。
+- 示例：播放页 `youtube.com` + 媒体 `rr1---sn-xx.googlevideo.com` → 命中 `youtube.com`；若只配了 `googlevideo.com` 且无页面规则，则第二轮命中。
+- 模板变量 `{site}` 取 `pageHost`，不可用时取 `mediaHost`。
+- 批量下载按每条 item 的归属标签页解析页面 URL；`BulkItem.tabId?` 缺省继承消息级 `tabId`（见 C-B）。
+
+结果一律经 `cleanFilenameStem` 清洗；空结果回落 `"video"`；`folder` 非法或为空时回落 `downloadFolder`。
 
 ### C-E 仅音频
 
@@ -184,15 +203,16 @@ M4 收尾
 
 #### FE-3 命名与目录设置
 
-- **目标**：设置面板新增「命名与保存位置」折叠块：规则列表（hostname / 来源 / 模板 / 目录）、新增与删除、当前页示例预览、下载目录输入、恢复默认。
+- **目标**：设置面板新增「命名与保存位置」折叠块：规则列表（hostname / 来源 / 模板 / 目录）、新增与删除、当前页示例预览、下载目录输入、恢复默认。规则说明需写明「**按播放页域名匹配，媒体在 CDN 域名时同样生效；页面域名未命中才回退媒体域名**」。
 - **涉及**：`src/App.tsx`、`src/index.css`、`src/services/uiI18n*.ts`（新增文案）。
 - **接口**：C-C、C-D。
 - **依赖**：CORE-3、CORE-4。
 - **规模**：M。
 - **验收**：
-  - 规则按 hostname 精确/父域匹配生效，同级冲突取最长匹配。
-  - 模板产生空结果或非法字符时，预览显示回落后的文件名。
-  - 目录仅接受相对路径；输入非法值时就地提示且不写入存储。
+  - 规则按 C-D 两轮口径生效：播放页域名优先、命中即停；同轮取最长匹配；页面 URL 不可用时回退媒体域名。
+  - 在 `youtube.com` 播放页添加规则（媒体在 `googlevideo.com`）后，预览示例即命中该规则；只添加 CDN 域名时，预览提示其为「回退规则」。
+  - 编辑器提供「使用当前页面域名」快捷填入，并展示该页面已检测媒体的媒体域名供对照。
+  - 模板产生空结果或非法字符时，预览显示回落后的文件名；目录仅接受相对路径，非法值就地提示且不写入存储。
 
 #### FE-4 并发设置项
 
@@ -256,24 +276,29 @@ M4 收尾
 
 #### CORE-3 命名规则解析服务
 
-- **目标**：新增纯函数模块，完成 hostname 匹配、来源解析、模板替换、清洗与回落。
+- **目标**：新增纯函数模块，完成 hostname 匹配（页面域名优先、媒体域名回退）、来源解析、模板替换、清洗与回落。
 - **涉及**：新增 `src/services/namingRules.ts` + 单测；复用 `src/types/video.ts` 的 `cleanFilenameStem`、`stripPageTitleSuffix`。
 - **接口**：C-D、C-F。
 - **依赖**：无。
 - **规模**：M。
 - **验收**：
-  - 精确与父域匹配、最长匹配、非法规则（空 hostname、未知 source）被忽略。
+  - 函数入参为 `{ rules, pageUrl?, mediaUrl, meta }`；内部按 C-D 两轮匹配：`pageHost` 优先、命中即停，未命中再用 `mediaHost`。
+  - 播放页 `youtube.com` + 媒体 `rr1---sn-xx.googlevideo.com`，仅配 `youtube.com` 规则 → 命中；仅配 `googlevideo.com` 规则 → 第二轮命中；两者都配 → 命中 `youtube.com`（不跨轮比长度）。
+  - 精确与父域匹配、同轮最长匹配、非法规则（空 hostname、未知 source）被忽略。
+  - `pageUrl` 缺失、为空或非 `http(s)` → 只走媒体域名一轮，不抛错。
   - 模板变量缺失时按空串处理且最终回落默认名；输出长度仍受 180 字节限制。
 
 #### CORE-4 统一下载路径与目录
 
-- **目标**：替换硬编码前缀，四引擎与直播分卷统一走 `buildDownloadPath`。
-- **涉及**：`src/background.ts`（原生下载调用点）、`src/offscreen.ts`（导出文件名生成）、新增 `src/services/downloadPath.ts` + 单测。
-- **接口**：C-C、C-F。
-- **依赖**：CORE-3（目录解析可先独立，路径函数无强依赖）。
+- **目标**：替换硬编码前缀，四引擎与直播分卷统一走 `buildDownloadPath`；并在**创建任务时**解析命名所需的 `pageHost`（页面 URL 优先、媒体域名回退），把最终 `folder + stem` 固定写入任务记录。
+- **涉及**：`src/background.ts`（原生下载调用点、从 `tabMedia` 取该标签页 `frameId = 0` 的 `pageUrl`、调用 CORE-3 解析）、`src/offscreen.ts`（仅按已存 `stem/folder` 生成主文件与分卷名，不重新匹配规则）、新增 `src/services/downloadPath.ts` + 单测。
+- **接口**：C-C、C-D、C-F。
+- **依赖**：CORE-3；页面 URL 来源依赖 `tabMedia`（CORE-1 只读复用）。
 - **规模**：M。
 - **验收**：
   - 直链、HLS、DASH、直播、独立音轨、分卷产物的 `filename` 均带配置目录。
+  - 命名**只解析一次**：同一任务在暂停/重启/重新导出后产物名不变，不因规则改动或页面状态变化重新匹配；旧任务缺少记录时回落默认命名。
+  - 页面域名优先命中：播放页 `youtube.com` + CDN 媒体 → 使用 `youtube.com` 规则；标签页已关闭/detached/pageUrl 非 `http(s)` → 回退媒体域名，不报错。
   - 目录含非法字符或为空时回落 `VideoDownloader`；不产生空文件名或绝对路径。
   - 既有 `exportReconcile` 对账仍能按文件名匹配（含 Chrome ` (1)` 后缀）。
 
