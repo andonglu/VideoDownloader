@@ -26,18 +26,19 @@ export const TIER_VOD_CONCURRENCY: Record<LicenseTier, number> = {
   premium: 3,
 };
 
-/** 用户未设置 `vodConcurrency` 时的期望并发（C-C 缺省 2）。 */
-export const DEFAULT_VOD_CONCURRENCY = 2;
-
+/** 用户未设置 `vodConcurrency` 时随档位上限（C-C 缺省 undefined）。 */
 export const VOD_CONCURRENCY_STORAGE_KEY = "vodConcurrency";
 
-/** 读取用户期望并发并夹紧到 `[1, 档位上限]`；非法值按缺省 2 处理。 */
+/**
+ * 有效点播并发：未设置时等于档位上限；显式设置只夹紧到 `[1, 档位上限]`，
+ * 不回写存储（恢复默认由 UI 删除该键完成）。
+ */
 export function clampVodConcurrency(value: unknown, tier: LicenseTier): number {
   const cap = TIER_VOD_CONCURRENCY[tier] ?? TIER_VOD_CONCURRENCY.free;
   const desired =
     typeof value === "number" && Number.isFinite(value)
       ? Math.floor(value)
-      : DEFAULT_VOD_CONCURRENCY;
+      : cap;
   return Math.min(Math.max(desired, 1), cap);
 }
 

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  DEFAULT_VOD_CONCURRENCY,
   LICENSE_OFFLINE_GRACE_MS,
   TIER_VOD_CONCURRENCY,
   clampVodConcurrency,
@@ -161,16 +160,15 @@ describe("clampVodConcurrency", () => {
     expect(clampVodConcurrency(0, "premium")).toBe(1);
     expect(clampVodConcurrency(-5, "member")).toBe(1);
     expect(clampVodConcurrency(1, "premium")).toBe(1);
+    expect(clampVodConcurrency(2.9, "premium")).toBe(2);
   });
 
-  it("缺省 / 非法值按 C-C 的 2，再夹紧到档位上限", () => {
-    expect(DEFAULT_VOD_CONCURRENCY).toBe(2);
+  it("未设置随档位上限（免费 1 / 会员 2 / 高级 3），非法值同样回落上限", () => {
     expect(clampVodConcurrency(undefined, "free")).toBe(1);
     expect(clampVodConcurrency(undefined, "member")).toBe(2);
-    expect(clampVodConcurrency(undefined, "premium")).toBe(2);
+    expect(clampVodConcurrency(undefined, "premium")).toBe(3);
     expect(clampVodConcurrency(Number.NaN, "member")).toBe(2);
-    expect(clampVodConcurrency("3", "premium")).toBe(2);
-    expect(clampVodConcurrency(2.9, "premium")).toBe(2);
+    expect(clampVodConcurrency("3", "premium")).toBe(3);
   });
 });
 

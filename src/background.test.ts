@@ -2174,7 +2174,7 @@ describe("V0.6.0 会员许可证", () => {
       tier: "premium",
       expiresAt: null,
     });
-    expect(getDefaultTaskQueue().cap("vod")).toBe(2);
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
     expect(env.sendMessage.mock.calls.some(([message]) =>
       (message as { type?: string })?.type === "LICENSE_STATE_CHANGED"
     )).toBe(true);
@@ -2213,7 +2213,7 @@ describe("V0.6.0 会员许可证", () => {
 
   it("登出：清除持久化并把并发降回 free", async () => {
     await seedLicenseTier("premium");
-    expect(getDefaultTaskQueue().cap("vod")).toBe(2);
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
     const response = (await send({ type: "DEACTIVATE_LICENSE" })) as LicenseResponse;
     expect(response).toMatchObject({ ok: true, tier: "free", state: null });
     expect(storedLicense()).toBeUndefined();
@@ -2558,6 +2558,7 @@ describe("CORE-2 批量下载编排", () => {
       ok: boolean;
       taskId?: string;
       error?: string;
+      code?: string;
     }>;
   }
 
@@ -2641,7 +2642,7 @@ describe("CORE-2 批量下载编排", () => {
       items: [
         { url: "not-a-url", kind: "hls", filenameStem: "bad" },
         { url: `${BASE}/bulk-ok.m3u8`, kind: "hls", filenameStem: "ok" },
-        { url: `${BASE}/bulk-live.m3u8`, kind: "live", filenameStem: "live" },
+        { url: `${BASE}/bulk-bogus.m3u8`, kind: "bogus", filenameStem: "bogus" },
       ],
     })) as BulkShape;
 
@@ -2668,6 +2669,105 @@ describe("CORE-2 批量下载编排", () => {
     })) as BulkShape;
     expect(response).toMatchObject({ ok: false });
   });
+
+  it("非会员的直播条目返回 LICENSE_REQUIRED，同批其他条目照常入队", async () => {
+    const calls = mockQueueOffscreen();
+
+    const response = (await send({
+      type: "BULK_DOWNLOAD",
+      tabId: 54,
+      items: [
+        { url: `${BASE}/bulk-live-gate.m3u8`, kind: "live", filenameStem: "live" },
+        { url: `${BASE}/bulk-vod-next.m3u8`, kind: "hls", filenameStem: "vod" },
+      ],
+    })) as BulkShape;
+
+    expect(response.results[0]).toMatchObject({
+      ok: false,
+      code: "LICENSE_REQUIRED",
+    });
+    expect(response.results[0].error).toContain("会员");
+    expect(response.results[1]).toMatchObject({ ok: true });
+
+    expect(
+      calls.some(
+        (call) =>
+          call.type === "OFFSCREEN_START_LIVE" &&
+          call.sourceUrl === `${BASE}/bulk-live-gate.m3u8`
+      )
+    ).toBe(false);
+    expect(getDefaultTaskQueue().size("live").running).toBe(0);
+    expect(await getDownloadTasks(54)).toHaveLength(1);
+  });
+
+  it("直播条目占直播池（上限 2）、不占点播槽，audioOnly 被忽略", async () => {
+    const calls = mockQueueOffscreen();
+    await seedLicenseTier("member");
+
+    const response = (await send({
+      type: "BULK_DOWNLOAD",
+      tabId: 55,
+      items: [
+        { url: `${BASE}/bulk-live-a.m3u8`, kind: "live", filenameStem: "la", audioOnly: true },
+        { url: `${BASE}/bulk-live-b.m3u8`, kind: "live", filenameStem: "lb" },
+        { url: `${BASE}/bulk-live-c.m3u8`, kind: "live", filenameStem: "lc" },
+        { url: `${BASE}/bulk-vod-a.m3u8`, kind: "hls", filenameStem: "va" },
+      ],
+    })) as BulkShape;
+
+    expect(response.results.every((result) => result.ok)).toBe(true);
+    const liveIds = response.results.slice(0, 3).map((result) => result.taskId!);
+
+    const queue = getDefaultTaskQueue();
+    expect(queue.size("live")).toEqual({ running: 2, waiting: 1, cap: 2 });
+    expect(queue.size("vod")).toEqual({ running: 1, waiting: 0, cap: 2 });
+    expect(queue.isWaiting(liveIds[2])).toBe(true);
+
+    expect(
+      calls
+        .filter((call) => call.type === "OFFSCREEN_START_LIVE")
+        .map((call) => call.sourceUrl)
+    ).toEqual([`${BASE}/bulk-live-a.m3u8`, `${BASE}/bulk-live-b.m3u8`]);
+
+    const liveStart = env.sendMessage.mock.calls
+      .map(([message]) => message as Record<string, unknown>)
+      .find((message) => message?.type === "OFFSCREEN_START_LIVE");
+    expect(liveStart).toBeTruthy();
+    expect(liveStart).not.toHaveProperty("audioOnly");
+  });
+
+  it("重复提交直播条目复用已有活动任务", async () => {
+    const calls = mockQueueOffscreen();
+    await seedLicenseTier("member");
+    const item = {
+      url: `${BASE}/bulk-live-dup.m3u8`,
+      kind: "live",
+      filenameStem: "ld",
+    };
+
+    const first = (await send({
+      type: "BULK_DOWNLOAD",
+      tabId: 56,
+      items: [item],
+    })) as BulkShape;
+    const second = (await send({
+      type: "BULK_DOWNLOAD",
+      tabId: 56,
+      items: [item],
+    })) as BulkShape;
+
+    expect(second.results[0]).toMatchObject({
+      ok: true,
+      taskId: first.results[0].taskId,
+    });
+    expect(
+      calls.filter(
+        (call) =>
+          call.type === "OFFSCREEN_START_LIVE" &&
+          call.sourceUrl === item.url
+      )
+    ).toHaveLength(1);
+  });
 });
 
 describe("CORE-5 并发设置生效", () => {
@@ -2675,7 +2775,11 @@ describe("CORE-5 并发设置生效", () => {
     const changes = {
       [VOD_CONCURRENCY_STORAGE_KEY]: { newValue: value },
     } as Record<string, chrome.storage.StorageChange>;
-    env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY] = value;
+    if (value === undefined) {
+      delete env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY];
+    } else {
+      env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY] = value;
+    }
     for (const listenerFn of env.storageChanged) listenerFn(changes, "local");
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
@@ -2685,23 +2789,32 @@ describe("CORE-5 并发设置生效", () => {
     await resetLicenseStateForTests();
   });
 
-  it("免费 / 会员 / 高级分别夹紧到 1 / 2 / 3，直播池保持 2", async () => {
+  it("未设置随档位上限，显式设置只夹紧，删除键恢复默认，直播池保持 2", async () => {
+    delete env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY];
     await resetLicenseStateForTests();
     await send({ type: "GET_LICENSE_STATE" });
-    await changeVodConcurrency(3);
     expect(getDefaultTaskQueue().cap("vod")).toBe(1);
 
+    delete env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY];
     await seedLicenseTier("member");
-    await changeVodConcurrency(3);
     expect(getDefaultTaskQueue().cap("vod")).toBe(2);
 
+    delete env.chromeMock.storage.local._data[VOD_CONCURRENCY_STORAGE_KEY];
     await seedLicenseTier("premium");
-    await changeVodConcurrency(3);
     expect(getDefaultTaskQueue().cap("vod")).toBe(3);
     expect(getDefaultTaskQueue().cap("live")).toBe(2);
 
     await changeVodConcurrency(1);
     expect(getDefaultTaskQueue().cap("vod")).toBe(1);
+    await changeVodConcurrency(9);
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
+
+    // 恢复默认 = 删除该键，回到随档位上限。
+    await changeVodConcurrency(undefined);
+    expect(getDefaultTaskQueue().cap("vod")).toBe(3);
+    expect(env.chromeMock.storage.local._data).not.toHaveProperty(
+      VOD_CONCURRENCY_STORAGE_KEY
+    );
   });
 
   it("调整不打断在途任务，也不改变等待顺序", async () => {

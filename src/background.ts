@@ -3917,6 +3917,10 @@ const BULK_ACTIVE_STATUSES: ReadonlySet<string> = new Set([
   "queued",
   "downloading",
   "paused",
+  // 直播录制状态
+  "starting",
+  "observing",
+  "recording",
 ]);
 
 function isBulkKind(value: unknown): value is BulkDownloadItem["kind"] {
@@ -3925,7 +3929,8 @@ function isBulkKind(value: unknown): value is BulkDownloadItem["kind"] {
     value === "hls" ||
     value === "dash" ||
     value === "mse" ||
-    value === "unknown"
+    value === "unknown" ||
+    value === "live"
   );
 }
 
@@ -3940,6 +3945,13 @@ function activeBulkTaskId(
 
   if (kind === "hls") {
     for (const task of downloadTasks.values()) {
+      if (matches(task.sourceUrl, task.status)) return task.id;
+    }
+    return undefined;
+  }
+
+  if (kind === "live") {
+    for (const task of liveTasks.values()) {
       if (matches(task.sourceUrl, task.status)) return task.id;
     }
     return undefined;
@@ -3961,8 +3973,9 @@ function activeBulkTaskId(
 }
 
 /**
- * 顺序编排一批下载：每条独立创建、独立回执；许可证门控与准入仍走
- * 各引擎既有入口 / TaskQueue。同批重复项与已有活动任务返回同一 taskId。
+ * 顺序编排一批下载：每条独立创建、独立回执，单条失败不回滚整批。
+ * `live` 走直播池与会员门控，其余走点播池；同批重复项与已有活动任务
+ * 返回同一 taskId。
  */
 async function bulkDownload(
   tabId: number,
@@ -3991,6 +4004,20 @@ async function bulkDownload(
     if (!isBulkKind(kind)) {
       results.push({ url, ok: false, error: "不支持的下载类型" });
       continue;
+    }
+
+    // 直播录制需要会员：单条门控失败只回执该条，不中断整批（C-B）。
+    if (kind === "live") {
+      const gate = await licenseGate("member");
+      if (gate) {
+        results.push({
+          url,
+          ok: false,
+          error: gate.error,
+          code: "LICENSE_REQUIRED",
+        });
+        continue;
+      }
     }
 
     const key = `${kind}:${url}`;
@@ -4031,6 +4058,15 @@ async function bulkDownload(
           resolveFilenameStem(tabId, url, item.filenameStem)
         );
         taskId = task.taskId;
+      } else if (kind === "live") {
+        const task = await startLiveRecording(
+          tabId,
+          url,
+          item.variantUri ? String(item.variantUri) : null,
+          0,
+          resolveFilenameStem(tabId, url, item.filenameStem)
+        );
+        taskId = task.id;
       } else if (kind === "mse") {
         const sizeBytes = detected?.sizeBytes;
         if (!Number.isSafeInteger(sizeBytes) || (sizeBytes ?? 0) <= 0) {

@@ -130,14 +130,14 @@ export interface GetAllUnifiedTasksResponse {
 /** 批量下载条目（阶段 1 C-B）。 */
 export interface BulkDownloadItem {
   url: string;
-  kind: "file" | "hls" | "dash" | "mse" | "unknown";
+  kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
-  /** HLS 选中 Variant */
+  /** HLS / live（录制变体） */
   variantUri?: string | null;
   /** DASH 视频 / 音频 Representation */
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
-  /** 仅音频（原格式）；阶段 1 后续批次透传，本批不做轨选择。 */
+  /** 仅音频（原格式）；阶段 1 后续批次透传，本批不做轨选择。kind 为 live 时忽略。 */
   audioOnly?: boolean;
 }
 
@@ -149,7 +149,7 @@ export interface BulkDownloadMessage {
 
 export type BulkDownloadResult =
   | { url: string; ok: true; taskId: string }
-  | { url: string; ok: false; error: string };
+  | { url: string; ok: false; error: string; code?: "LICENSE_REQUIRED" };
 
 export interface BulkDownloadResponse {
   ok: true;
