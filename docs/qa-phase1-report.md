@@ -4,7 +4,7 @@
 - 基座：仓库干净克隆 `c1adc4b`（`main` 与工作分支同一提交），应用
   `/trae/shared/agv2_6ab8c7aeadae10251b803e34927bd91b1321632d/phase1-patches/phase1-final-cumulative.patch`
   后 `git add -A` 暂存，**未 commit、未 push**。
-- 环境：Linux；Node.js `v22.23.4`（团队基线写 Node 24，本轮使用现有 22，结论未发现版本相关差异）；
+- 环境：Linux；首轮 Node.js `v22.23.4`；发布门禁复跑使用团队基线 Node.js `v24.14.0` / npm `11.9.0`（同 README 记录的 24.14.0 / 11.9.0）；
   FFmpeg/FFprobe `7.1.5`；Chrome `157.0.8103.38`；Microsoft Edge `159.0.4402.55`。
 - 约束：未改 `manifest.json` 权限清单；未改既有 `e2e/` 断言/夹具；未引入转码；未绕 DRM。
 
@@ -16,10 +16,10 @@
 | QA-2 跨标签页与批量 E2E | **通过** | Chrome 与 Edge 各 8/8，共 16/16 |
 | QA-3 命名/目录/并发回归 | **失败** | 11 项中 10 项通过；直播录制未沿用命名规则模板（真实缺陷） |
 | QA-4 仅音频 E2E | **通过** | Chrome 29/29，覆盖 HLS TS、HLS fMP4、DASH、MSE 与 Worker 重启续传 |
-| QA-5 红线与权限回归 | **通过（无退化）／发布门禁阻塞** | `verify` 全绿、manifest 权限/版本一致、既有 E2E 与基线逐项同结果；但基线本身存在红灯，且 v025c 的 `podcast.audio.m4a` 断言未通过 |
-| QA-6 文档、文案与发布门禁 | **失败** | README/CHANGELOG 仍为 0.5.0，缺少 0.6.0 与阶段 1 功能说明；文案口径与 `.mp3` 检查通过 |
+| QA-5 红线与权限回归 | **通过（无退化）／发布门禁阻塞** | Node 24 复跑 `verify` 全绿、manifest 权限/版本一致；既有 E2E 与基线逐项同结果，但 3 个既有脚本的断言/夹具已过期，需最小修复后才能作为门禁 |
+| QA-6 文档、文案与发布门禁 | **失败（草稿已备）** | README/CHANGELOG 仍为 0.5.0；阶段 1 发布说明草稿已生成，待版本定稿后写入 |
 
-阶段 1 当前**不能判定为可发布**：需修复 QA-3 的直播命名缺陷、更新 QA-6 文档，并就 QA-5 的既有 E2E 基线红灯做出决策。
+阶段 1 当前**不能判定为可发布**：必须修复 QA-3 的直播命名缺陷；QA-6 文档需按草稿定稿；QA-5 的 3 个既有 E2E 脚本属于测试资产/夹具过期（已给出并验证最小修复方案），修复并复跑通过后才能作为发布门禁。
 
 ## QA-1 设置层单测
 
@@ -181,7 +181,7 @@ optional_permissions: webRequest
 ```
 
 - `manifest.json` 与 HEAD 字节一致：SHA-256 `be833d0ed9ecbf6a8354955c3e7573a36e9922f4591b4ec8b42bb610c88f8969`。
-- `git status --short -- e2e/` 仅显示 3 个新增脚本（`?? e2e/v070-*.mjs`），既有断言/夹具无改动。
+- 既有 `e2e/` 文件与基线 `c1adc4b` 对比无修改；本轮只新增 `e2e/v070-*.mjs`，未改既有断言/夹具。
 
 ### 既有 E2E 抽检对比（基线 vs 最终基座）
 
@@ -193,17 +193,50 @@ optional_permissions: webRequest
 | `v033-direct.mjs`（直链命名） | 0/1 | 0/1 | 无退化 |
 | `v034-worker-restart.mjs`（重启） | 3/4 | 3/4 | 无退化 |
 
-三项失败原因在基线完全相同：
+### Node 24 复跑记录（团队基线）
 
-- `v025c`：C0/C1 依赖中文 UI 文案（本机 UI 为英文）；C2 实际导出 `VideoDownloader/HLS 网络检测测试.ts` / `.audio.m4a`，脚本仍断言 `podcast.ts` / `podcast.audio.m4a`。**基线即失败**。
-- `v033-direct`：等待“文件名（不含扩展名）”输入框，但该输入框默认折叠，需先点铅笔。**基线即失败**。
-- `v034-worker-restart`：`dash partial IDB: timeout`。**基线即失败**。
+按 README 记录的团队环境使用 Node.js `24.14.0` / npm `11.9.0` 重新构建并复跑；基线为 HEAD 父提交 `c1adc4b` 的独立 worktree，最终基座为当前工作区。结果与 Node 22 完全一致：
+
+| 脚本 | 基线 `c1adc4b` | 最终基座 | 判定 |
+| --- | --- | --- | --- |
+| `v025c.mjs`（独立音轨） | 1/4 | 1/4 | 无退化 |
+| `v033-direct.mjs`（直链命名） | 0/1 | 0/1 | 无退化 |
+| `v034-worker-restart.mjs`（重启） | 3/4 | 3/4 | 无退化 |
+| `npm run verify` | — | 63 文件 / 1176 通过 / 16 跳过 / 0 失败 | 通过 |
+
+结论：失败与 Node 版本无关，均为既有测试断言/夹具与当前 UI、档位行为不一致。
+
+#### B-1 `v025c`：1/4，可修复，非阶段 1 引入
+
+- **C0/C1**：`waitForCard` / `waitForState` 等待中文文案（“主播放列表”“分片下载完成（2/2，2.0 KB）”“独立音轨 zh（3/3，467 B）”等），但本机运行时 UI 为英文，卡片实际文本是 `Master playlist` / `Segments downloaded (2/2, 2.0 KB)` / `Separate audio zh (3/3, 467 B)`，因此等待超时。后台状态本身均为 `completed`。
+- **C2**：除上述中文文案外，脚本断言导出名 `VideoDownloader/podcast.ts` / `podcast.audio.m4a`；当前产品按页面标题命名为 `VideoDownloader/HLS 网络检测测试.ts` / `.audio.m4a`，与实际 `data-export-filename` 不一致。
+- **C3 通过**：视频 TS 2048 B、音轨 fMP4 467 B 与源分片按序拼接逐字节一致，说明下载/合并/导出功能正常。
+- **关联性**：基线同为 1/4，失败项完全相同，**与阶段 1 无关**。
+- **最小修复**：去掉对中文文案的依赖，改为等待 `data-task-status` / `data-audio-status` / `data-export-status` / `data-*-export-filename` 属性；将 `podcast` 期望改为页面标题 `HLS 网络检测测试`，或把夹具页 `document.title` 固定为 `podcast`。仅改测试断言/夹具，不改产品。
+- **修复验证**：临时副本移除中文文本条件并更新文件名期望后为 **4/4**（[诊断日志](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v025c-minimal-fix-diagnostic.log)）。
+
+#### B-2 `v033-direct`：0/1，可修复，非阶段 1 引入
+
+- 失败点：`v033-direct.mjs:143` 等待 `getByRole("textbox", { name: "文件名（不含扩展名）" })` 可见。
+- 原因一：文件名输入框默认 `hidden={!editingFilename}`，需先点击铅笔按钮 `.video-edit-filename`（[VideoCard.tsx#L2220-L2245](file:///workspace/VideoDownloader-yxnpdsa0/src/components/VideoCard.tsx#L2220-L2245)）。
+- 原因二：脚本还依赖中文可访问名（“下载”“在文件夹中显示”“无法定位文件”），本机 UI 为英文，角色定位同样匹配不到。
+- **关联性**：基线同为 0/1，且折叠输入框是既有 UI 行为，**与阶段 1 无关**。
+- **最小修复**：在文件名断言前点击 `.video-edit-filename`，用 `.video-filename-input`、`.download-btn`、`[data-save-*]` / `.direct-download-delete` 等稳定选择器替代中文角色名；或统一在测试启动时固定 `uiLang=zh`。
+- **修复验证**：临时副本使用类选择器并点击铅笔后通过 N1/N2/D0/D1/D2 共 5 项，剩余 D2a/D3a 仅因中文“在文件夹中显示/无法定位文件”角色名失败（[诊断日志](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v033-minimal-fix-diagnostic.log)），说明可由测试选择器修复。
+
+#### B-3 `v034-worker-restart`：3/4，可修复，非阶段 1 引入
+
+- 失败点：`dash partial IDB: timeout`。任务记录显示 HLS `downloading`，DASH 一直是 `queued`、`total=0`，因此 IndexedDB 中没有 DASH 分片。
+- 根因：free 档点播并发上限为 1（`TIER_VOD_CONCURRENCY.free = 1`），HLS 占用唯一槽位；脚本仍假设有 2 个点播槽，DASH 无法被派发。
+- **关联性**：基线同为 3/4，free 档上限在基线已为 1，**与阶段 1 无关**。
+- **最小修复**：在启动任务前把夹具切到 member 档（上限 2）并让后台重新加载许可证状态；不要用 premium（上限 3，第三个任务会被立即派发，W2 断言反而失败）。或者把脚本改成单槽场景，先完成 HLS 再启动 DASH，但这会改变 W2 的并发语义。
+- **修复验证**：临时副本写入 member `licenseState` 并重启 Worker 后为 **15/15**（[诊断日志](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v034-member-diagnostic.log)）。
 
 ### 红线结论
 
-- “既有 E2E 不退化”：**通过**（逐项与基线同结果）。
-- “`v025c.mjs` 的 `podcast.audio.m4a` 断言原样通过”：**未达成**。该断言在基线构建下也不通过，实际文件名来自页面标题，不是 `podcast`；最终基座与基线一致，因此不是阶段 1 引入的回归。
-- 因而发布门禁**阻塞**：需要产品/核心工程确认是修正脚本期望、固定测试语言/命名夹具，还是接受这 3 个基线红灯；本 QA 未擅自修改既有断言。
+- “既有 E2E 不退化”：**通过**（3 个脚本逐项与基线同结果，Node 22 与 Node 24 均一致）。
+- “`v025c.mjs` 的 `podcast.audio.m4a` 断言原样通过”：**未达成**，但根因是期望值过期（实际使用页面标题），不是产物错误；C3 字节一致性通过。属**必须修（测试资产）**，可按 B-1 方案修复。
+- 发布门禁：B-1/B-2/B-3 均**可修复且非阶段 1 引入**，但在修复并全绿前不能作为“既有 E2E 全绿”的发布证据。本 QA 未擅自修改既有断言。
 
 证据：
 
@@ -211,6 +244,7 @@ optional_permissions: webRequest
 - [v025c 最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v025c-final.log) / [v025c 基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v025c-baseline.log)
 - [v033 最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v033-final.log) / [v033 基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v033-baseline.log)
 - [v034 最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v034-final.log) / [v034 基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v034-baseline.log)
+- Node 24：`verify` [日志](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-verify-node24.log)；`v025c` [基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v025c-node24-baseline.log) / [最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v025c-node24-final.log)；`v033` [基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v033-node24-baseline.log) / [最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v033-node24-final.log)；`v034` [基线](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v034-node24-baseline.log) / [最终](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1/qa5-v034-node24-final.log)
 
 ## QA-6 文档、文案与发布门禁
 
@@ -220,23 +254,35 @@ optional_permissions: webRequest
 | --- | --- | --- |
 | README 与当前版本对齐 | **失败** | [README.md#L7](file:///workspace/VideoDownloader-yxnpdsa0/README.md#L7) 写“当前源码与构建版本为 `0.5.0`”，实际 0.6.0 |
 | CHANGELOG 与当前版本对齐 | **失败** | [CHANGELOG.md](file:///workspace/VideoDownloader-yxnpdsa0/CHANGELOG.md) 顶部仍为 `[0.5.0] - 2026-12-09`，无 0.6.0 与阶段 1 功能条目 |
-| 阶段 1 功能说明 | **失败** | README/CHANGELOG 未记录命名规则、批量/跨标签页、仅音频（原格式）等 0.6.0 能力 |
+| 阶段 1 功能说明 | **失败（草稿已备）** | README/CHANGELOG 未记录命名规则、批量/跨标签页、仅音频（原格式）等能力；草稿见 [phase1-release-notes-draft.md](file:///workspace/VideoDownloader-yxnpdsa0/docs/phase1-release-notes-draft.md)，版本号用 `<VERSION>` 占位 |
 | “仅音频（原格式）”口径 | 通过 | 中文 UI 统一 `仅音频（原格式）`，英文 `Audio only (original format)`；导出后缀为 `.m4a` 或 `.audio.ts` |
-| 无 `.mp3` 承诺 | 通过 | `README.md`/`CHANGELOG.md`/`docs/`/`src/`/`public/` 检索 `.mp3` 为 0 处 |
+| 无 MP3 后缀承诺 | 通过 | `README.md`/`CHANGELOG.md`/`docs/`/`src/`/`public/` 检索 MP3 后缀为 0 处；草稿只写“不承诺 MP3 输出” |
 | 商店上架材料/隐私政策 | **缺失** | 工作区未发现 Chrome/Edge/Firefox 商店文案、权限说明或隐私政策文件 |
 
-因此 QA-6 发布门禁不通过：文档未随 0.6.0 更新，且商店材料尚未准备。本次未修改 README/CHANGELOG，保持 QA 只读边界。
+因此 QA-6 发布门禁仍不通过：README/CHANGELOG 未随版本更新，商店材料未准备。发布说明草稿已完成，待产品定稿版本号后写入；本次未修改 README/CHANGELOG，保持 QA 只读边界。
 
 ## 失败与阻塞清单
 
-| 编号 | 级别 | 问题 | 影响 | 建议责任方 |
+| 编号 | 级别 | 问题 | 影响 | 结论 / 建议责任方 |
 | --- | --- | --- | --- | --- |
-| D-1 | 功能缺陷 | 直播录制未沿用命名规则模板（实际 `QA Live Stream-vN.ts`，期望 `Rule-vN.ts`） | QA-3 失败；直播文件名与设置不一致 | 核心工程：UI `START_LIVE_RECORDING` 传 `filenameStemIsSuggested=true` 或等价语义 |
-| D-2 | 文档门禁 | README/CHANGELOG 仍为 0.5.0，缺 0.6.0 与阶段 1 说明 | QA-6 失败；商店审核材料不完整 | 产品/文档：更新版本、功能清单、权限说明、隐私政策与商店文案 |
-| B-1 | 基线红灯 | `v025c` 1/4（含 `podcast.audio.m4a` 断言不通过） | 发布门禁无法以“既有 E2E 全绿”结项；非阶段 1 引入 | 产品/核心工程：确认修正脚本或固定夹具/语言 |
-| B-2 | 基线红灯 | `v033-direct` 0/1（文件名输入框默认折叠） | 同上 | 产品/核心工程：确认更新脚本交互或恢复默认展开 |
-| B-3 | 基线红灯 | `v034-worker-restart` 3/4（dash partial IDB 超时） | 同上 | 核心工程：确认时序/环境差异 |
-| B-4 | 环境差异 | 测试使用 Node 22.23.4，团队基线为 Node 24 | 本轮未观察到差异，但严格门禁需在 Node 24 复跑 | QA：发布前在 Node 24 复跑 |
+| D-1 | 功能缺陷 | 直播录制未沿用命名规则模板（实际 `QA Live Stream-vN.ts`，期望 `Rule-vN.ts`） | QA-3 失败；直播文件名与设置不一致 | **必须修**；核心工程：UI `START_LIVE_RECORDING` 传 `filenameStemIsSuggested=true` 或等价语义 |
+| D-2 | 文档门禁 | README/CHANGELOG 仍为 0.5.0，缺阶段 1 说明 | QA-6 失败；商店审核材料不完整 | **必须修**；草稿已备，产品定稿版本号后写入并补商店材料 |
+| B-1 | 测试资产 | `v025c` 1/4：中文文案等待 + `podcast` 文件名期望过期 | 发布门禁无法以“既有 E2E 全绿”结项；非阶段 1 引入 | **必须修**；改为属性等待 + 实际页面标题，诊断副本已 4/4 |
+| B-2 | 测试资产 | `v033-direct` 0/1：文件名输入框折叠 + 中文角色名 | 同上；非阶段 1 引入 | **必须修**；点击铅笔 + 稳定类选择器，诊断已过 N1/N2/D0/D1/D2 |
+| B-3 | 测试夹具 | `v034-worker-restart` 3/4：free 档仅 1 个点播槽，脚本假设 2 个 | 同上；非阶段 1 引入 | **必须修**；夹具切 member 档（2 槽），诊断 15/15 |
+| B-4 | 环境差异 | 首轮 Node 22.23.4 | 已复跑 | **已解决**；Node 24.14.0 下 `verify` 全绿、三脚本结果与基线一致 |
+
+### 发布门禁结论
+
+| 类别 | 项目 | 结论 |
+| --- | --- | --- |
+| 必须修（产品） | D-1 直播命名规则 | 修复并复测 QA-3 后才能放行 |
+| 必须修（文档） | D-2 README/CHANGELOG/商店材料 | 版本定稿后按草稿更新，商店材料补齐 |
+| 必须修（测试资产） | B-1/B-2/B-3 三个既有 E2E | 按最小修复方案更新脚本/夹具并全绿；不改产品 |
+| 可记录为已知 | 无 | 本轮未发现可接受的已知失败 |
+| 已通过 | QA-1、QA-2、QA-4、Node 24 `verify`、manifest 权限/版本、无回归 | 证据见各节 |
+
+**阶段 1 发布门禁：不通过。** 阻塞项为 D-1、D-2、B-1～B-3；其中 B-1～B-3 已确认与阶段 1 无关且均有可验证的最小修复方案。
 
 ## 复现与产物
 
@@ -245,7 +291,8 @@ optional_permissions: webRequest
 git apply /trae/shared/agv2_6ab8c7aeadae10251b803e34927bd91b1321632d/phase1-patches/phase1-final-cumulative.patch
 git add -A
 
-# 验证
+# 验证（团队基线 Node 24.14.0 / npm 11.9.0）
+export PATH=/tmp/node-v24.14.0-linux-x64/bin:$PATH
 npm ci
 npm run verify
 
@@ -259,14 +306,17 @@ node e2e/v070-naming-folder.mjs --browser chrome
 node e2e/v070-audio-only.mjs --browser chrome
 ```
 
+既有 E2E 使用本机 Playwright shim 指向系统 Chrome（CDP `Extensions.loadUnpacked`），未修改脚本；仓库默认的 Playwright Chromium 未安装不影响本轮结论。
+
 新增测试与脚本：
 
 - [qaPhase1Settings.test.ts](file:///workspace/VideoDownloader-yxnpdsa0/src/services/qaPhase1Settings.test.ts)
 - [v070-cross-tab-bulk.mjs](file:///workspace/VideoDownloader-yxnpdsa0/e2e/v070-cross-tab-bulk.mjs)
 - [v070-naming-folder.mjs](file:///workspace/VideoDownloader-yxnpdsa0/e2e/v070-naming-folder.mjs)
 - [v070-audio-only.mjs](file:///workspace/VideoDownloader-yxnpdsa0/e2e/v070-audio-only.mjs)
+- [phase1-release-notes-draft.md](file:///workspace/VideoDownloader-yxnpdsa0/docs/phase1-release-notes-draft.md)（README/CHANGELOG 草稿，版本占位）
 
-补丁：`/trae/shared/agv2_6ab8c7aeadae10251b803e34927bd91b1321632d/phase1-patches/qa-phase1.patch`（相对已暂存最终基座，未 commit）。
+补丁：`/trae/shared/agv2_6ab8c7aeadae10251b803e34927bd91b1321632d/phase1-patches/qa-phase1.patch`（相对 `c1adc4b` 最终基座）。本轮未执行 commit/push；工作区出现的平台自动快照 `aa881fb` 不是本 QA 主动提交，基线对比仍以 `c1adc4b` 为准。
 
 所有真实浏览器截图、控制台日志与证据 JSON 位于
 [e2e/artifacts/qa-phase1](computer:///workspace/VideoDownloader-yxnpdsa0/e2e/artifacts/qa-phase1)。
