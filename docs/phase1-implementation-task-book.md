@@ -1,0 +1,417 @@
+# 阶段 1 实施任务书
+
+> 依据：《[VideoDownloadHelper 功能与实现方案](./vdh-feature-and-implementation-plan.md)》§4.4 阶段 1（日常使用体验）与 §9 决策 D1。
+> 用途：直接把工作项分派给前端界面、扩展核心、媒体协议、测试发布四个角色；每项都给出接口契约与验收标准，不依赖口头补充。
+
+| 项目 | 内容 |
+| --- | --- |
+| 文档版本 | v1.0 |
+| 编写日期 | 2026-12-14 |
+| 代码基线 | `main` @ `c1adc4b`（`0.6.0`） |
+| 上游文档 | [功能与实现方案](./vdh-feature-and-implementation-plan.md)、[现状架构](./architecture/current-architecture.md)、[技术债](./architecture/technical-debt.md) |
+| 范围 | 阶段 1 的 6 项：跨标签页视图、批量下载、命名规则、下载目录、并发设置、仅音频（原格式） |
+| 不在范围 | Firefox PoC（已另行开工）、任务中心独立页、列表筛选/排序、多语言、MP3 转换；均属阶段 2 或已挂起 |
+
+## 0. 使用说明
+
+- **角色**：`FE` 前端界面 / `CORE` 扩展核心 / `MED` 媒体协议 / `QA` 测试发布。
+- **规模**：S（单文件、无跨层）/ M（跨 2–3 个模块）/ L（跨层且含状态机或恢复语义）。
+- **依赖**：`→` 表示必须等待前项完成；无依赖项可并行。
+- **验收**：每条都要可执行、可观察。凡涉及产物，一律按仓库既有判据：落盘字节/SHA-256 与源一致、FFprobe 可解码、只产生 1 次原生下载、不重复请求分片。
+- **红线**（任一不满足即打回）：不改 `manifest.json` 权限清单；不改 `e2e/` 既有断言与夹具；不引入转码；不绕过 DRM；不改变四引擎既有状态机语义。
+
+## 1. 阶段目标
+
+让扩展从「能下载」变成「日常好用」：不必来回切标签页找资源、能一次下多条、文件名与目录可预期、并发可调、只要声音时不必下整段视频。全部能力复用现有四引擎，只新增入口、编排与展示。
+
+## 2. 公共契约
+
+四个角色共同遵守以下契约；契约变更必须同步本文件与上游文档。
+
+### C-A 跨标签页媒体快照
+
+```ts
+// 请求
+{ type: "GET_ALL_TAB_MEDIA" }
+// 响应
+{
+  ok: true;
+  sessionStartedAt: number;               // Background 启动时间，用于识别「本会话」
+  tabs: Array<{
+    tabId: number;
+    pageUrl: string;
+    pageTitle: string;
+    videos: DetectedVideo[];              // 复用现有类型
+    updatedAt: number;
+  }>;
+}
+```
+
+约束：只读、纯内存数据（`tabMedia`），不写库；Worker 重启后 `tabs` 可为空，UI 以 `sessionStartedAt` 判断并提示「本会话检测结果已重置」。
+
+### C-B 批量下载
+
+```ts
+{ type: "BULK_DOWNLOAD"; tabId: number; items: BulkItem[] }
+
+interface BulkItem {
+  url: string;
+  kind: "file" | "hls" | "dash" | "mse" | "unknown";
+  filenameStem: string;
+  variantUri?: string | null;             // HLS
+  videoRepresentationId?: string | null;  // DASH
+  audioRepresentationId?: string | null;  // DASH
+  audioOnly?: boolean;                    // 见 C-E
+}
+
+// 响应
+{ ok: true; results: Array<
+  { url: string; ok: true; taskId: string } |
+  { url: string; ok: false; error: string }
+> }
+```
+
+约束：逐条独立创建任务，不整体回滚；许可证门控逐条判断；入队一律经 `TaskQueue`，不得绕过准入。
+
+### C-C 设置键（`chrome.storage.local`）
+
+| 键 | 类型 | 缺省 | 说明 |
+| --- | --- | --- | --- |
+| `namingRules` | `NamingRule[]` | `[]` | 按域名命名规则 |
+| `downloadFolder` | `string` | `"VideoDownloader"` | 相对浏览器下载目录的子目录 |
+| `vodConcurrency` | `number` | `2` | 用户期望并发，读取后夹紧到档位上限 |
+
+沿用既有键：`mediaListView`、`mediaBlacklistDomains`、`autoNetworkDetection`、`liveVolumeSettings`、`licenseState`、`uiLang`。
+
+### C-D 命名规则模型
+
+```ts
+interface NamingRule {
+  hostname: string;   // 精确或父域匹配（如 example.com 命中 a.example.com）
+  source: "video-title" | "page-title" | "url" | "template";
+  template?: string;  // 支持 {title} {pageTitle} {site} {date} {quality} {index}
+  folder?: string;    // 覆盖 downloadFolder
+}
+```
+
+解析顺序：最长 `hostname` 匹配 → 规则 `source`；未命中 → 现有 `suggestedFilenameStem`。结果一律经 `cleanFilenameStem` 清洗；空结果回落 `"video"`；`folder` 非法或为空时回落 `downloadFolder`。
+
+### C-E 仅音频
+
+- 请求参数：`START_HLS_DOWNLOAD` / `START_DASH_DOWNLOAD` / `START_MSE_DOWNLOAD` 增加可选 `audioOnly?: true`。
+- 任务记录：HLS/DASH/Direct 任务增加可选 `audioOnly?: boolean`，缺省即现有行为；**不升 IndexedDB 版本**。
+- 导出后缀：fMP4 音轨 `.m4a`、TS 音轨 `.audio.ts`、裸 AAC 分片 `.aac`。
+- 文案：统一「仅音频（原格式）」，不得出现 `.mp3` 承诺。
+
+### C-F 统一下载路径
+
+新增纯函数（建议 `src/services/downloadPath.ts`）：
+
+```ts
+buildDownloadPath(input: {
+  folder?: string;        // 已解析的目录（规则 folder > downloadFolder > "VideoDownloader"）
+  stem: string;           // 已清洗的文件名主体
+  ext: string;            // 不含点，如 "mp4" / "ts" / "m4a" / "aac"
+}): string                // 返回 "folder/stem.ext"，供 chrome.downloads.download 的 filename
+```
+
+所有产物（直链、HLS 主文件与音轨、DASH 主文件与音轨、直播单文件与分卷）必须经此函数；不得再出现硬编码 `VideoDownloader/${leaf}`。
+
+### C-G 设置生效方式
+
+设置统一由 Popup 写 `chrome.storage.local`，Background 监听 `storage.onChanged` 生效：
+
+- `vodConcurrency` → `getDefaultTaskQueue().setVodConcurrency(clamp(value, 1, TIER_VOD_CONCURRENCY[tier]))`，只影响后续准入。
+- `namingRules` / `downloadFolder` → 下一次任务创建时读取，不回溯改已入队任务。
+
+## 3. 里程碑与依赖
+
+```text
+M1 设置层（可并行）
+  CORE-3 命名解析 ─┐
+  CORE-4 目录前缀 ─┼─▶ FE-3 命名与目录编辑器 ─▶ QA-1 单测 / QA-3 回归
+  CORE-5 并发夹紧 ─┴─▶ FE-4 并发设置项
+
+M2 发现与批量（CORE-1 与 CORE-2 可并行）
+  CORE-1 跨标签页查询 ─▶ FE-1 视图与分组 ─┐
+  CORE-2 批量编排     ─▶ FE-2 多选与操作条 ┼─▶ FE-6 批量结果汇总 ─▶ QA-2 E2E
+
+M3 仅音频（依赖 M1 的路径函数）
+  MED-1 HLS 音轨 ─┐
+  MED-2 DASH 音轨 ┼─▶ CORE-6 audioOnly 透传与持久化 ─▶ FE-5 卡片开关 ─▶ QA-4 E2E
+  MED-3 MSE 音轨 ─┤
+  MED-4 后缀与导出 ┘
+
+M4 收尾
+  QA-5 红线与权限回归 → QA-6 文档/文案/发布门禁
+```
+
+## 4. 前端界面（FE）
+
+#### FE-1 跨标签页视图
+
+- **目标**：弹窗顶部提供「当前页 / 全部标签页」切换；全部视图按标签页分组（favicon、标题、计数），点击组头跳转该标签页。
+- **涉及**：`src/App.tsx`（视图状态、数据拉取）、`src/components/VideoList.tsx`（分组渲染）、`src/index.css`（分组与分段控件样式）。
+- **接口**：C-A。
+- **依赖**：CORE-1。
+- **规模**：M。
+- **验收**：
+  - 3 个标签页各检测到媒体时，分组与计数正确，组内卡片可正常下载。
+  - 关闭某标签页后该组消失；Worker 重启后显示「本会话检测结果已重置」而非空白列表。
+  - 分组折叠状态只存内存，刷新弹窗重置；不得引入新存储键。
+
+#### FE-2 多选与批量操作条
+
+- **目标**：卡片支持多选；选中后列表顶部出现操作条（已选 N 条 / 下载所选 / 取消选择）；全选仅作用于当前可见结果。
+- **涉及**：`src/App.tsx`（选择集合、提交）、`src/components/VideoList.tsx`、`src/components/VideoCard.tsx`（复选框、禁用态）。
+- **接口**：C-B。
+- **依赖**：CORE-2。
+- **规模**：M。
+- **验收**：
+  - 选择 5 条混合类型提交后，逐条回执可见，失败条目仍保持选中可重试。
+  - 下载中的卡片不可重复勾选；直播录制在非会员时提交即被逐条拒绝并给出文案。
+  - 刷新弹窗后选择态清空，任务在「其他下载任务」中仍在。
+
+#### FE-3 命名与目录设置
+
+- **目标**：设置面板新增「命名与保存位置」折叠块：规则列表（hostname / 来源 / 模板 / 目录）、新增与删除、当前页示例预览、下载目录输入、恢复默认。
+- **涉及**：`src/App.tsx`、`src/index.css`、`src/services/uiI18n*.ts`（新增文案）。
+- **接口**：C-C、C-D。
+- **依赖**：CORE-3、CORE-4。
+- **规模**：M。
+- **验收**：
+  - 规则按 hostname 精确/父域匹配生效，同级冲突取最长匹配。
+  - 模板产生空结果或非法字符时，预览显示回落后的文件名。
+  - 目录仅接受相对路径；输入非法值时就地提示且不写入存储。
+
+#### FE-4 并发设置项
+
+- **目标**：设置面板新增并发任务数（1–N）；非会员上限为 1，会员 2，高级 3；超上限自动夹紧并提示。
+- **涉及**：`src/App.tsx`、`src/services/license.ts`（复用常量）、`src/index.css`。
+- **接口**：C-C、C-G。
+- **依赖**：CORE-5。
+- **规模**：S。
+- **验收**：
+  - 免费用户选择 3 时保存为 1 并提示原因；会员切换档位后上限实时更新。
+  - 修改后不打断在途任务，下一次准入生效。
+
+#### FE-5 卡片「仅音频（原格式）」
+
+- **目标**：HLS 有独立音轨、DASH 有 audio Representation、MSE 音频轨时显示开关；切换后清晰度选择与提交参数联动；无音轨时禁用并说明。
+- **涉及**：`src/components/VideoCard.tsx`、`src/App.tsx`（提交参数）、`src/services/uiI18n*.ts`。
+- **接口**：C-E。
+- **依赖**：CORE-6、MED-1～MED-3。
+- **规模**：M。
+- **验收**：
+  - 开关开启后按钮文案与提交参数一致；产物后缀符合 C-E。
+  - 页面与商店文案中不出现 `.mp3` 承诺；开关在无音轨时不可点击且有原因提示。
+
+#### FE-6 批量结果汇总
+
+- **目标**：批量提交后展示汇总（成功 N / 失败 M），失败条目可展开查看原因并可单独重试。
+- **涉及**：`src/App.tsx`、`src/components/VideoList.tsx`、`src/services/taskProgress.ts`（错误归一化复用）。
+- **接口**：C-B 的 `results`。
+- **依赖**：FE-2。
+- **规模**：S。
+- **验收**：失败原因逐条可读；重试只对失败项发起；汇总在任务开始后不覆盖任务状态。
+
+## 5. 扩展核心（CORE）
+
+#### CORE-1 跨标签页媒体快照查询
+
+- **目标**：新增只读消息 `GET_ALL_TAB_MEDIA`，复用 `aggregateTabMedia` 输出各标签页快照；不写库、不改角标逻辑。
+- **涉及**：`src/background.ts`（消息分支、`tabMedia` 读取）、`src/types/video.ts`（消息与响应类型）。
+- **接口**：C-A。
+- **依赖**：无。
+- **规模**：S。
+- **验收**：
+  - 多标签页、多帧场景下计数与当前页查询一致；关闭标签页后不再返回该组。
+  - 查询本身不触发派发、恢复或任何写入；Worker 重启后返回空数组且 `sessionStartedAt` 更新。
+
+#### CORE-2 批量下载编排
+
+- **目标**：新增 `BULK_DOWNLOAD`，顺序调用 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload`，逐条返回回执。
+- **涉及**：`src/background.ts`、`src/services/taskQueue.ts`（只读复用准入）、`src/types/task.ts`（如需类型）。
+- **接口**：C-B。
+- **依赖**：无（可与 CORE-1 并行）。
+- **规模**：M。
+- **验收**：
+  - 5 条提交后点播池不超上限，其余进入 `queued`；顺序与 `items` 顺序一致。
+  - 单条清单解析失败只影响该条；已入队任务不被回滚；许可证不足的条目返回明确错误码与文案。
+  - 重复提交同一批不产生重复任务（按 `url + kind` 去重或复用已有活动任务，策略需在实现前定稿并写入单测）。
+
+#### CORE-3 命名规则解析服务
+
+- **目标**：新增纯函数模块，完成 hostname 匹配、来源解析、模板替换、清洗与回落。
+- **涉及**：新增 `src/services/namingRules.ts` + 单测；复用 `src/types/video.ts` 的 `cleanFilenameStem`、`stripPageTitleSuffix`。
+- **接口**：C-D、C-F。
+- **依赖**：无。
+- **规模**：M。
+- **验收**：
+  - 精确与父域匹配、最长匹配、非法规则（空 hostname、未知 source）被忽略。
+  - 模板变量缺失时按空串处理且最终回落默认名；输出长度仍受 180 字节限制。
+
+#### CORE-4 统一下载路径与目录
+
+- **目标**：替换硬编码前缀，四引擎与直播分卷统一走 `buildDownloadPath`。
+- **涉及**：`src/background.ts`（原生下载调用点）、`src/offscreen.ts`（导出文件名生成）、新增 `src/services/downloadPath.ts` + 单测。
+- **接口**：C-C、C-F。
+- **依赖**：CORE-3（目录解析可先独立，路径函数无强依赖）。
+- **规模**：M。
+- **验收**：
+  - 直链、HLS、DASH、直播、独立音轨、分卷产物的 `filename` 均带配置目录。
+  - 目录含非法字符或为空时回落 `VideoDownloader`；不产生空文件名或绝对路径。
+  - 既有 `exportReconcile` 对账仍能按文件名匹配（含 Chrome ` (1)` 后缀）。
+
+#### CORE-5 并发设置生效
+
+- **目标**：监听 `vodConcurrency` 变化并夹紧到档位上限；直播池保持 2。
+- **涉及**：`src/background.ts`（`storage.onChanged`）、`src/services/license.ts`（上限常量）。
+- **接口**：C-C、C-G。
+- **依赖**：无。
+- **规模**：S。
+- **验收**：
+  - 免费档设 3 → 实际 1；会员设 3 → 实际 2；高级设 3 → 实际 3。
+  - 调整不改变已运行任务与等待队列顺序；档位降级后在途任务不被打断。
+
+#### CORE-6 `audioOnly` 透传与持久化
+
+- **目标**：三种启动消息透传 `audioOnly`，写入对应任务记录，并在恢复时沿用。
+- **涉及**：`src/background.ts`、`src/offscreen.ts`（启动参数）、`src/types/download.ts`、`src/types/dash.ts`、`src/types/live.ts`（如涉及）、`src/services/hlsStorage.ts`（仅加可选字段）。
+- **接口**：C-E。
+- **依赖**：MED-1～MED-3 的参数约定。
+- **规模**：M。
+- **验收**：
+  - 旧记录（无该字段）恢复行为与当前完全一致；不需 DB 版本升级。
+  - 重启后「继续」仍按 `audioOnly` 执行，不回落到视频轨。
+  - 删除/清理路径不因新字段报错。
+
+## 6. 媒体协议（MED）
+
+#### MED-1 HLS 仅音频下载与导出
+
+- **目标**：`audioOnly` 时只解析并下载 `EXT-X-MEDIA TYPE=AUDIO` 的 rendition 清单，跳过视频 Variant。
+- **涉及**：`src/services/hlsSelection.ts`、`src/services/hlsAudio.ts`、`src/services/hlsDownloader.ts`、`src/offscreen.ts`、`src/services/hlsMerger.ts`。
+- **接口**：C-E。
+- **依赖**：无（与 CORE-6 并行，参数先按 C-E 约定）。
+- **规模**：L。
+- **验收**：
+  - 网络面板只出现音频分片请求（无视频分片）；产物可被 FFprobe 识别为纯音频轨。
+  - fMP4 音轨导出 `.m4a` 后可直接播放；TS 音轨导出 `.audio.ts` 与源分片逐字节一致。
+  - 无独立音轨时，启动入口返回明确错误，不降级偷下视频。
+
+#### MED-2 DASH 仅音频下载与导出
+
+- **目标**：`audioOnly` 时只下载所选（或最高码率）audio Representation，导出单独音轨。
+- **涉及**：`src/services/dashSelection.ts`、`src/services/dashPlan.ts`、`src/services/dashMerge.ts`、`src/offscreen.ts`。
+- **接口**：C-E。
+- **依赖**：无。
+- **规模**：M。
+- **验收**：
+  - 不请求视频 Representation；导出产物为纯音频 MP4（`.m4a`）且可解码。
+  - `dashMerge` 在音频轨缺失（仅视频）或视频轨缺失（仅音频）时不误判失败、不重复保存。
+  - 既有双轨流程与导出产物回归不变。
+
+#### MED-3 MSE 音频轨单轨下载
+
+- **目标**：`mseTrack === "audio"` 的分片在 `audioOnly` 下走单轨合成清单并导出 `.m4a`。
+- **涉及**：`src/services/mseProbe.ts`、`src/services/mseManifest.ts`、`src/services/trackMerge.ts`、`src/offscreen.ts`。
+- **接口**：C-E。
+- **依赖**：无。
+- **规模**：M。
+- **验收**：
+  - 单音频 MSE 资源可完成下载与导出；不触发双轨复用分支。
+  - 探测失败的样本仍按现有规则拒绝，不因新参数放宽。
+
+#### MED-4 导出后缀与完整性
+
+- **目标**：按源容器确定后缀（`.m4a` / `.audio.ts` / `.aac`），并保证完整性校验与单次保存语义不变。
+- **涉及**：`src/services/downloadPath.ts`（与 CORE-4 共用）、`src/offscreen.ts`、`src/services/exportReconcile.ts`。
+- **接口**：C-E、C-F。
+- **依赖**：CORE-3、CORE-4。
+- **规模**：S。
+- **验收**：
+  - 同一任务重复导出不产生第二个文件；保存待确认时仍不自动重存。
+  - 音频产物同样校验字节数与哈希（沿用现有导出记录字段）。
+
+## 7. 测试发布（QA）
+
+#### QA-1 设置层单测
+
+- **目标**：覆盖命名规则、路径拼接、并发夹紧。
+- **涉及**：`src/services/namingRules.test.ts`、`src/services/downloadPath.test.ts`、`src/services/taskQueue.test.ts`、`src/background.test.ts`。
+- **依赖**：CORE-3、CORE-4、CORE-5。
+- **规模**：M。
+- **验收**：父域匹配、最长匹配、非法模板、目录清洗、档位夹紧、旧设置缺省各有用例；`npm run typecheck` 与 `npm test` 全绿。
+
+#### QA-2 跨标签页与批量 E2E
+
+- **目标**：真实浏览器验证 3 标签页快照、关闭标签页、Worker 重启、批量提交与部分失败。
+- **涉及**：新增 `e2e/` 脚本（命名建议 `v070-cross-tab.mjs`、`v070-bulk-download.mjs`，最终以测试发布角色命名为准）、`e2e/lib.mjs` 复用。
+- **依赖**：CORE-1、CORE-2、FE-1、FE-2、FE-6。
+- **规模**：L。
+- **验收**：
+  - Chrome 与 Edge 各跑通；断言的池上限、回执条数、任务数来自真实 UI 与 IDB/队列查询，不只比对文案。
+  - Worker 重启场景下不出现重复任务或重复原生下载。
+
+#### QA-3 命名/目录/并发回归
+
+- **目标**：验证四引擎与直播分卷的落盘目录与文件名，确认 `exportReconcile` 不受影响。
+- **涉及**：扩展现有 `e2e/v033-direct.mjs`、`e2e/v05-live-volume.mjs` 断言（仅新增用例，不改既有断言）、新增命名规则用例。
+- **依赖**：CORE-3、CORE-4、CORE-5、FE-3、FE-4。
+- **规模**：M。
+- **验收**：产物路径与配置一致；重名时浏览器 ` (1)` 后缀仍能对账；权限清单未变。
+
+#### QA-4 仅音频 E2E 与产物校验
+
+- **目标**：HLS（TS/fMP4）、DASH、MSE 三条链路各验证「仅音频」。
+- **涉及**：新增 `e2e/` 脚本（建议 `v070-audio-only.mjs`）、本地媒体夹具（`e2e/media/samples/` 或生成脚本）。
+- **依赖**：MED-1～MED-4、CORE-6、FE-5。
+- **规模**：L。
+- **验收**：
+  - 网络请求中无视频分片；产物 FFprobe 仅含音频流、可解码。
+  - 产物后缀符合 C-E；只产生 1 次原生下载；重启后继续仍为仅音频。
+  - 文案与商店描述无 `.mp3` 承诺。
+
+#### QA-5 红线与权限回归
+
+- **目标**：确认阶段 1 未触碰红线。
+- **涉及**：`src/manifestPermissions.test.ts`、`scripts/check-dist-manifest.mjs`、全量既有 E2E。
+- **依赖**：M1–M3 全部完成。
+- **规模**：M。
+- **验收**：
+  - `manifest.json` 与 `dist/manifest.json` 权限集合与基线一致；版本五处一致。
+  - `npm run verify` 全绿；既有 E2E 不退化；`git diff` 中无 `e2e/` 既有断言改动。
+
+#### QA-6 文档、文案与发布门禁
+
+- **目标**：同步功能清单、CHANGELOG、商店文案与权限说明；输出阶段 1 验收记录。
+- **涉及**：`README.md`、`CHANGELOG.md`、`docs/`（功能与实现方案、本任务书状态列）、商店素材（仓库外）。
+- **依赖**：QA-1～QA-5。
+- **规模**：S。
+- **验收**：
+  - 文档中「仅音频（原格式）」口径一致；路线图勾选阶段 1 六项。
+  - 验收记录含浏览器版本、夹具、产物哈希与失败项清单；未通过项不得写成已通过。
+
+## 8. 完成定义（DoD）
+
+一项任务只有在同时满足以下条件时才可标记完成：
+
+1. 代码实现符合本文件契约，未改动红线项。
+2. 新增逻辑有单测；新增浏览器行为有 E2E 或既有脚本扩展。
+3. `npm run verify` 全绿；涉及 UI 的附弹窗截图或 E2E 证据。
+4. 文档与文案同步（`README`、`CHANGELOG`、本任务书状态、上游方案文档）。
+5. 无新增权限；无新增三方运行时依赖（如确需，单独走评审）。
+
+## 9. 分派建议
+
+| 顺序 | 可并行组 | 工作项 |
+| --- | --- | --- |
+| 第 1 批 | A | CORE-1、CORE-2、CORE-3、CORE-5 |
+| 第 1 批 | B | MED-1、MED-2、MED-3（参数按 C-E 先行） |
+| 第 2 批 | C | FE-1、FE-2、FE-3、FE-4、FE-5（依赖第 1 批对应项） |
+| 第 3 批 | D | CORE-4、CORE-6、MED-4（依赖 CORE-3 / MED-1～3） |
+| 第 3 批 | E | FE-6、QA-1 |
+| 第 4 批 | F | QA-2、QA-3、QA-4、QA-5、QA-6 |
+
+> 同一角色同时承接多项时，优先保证「第 1 批 A 组」与「第 1 批 B 组」不被阻塞：CORE-1/2 与 MED-1～3 是后续所有 UI 与验收的前置。

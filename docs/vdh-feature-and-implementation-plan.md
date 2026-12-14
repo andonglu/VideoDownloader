@@ -5,11 +5,11 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v1.0 |
+| 文档版本 | v1.1（2026-12-14 记录 MP3 与 Firefox 两项决策） |
 | 编写日期 | 2026-12-14 |
 | 代码基线 | 仓库 `main`，提交 `c1adc4b`（package/manifest 版本 `0.6.0`） |
 | 对标对象 | VDH 10.7.9.2（Edge 商店更新于 2026-11-25，31 种语言，Edge 端 150 万+ 用户） |
-| 相关文档 | [VDH 对标速记](./vdh-benchmark-analysis.md)、[现状架构](./architecture/current-architecture.md)、[任务生命周期](./architecture/task-lifecycle.md)、[技术债](./architecture/technical-debt.md) |
+| 相关文档 | [阶段 1 实施任务书](./phase1-implementation-task-book.md)、[VDH 对标速记](./vdh-benchmark-analysis.md)、[现状架构](./architecture/current-architecture.md)、[任务生命周期](./architecture/task-lifecycle.md)、[技术债](./architecture/technical-debt.md) |
 
 ## 0. 阅读约定
 
@@ -21,7 +21,7 @@
 | **B** | 外部二手资料：第三方评测、社区讨论、功能聚合站；方向可信，细节可能滞后 |
 | **C** | 推断：由已知行为或通行实现推导，需实测或与 VDH 对照验证后才能写进验收 |
 
-**范围边界**：不绕过 DRM / CENC 商业加密与站点访问控制；不做转码（仅 TS→MP4 无损转封装与 fMP4 复用）；`manifest.json` 权限清单与 `e2e/` 基线产物是回归红线，变更需测试发布角色评审。本文凡涉及这三条的建议，均单列「需评审」标签。
+**范围边界**：不绕过 DRM / CENC 商业加密与站点访问控制；不做转码（仅 TS→MP4 无损转封装与 fMP4 复用）。音频能力已拍板为「只导出源音轨（`.m4a` / `.aac` / 源容器），不转 MP3」，见 §8 决策 D1；`manifest.json` 权限清单与 `e2e/` 基线产物是回归红线，变更需测试发布角色评审。本文凡涉及这三条的建议，均单列「需评审」标签。
 
 ---
 
@@ -342,6 +342,8 @@ Offscreen（媒体运行时，无 UI）
 
 #### 阶段 1：日常使用体验（对标 VDH 高频功能）
 
+> 工作项、接口契约与验收标准见[阶段 1 实施任务书](./phase1-implementation-task-book.md)。
+
 | 顺序 | 项 | 交付物 | 验收要点 |
 | --- | --- | --- | --- |
 | 1 | 跨标签页媒体视图 | Background `GET_ALL_TAB_MEDIA`（本会话）+ 弹窗标签分组 | 切换标签页可看到他页媒体；Worker 重启后明确提示「已重置」而不是空白 |
@@ -349,7 +351,7 @@ Offscreen（媒体运行时，无 UI）
 | 3 | 命名规则 | `services/namingRules.ts` + 设置面板规则编辑 + 按 hostname 匹配 | 同域名新资源自动套用规则；规则可预览与恢复默认 |
 | 4 | 下载目录 | 设置项（相对 Downloads 子目录）+ 全链路 filename 前缀 | 非法字符/空值被清洗；四引擎产物均落在该目录 |
 | 5 | 并发设置 | 弹窗设置项，范围受 license 档位上限约束 | 超上限被夹紧并提示；在途任务不受影响，下次准入生效 |
-| 6 | 仅音频 | 卡片「仅音频」开关 + HLS 音轨/DASH audio 选择 + 独立产物 | 只下载音轨；输出容器保持源格式（`.m4a`/`.ts`/`.aac`），不转码 |
+| 6 | 仅音频（已拍板方案 A，见 §8 D1） | 卡片「仅音频（原格式）」开关 + HLS 音轨/DASH audio 选择 + 独立产物；不提供 MP3 转换 | 只下载音轨；输出容器保持源格式（`.m4a`/`.audio.ts`/`.aac`），不转码；文案不承诺 `.mp3` |
 
 #### 阶段 2：桌面化与可发现性
 
@@ -359,7 +361,7 @@ Offscreen（媒体运行时，无 UI）
 | 列表筛选/排序 | 按类型、状态、站点、是否已下载筛选；按时间/大小排序 | 偏好持久化；与「隐藏」开关不冲突 |
 | 页面悬浮入口 | 可拖拽小气泡（默认关闭），显示本页可下载数 | 不影响播放器交互；Shadow DOM 隔离样式；可一键关闭且记忆 |
 | 更多语言 | `_locales` + 4–6 种语言（优先 ja/es/pt-BR/de） | 回退链正确；布局不溢出 |
-| Firefox 预研 | 运行时抽象 PoC：以 DOM 页面替代 offscreen；权限映射表 | PoC 覆盖 HLS 点播全链路；产出可行性结论 |
+| Firefox 预研（已拍板方案 A 的 PoC，见 §8 D2） | 运行时抽象 PoC：`MediaRuntime` 接口 + Firefox 后台事件页实现；双 manifest；能力探测表 | 按 §5.10 的 8 条判据：1–5、8 全过 → 立项；第 2（Blob URL 落盘）或第 4（事件页保活）硬阻塞 → 转降级方案 C |
 
 #### 阶段 3：能力扩展（按收益再评估）
 
@@ -372,7 +374,7 @@ Offscreen（媒体运行时，无 UI）
 
 1. 不针对具体站点写死解析规则。
 2. 不绕过 DRM/CENC 商业加密与站点访问控制。
-3. 不做重编码（含 MP3 提取），除非产品红线重新决策。
+3. 不做重编码（含把音频转成 MP3）。音频只导出源音轨；MP3 转换挂起为「数据验证后的增值项」，红线暂不改（§8 D1）。
 4. 不为了对标而恢复已精简的界面元素（会员信息铺满、播放列表明细等）。
 5. 不改变四引擎存储结构与下载/暂停/恢复/录制状态机语义。
 
@@ -445,6 +447,8 @@ interface NamingRule {
 
 **目标**：对标 VDH「音频下载」，但**不转码**。
 
+> **决策 D1（2026-12-14 已拍板）**：采用方案 A——只导出源音轨，不引入任何编码器；产品文案统一写「仅音频（原格式）」，**不承诺 `.mp3`**。方案 B（WASM 转 MP3）挂起，仅作为后续数据证明需求后的增值项，届时需三方评审修订红线。详见 §8。
+
 - **HLS**：当主清单有 `EXT-X-MEDIA TYPE=AUDIO` 时，卡片出现「仅音频」开关；选中后只下载音轨清单分片，按源容器导出（fMP4 音轨 `.m4a`、TS 音轨 `.audio.ts`、裸 AAC 分片 `.aac`）。
 - **DASH**：选中 audio AdaptationSet 的 Representation，只下载音轨并导出（现有 `audioExport` 已支持未复用音轨单独保存）。
 - **直链/MSE**：MSE 音频轨已有 `mseTrack: "audio"` 与复用链路，可直接下载单轨。
@@ -477,12 +481,27 @@ interface NamingRule {
 | 议题 | Chrome/Edge 现状 | Firefox 差异 | 方案 |
 | --- | --- | --- | --- |
 | 后台模型 | `background.service_worker`（MV3） | Firefox MV3 使用事件页（`background.scripts`），不支持 Service Worker | 构建产出双 manifest；入口代码保持无 DOM 依赖，媒体运行时下沉 |
-| 媒体运行时 | `chrome.offscreen` 文档 | 无 `offscreen` API | 抽象 `MediaRuntime` 接口：Chromium 实现=offscreen；Firefox 实现=隐藏扩展页/后台页 DOM |
+| 媒体运行时 | `chrome.offscreen` 文档 | 无 `offscreen` API | 抽象 `MediaRuntime` 接口：Chromium 实现=offscreen；Firefox 实现=后台事件页（本身带 DOM） |
 | 请求头补丁 | `declarativeNetRequest` 会话规则 | DNR 支持范围与 `modifyHeaders` 条件不同 | 适配层优先用 `webRequest` 阻断式 API（Firefox 支持更完整），并做能力探测 |
 | 权限 | 7 + 可选 `webRequest` | 部分权限语义不同（如 `downloads`） | 逐项映射表 + 运行时能力探测，缺失能力降级而不是崩溃 |
 | E2E | Chrome/Edge 通道 | 需要 Firefox 通道与 fixture 服务 | 增加 `E2E_CHANNEL=firefox`，先覆盖 HLS 点播与直链 |
 
-**预研验收**：在 Firefox 上完成「检测 → 选轨 → 分片下载 → 导出 MP4」全链路，且 `npm run verify` 与 Chromium 共用类型与单测；PoC 结论（可行/不可行/需要哪些妥协）写入本文档后续版本。
+> **决策 D2（2026-12-14 已拍板）**：先做方案 A 的 PoC（`MediaRuntime` 抽象 + Firefox 后台事件页），PoC 已另行开工。拍板规则：下列 1–5、8 全过 → 正式立项；第 2 条（后台页 Blob URL 无法交给 `downloads`）或第 4 条（事件页必被终止导致长任务失败）出现硬阻塞 → 转降级方案 C，并同步修订商店功能矩阵。不选方案 B（隐藏标签页）。
+
+**PoC 最小范围**：Firefox 正式版 + 临时加载双 manifest 构建（`browser_specific_settings.gecko.id` + `background.scripts`）；只覆盖**直链 MP4** 与 **HLS 点播（TS、无加密、单轨）**：检测 → 出卡 → 分片下载（≥ 50 片）→ 写 IDB → 拼接 → TS→MP4 转封装 → 落盘。不覆盖 DASH、直播、AES-128/cenc、分卷、流式保存、跨重启接管。
+
+| # | 验证判据 | 硬门槛 |
+| --- | --- | --- |
+| 1 | 扩展可在 Firefox 加载，popup 正常出卡且计数正确 | 是 |
+| 2 | 后台页可创建 Blob URL 并成功调用 `downloads.download`，只产生 1 次原生下载 | **是（硬阻塞项）** |
+| 3 | 产物 SHA-256 与源分片拼接逐字节一致；FFprobe 可完整解码 | 是 |
+| 4 | 任务运行期间后台页不被终止（心跳/port 日志为证）；任务结束后可正常休眠 | **是（硬阻塞项）** |
+| 5 | 运行中关闭后台或重启浏览器，任务至少停在可恢复状态且不重复下载 | 是 |
+| 6 | 记录 CPU/内存峰值与总耗时，并与 Chromium 同夹具对比 | 否（记录即可） |
+| 7 | 产出能力探测表：`storage.session`、`declarativeNetRequest.modifyHeaders`、`webRequest` 阻断、host 权限授予模型 | 否（记录即可） |
+| 8 | Chromium 侧 `npm run verify` 与既有 E2E 不退化 | 是 |
+
+PoC 结论（通过/降级/需要哪些妥协）回填本文档 §8 并与测试发布角色对齐后再排期正式版。
 
 ### 5.11 数据模型与迁移影响
 
@@ -553,7 +572,7 @@ interface NamingRule {
 | 缩略图 | 有（失败移除退回占位），角标 LIVE/时长 | 保持；增加多选态边框 |
 | 标题 | 有，`title` 提示全文 | 保持，超长两行截断 |
 | 信息行 | 大小 · 时长 · 预览标记 · 已下载 | 增加「站点」与「音轨数」 |
-| 操作行 | ✎ 文件名、格式、清晰度、下载 | 增加「仅音频」；格式下拉按能力启用（现在只有一项） |
+| 操作行 | ✎ 文件名、格式、清晰度、下载 | 增加「仅音频（原格式）」；格式下拉按能力启用（现在只有一项）；不出现 MP3 选项 |
 | 直播 | 「录制直播」按钮（会员） | 保持；录制中显示分片数/体积/速率 |
 | 技术详情 | 折叠（HLS/DASH 面板） | 保持折叠，默认不展开 |
 | 任务状态 | 卡片内嵌状态 + 操作 | 保持，与任务页共用组件 |
@@ -638,12 +657,12 @@ interface NamingRule {
 1. `manifest.json` 权限清单：任何新增/删除必须评审并同步 [manifestPermissions.test.ts](../src/manifestPermissions.test.ts)、`scripts/check-dist-manifest.mjs` 与商店说明。
 2. `e2e/` 基线脚本与夹具：不得随意改断言或选择器；改动需测试发布角色确认。
 3. 四引擎任务链路：下载/暂停/恢复/取消/删除/合并/导出的既有语义不变。
-4. 不绕过 DRM/CENC；不做重编码。
+4. 不绕过 DRM/CENC；不做重编码（含音频转 MP3，见 §8 D1）；音频只导出源音轨，文案不得承诺 `.mp3`。
 5. 恢复与对账：不得出现重复原生下载、重复文件、静默成功。
 
 ---
 
-## 8. 附录
+## 附录
 
 ### A. 证据索引（文件 → 能力）
 
@@ -688,3 +707,37 @@ interface NamingRule {
 - 仓库内：[VDH 对标速记](./vdh-benchmark-analysis.md)、[现状架构](./architecture/current-architecture.md)、[技术债](./architecture/technical-debt.md)、[V0.3.4 路线图](./roadmap/v0.3.4.md)
 
 > 外部资料会随版本变化；涉及 VDH 具体行为（尤其命名规则、并发限制、免费层政策）在立项前需重新核对官方文档或实测，不以本文为最终依据。
+
+---
+
+## 8. 决策记录
+
+记录已拍板的产品决策，供开发与测试直接引用；后续变更必须新增条目并注明替代关系，不得静默改写。
+
+### D1 · 音频能力只做原格式导出（2026-12-14 已拍板）
+
+| 项 | 内容 |
+| --- | --- |
+| 决策 | 采用方案 A：HLS/DASH/MSE 的音轨可单独下载并**按源容器导出**（fMP4 `.m4a`、TS `.audio.ts`、裸 AAC `.aac`），不引入任何编码器 |
+| 不做什么 | 不提供 MP3/其他格式转换；不引入 lamejs / ffmpeg.wasm；不加音频转码相关权限与依赖 |
+| 文案口径 | 统一写「仅音频（原格式）」，**不得承诺 `.mp3`**；商店描述、卡片标签、CHANGELOG 同步 |
+| 方案 B（WASM 转 MP3） | 挂起。仅当阶段 1 上线后数据证明存在明确需求，再按「会员增值项 + 内嵌 wasm（不得远程加载）+ 长音频预算」单独立项，届时由产品/媒体/测试发布三方评审修订红线 |
+| 红线口径 | 原「不做转码」不变：TS→MP4 转封装、fMP4 双轨复用、音频原容器导出都不算转码；任何解码再编码都算转码 |
+| 影响范围 | §4.4 阶段 1 第 6 项、§5.6、§6.3、§7.3；实施拆分见[阶段 1 实施任务书](./phase1-implementation-task-book.md) MED-1～MED-4 |
+
+### D2 · Firefox 先做方案 A 的 PoC（2026-12-14 已拍板）
+
+| 项 | 内容 |
+| --- | --- |
+| 决策 | 先做「`MediaRuntime` 抽象 + Firefox 后台事件页」PoC，验证可行后再立项正式适配；PoC 已另行开工 |
+| 拍板规则 | §5.10 判据 1–5、8 全过 → 立项；第 2 条（后台页 Blob URL 无法交给 `downloads`）或第 4 条（事件页必被终止）硬阻塞 → 转降级方案 C |
+| 不选什么 | 不选隐藏标签页方案（用户可见、易被关闭，体验不可接受）；PoC 通过前不对外承诺 Firefox 时间点 |
+| 降级方案 C | Firefox 仅支持直链 + 无加密单轨 HLS 拼接，不支持 DASH/直播/转封装/分卷；需在商店描述与功能矩阵中明示 |
+| 红线口径 | 双 manifest 与 API 适配层**不得改动 Chromium 端 `manifest.json` 权限清单**；Firefox 侧权限按能力探测逐项映射，缺失即降级不崩溃 |
+| 影响范围 | §4.4 阶段 2「Firefox 预研」、§5.10；PoC 结论回填本节 |
+
+### 决策变更流程
+
+1. 新增条目（D3、D4…），写明日期、结论、被替代条目。
+2. 同步修订路线图、红线口径、对应实现方案小节与[阶段 1 实施任务书](./phase1-implementation-task-book.md)。
+3. 涉及权限、DRM/转码红线、`e2e/` 基线的，需产品 + 媒体 + 测试发布三方确认后生效。
