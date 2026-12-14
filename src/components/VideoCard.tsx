@@ -114,6 +114,9 @@ interface Props {
   onDismiss?: () => void;
   /** 该资源已成功保存到磁盘（对应任务记录里已完成且产物确认保存）。 */
   downloaded?: boolean;
+  /** 批量选择（FE-2）：提供时渲染复选框；选中态由父级维护。 */
+  onToggleSelect?: () => void;
+  selected?: boolean;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -1746,6 +1749,8 @@ export function VideoCard({
   licenseTier,
   downloaded = false,
   onDismiss,
+  onToggleSelect,
+  selected = false,
 }: Props) {
   const liveAllowed = meetsTier(licenseTier, "member");
   const hlsResult =
@@ -1915,6 +1920,21 @@ export function VideoCard({
     isLiveStream &&
     !liveActive && !liveTask?.tsExportAttempt && !liveStreamPending;
 
+  const directActive =
+    directTask?.status === "queued" ||
+    directTask?.status === "downloading" ||
+    directTask?.status === "paused";
+
+  // 批量勾选：不支持下载或已有在途任务时禁用，避免重复入队（FE-2）。
+  const selectBlockedReason =
+    downloading ? t("下载中…")
+      : !supported ? t("暂不支持下载")
+        : taskActive || dashActive || liveActive || directActive
+          ? t("任务进行中，不能重复选择")
+          : downloadStreamPending || liveStreamPending
+            ? t("正在保存，暂不可选择")
+            : undefined;
+
   const suggestedStem = suggestedFilenameStem(video);
   const filenameStem = filenameDraft?.trim() || suggestedStem;
 
@@ -2005,8 +2025,22 @@ export function VideoCard({
     : clockDuration || duration || t("时长未知");
 
   return (
-    <div className="video-card">
+    <div className={`video-card${selected ? " is-selected" : ""}`}>
       <div className="video-card-row">
+        {onToggleSelect && (
+          <label
+            className={`video-card-select${selected ? " is-selected" : ""}`}
+            title={selectBlockedReason ?? t("选择此条目以便批量下载")}
+          >
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={!!selectBlockedReason}
+              aria-label={t("选择此条目以便批量下载")}
+              onChange={onToggleSelect}
+            />
+          </label>
+        )}
         <div className="video-thumb" aria-hidden="true">
           {video.thumbnailUrl ? (
             <img

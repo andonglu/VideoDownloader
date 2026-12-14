@@ -352,4 +352,59 @@ export const EN: Record<string, string> = {
   "点播": "VOD",
   "事件列表（仅追加）": "Event (append-only)",
   "直播（滚动窗口）": "Live (sliding window)",
+
+  // —— 跨标签页视图（FE-1）——
+  "媒体视图": "Media view",
+  "当前页": "This page",
+  "全部标签页": "All tabs",
+  "标签页 ": "Tab ",
+  "当前": "Current",
+  "展开该组": "Expand group",
+  "收起该组": "Collapse group",
+  "跳转到该标签页": "Go to this tab",
+  "检测到的媒体数": "Detected media count",
+  "本会话检测结果已重置": "Detection results for this session were reset",
+  "扩展后台重启后不会保留内存中的检测结果；切到目标标签页刷新或播放视频后再看。":
+    "Detection results are kept in memory only. Refresh or play a video in the target tab, then check again.",
+  "正在读取其他标签页…": "Reading other tabs…",
+  "其他标签页暂未检测到媒体": "No media detected in other tabs yet",
+  "切到目标标签页刷新或播放视频后，再打开本弹窗即可看到。":
+    "Refresh or play a video in the target tab, then reopen this popup.",
+  "无法跳转到该标签页，请手动切换。": "Could not switch to that tab. Please switch manually.",
+
+  // —— 多选与批量操作（FE-2 / FE-6）——
+  "批量下载操作": "Bulk download actions",
+  "已选 ": "Selected ",
+  " 条": "",
+  "点播 ": "VOD ",
+  " · 直播 ": " · Live ",
+  "全选": "Select all",
+  "取消全选": "Deselect all",
+  "下载所选": "Download selected",
+  "提交中…": "Submitting…",
+  "取消选择": "Clear selection",
+  "批量结果：成功 ": "Batch result: succeeded ",
+  " / 失败 ": " / failed ",
+  "展开失败详情": "Show failures",
+  "收起失败详情": "Hide failures",
+  "关闭汇总": "Dismiss summary",
+  "需会员": "Member only",
+  "选择此条目以便批量下载": "Select this item for bulk download",
+  "任务进行中，不能重复选择": "A task is running; cannot select again",
+  "正在保存，暂不可选择": "Saving in progress; selection unavailable",
+  "批量请求未被后台接受": "The batch request was not accepted by the background",
+  "未收到该条回执": "No receipt for this item",
+
+  // —— 并发设置（FE-4）——
+  "并发下载任务数": "Concurrent downloads",
+  "同时进行的点播下载数；直播录制单独占直播池，上限固定 2。":
+    "Concurrent VOD downloads. Live recording uses its own pool capped at 2.",
+  "默认（随档位）": "Default (follows tier)",
+  "恢复默认": "Reset to default",
+  "所选并发超过当前档位上限，已按 ": "The selected concurrency exceeds your tier cap; using ",
+  " 生效；存储保留你的选择，升级后自动恢复。":
+    ". Your choice is kept and will apply after upgrading.",
+  "当前档位：": "Current tier: ",
+  "，上限 ": ", cap ",
+  " 个点播任务；直播池固定 2。": " VOD tasks; live pool is fixed at 2.",
 };
