@@ -458,6 +458,15 @@ export default function App() {
   /** 并发设置（FE-4）：存储缺省时显示档位上限，不写默认值。 */
   const [vodConcurrency, setVodConcurrency] = useState<number | undefined>(undefined);
 
+  /** 仅音频（原格式，FE-5）：按资源 URL 记录开关，只在内存中保留。 */
+  const [audioOnlySelections, setAudioOnlySelections] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map()
+  );
+  const audioOnlyUrls = new Set<string>();
+  for (const [url, enabled] of audioOnlySelections) {
+    if (enabled) audioOnlyUrls.add(url);
+  }
+
   useEffect(() => {
     void chrome.storage.local.get([
       AUTO_NETWORK_DETECTION_KEY,
@@ -1387,7 +1396,12 @@ export default function App() {
 
   // 下载（tabId 来自卡片所在的标签页，跨标签页视图也能正确归档）
   const handleDownload = useCallback(
-    async (tabId: number, video: DetectedVideo, filenameStem: string) => {
+    async (
+      tabId: number,
+      video: DetectedVideo,
+      filenameStem: string,
+      audioOnly = false
+    ) => {
       setDownloadingId(video.id);
       setStatus(null);
 
@@ -1400,6 +1414,7 @@ export default function App() {
             url: video.url,
             sizeBytes: video.sizeBytes,
             filenameStem,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1418,12 +1433,13 @@ export default function App() {
             tabId,
             url: video.url,
             filenameStem,
-            videoRepresentationId:
-              selectedRepresentations.get(`${video.url}|video`) ??
-              null,
+            videoRepresentationId: audioOnly
+              ? null
+              : selectedRepresentations.get(`${video.url}|video`) ?? null,
             audioRepresentationId:
               selectedRepresentations.get(`${video.url}|audio`) ??
               null,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1442,7 +1458,10 @@ export default function App() {
             tabId,
             url: video.url,
             filenameStem,
-            variantUri: selectedVariants.get(video.url) ?? null,
+            variantUri: audioOnly
+              ? null
+              : selectedVariants.get(video.url) ?? null,
+            ...(audioOnly ? { audioOnly: true } : {}),
           })) as { ok?: boolean; error?: string };
 
           if (!result?.ok) {
@@ -1964,6 +1983,15 @@ export default function App() {
 
   const clearSelection = () => setSelection(new Map());
 
+  const toggleAudioOnly = (url: string, next: boolean) => {
+    setAudioOnlySelections((previous) => {
+      const map = new Map(previous);
+      if (next) map.set(url, true);
+      else map.delete(url);
+      return map;
+    });
+  };
+
   const toggleGroupCollapsed = (tabId: number) => {
     setCollapsedGroups((previous) => {
       const next = new Set(previous);
@@ -1981,7 +2009,13 @@ export default function App() {
 
   // 逐标签页提交；回执按 items 顺序解释，成功项移出选择集。
   const submitBulkDrafts = async (drafts: BulkDraft[]): Promise<BulkOutcome> => {
-    const context = { hlsResults, filenameDrafts, selectedVariants, selectedRepresentations };
+    const context = {
+      hlsResults,
+      filenameDrafts,
+      selectedVariants,
+      selectedRepresentations,
+      audioOnlyUrls,
+    };
     const failures: BulkFailure[] = [];
     const succeededKeys: string[] = [];
     let ok = 0;
@@ -2286,6 +2320,8 @@ export default function App() {
         onRetryBulkFailure={(failure) => void retryBulkFailure(failure)}
         onDismissBulkOutcome={() => setBulkOutcome(null)}
         msePlayback={msePlayback}
+        audioOnlyUrls={audioOnlyUrls}
+        onAudioOnlyChange={toggleAudioOnly}
         hasVideoElement={hasVideoElement}
         networkDetectionEnabled={networkOn}
         onEnableNetworkDetection={() => {

@@ -193,6 +193,45 @@ describe("bulkSelection 请求条目", () => {
       filenameDrafts: new Map([["https://cdn.test/a.mp4", "  自定义名  "]]),
     })).filenameStem).toBe("自定义名");
   });
+
+  it("仅音频（原格式）只对 hls / dash / mse 生效，live 与直链忽略", () => {
+    const hlsVideo = video();
+    const hlsDraft = createBulkDraft(1, hlsVideo, new Map());
+    expect(bulkItemFromDraft(hlsDraft, context({
+      audioOnlyUrls: new Set([hlsVideo.url]),
+    }))).toMatchObject({ kind: "hls", audioOnly: true, variantUri: null });
+
+    const dashVideo = video({ url: "https://cdn.test/movie.mpd", kind: "dash" });
+    const dashDraft = createBulkDraft(1, dashVideo, new Map());
+    expect(bulkItemFromDraft(dashDraft, context({
+      audioOnlyUrls: new Set([dashVideo.url]),
+      selectedRepresentations: new Map([
+        [`${dashVideo.url}|video`, "v-720"],
+        [`${dashVideo.url}|audio`, "a-128"],
+      ]),
+    }))).toMatchObject({
+      kind: "dash",
+      audioOnly: true,
+      videoRepresentationId: null,
+      audioRepresentationId: "a-128",
+    });
+
+    const mseVideo = video({ url: "https://cdn.test/mse.m4s", kind: "mse" });
+    const mseDraft = createBulkDraft(1, mseVideo, new Map());
+    expect(bulkItemFromDraft(mseDraft, context({
+      audioOnlyUrls: new Set([mseVideo.url]),
+    }))).toMatchObject({ kind: "mse", audioOnly: true });
+
+    const liveDraft = { ...createBulkDraft(2, video({ url: "https://cdn.test/live.m3u8" }), new Map()), kind: "live" as const };
+    expect(bulkItemFromDraft(liveDraft, context({
+      audioOnlyUrls: new Set([liveDraft.video.url]),
+    })).audioOnly).toBeUndefined();
+
+    const fileDraft = createBulkDraft(1, video({ url: "https://cdn.test/a.mp4", kind: "file" }), new Map());
+    expect(bulkItemFromDraft(fileDraft, context({
+      audioOnlyUrls: new Set([fileDraft.video.url]),
+    })).audioOnly).toBeUndefined();
+  });
 });
 
 describe("bulkSelection 分池与回执", () => {

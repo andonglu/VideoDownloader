@@ -407,4 +407,17 @@ export const EN: Record<string, string> = {
   "当前档位：": "Current tier: ",
   "，上限 ": ", cap ",
   " 个点播任务；直播池固定 2。": " VOD tasks; live pool is fixed at 2.",
+
+  // —— 仅音频（原格式，FE-5）——
+  "仅音频（原格式）": "Audio only (original format)",
+  "下载仅音频": "Download audio only",
+  "只保留音轨，保持源音频格式，不做转码。":
+    "Keep the audio track in its source format without transcoding.",
+  "只保留音轨，保持源音频格式": "Audio track only, source format kept",
+  "原音频": "Original audio",
+  "未发现独立音轨": "No separate audio track",
+  "清单中没有音频轨": "No audio track in the manifest",
+  "该分片没有独立音频轨": "No separate audio track in this segment",
+  "直播录制不支持仅音频": "Audio-only is unavailable for live recording",
+  "任务进行中，暂不可切换": "A task is running; cannot switch now",
 };

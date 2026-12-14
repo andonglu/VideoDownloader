@@ -1159,6 +1159,48 @@ body,
   gap: 6px;
 }
 
+/* —— 仅音频（原格式，FE-5）—— */
+.video-audio-only-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.video-audio-only-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid #d0d7de;
+  border-radius: 999px;
+  background: #f6f8fa;
+  color: #1f2328;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.video-audio-only-toggle input {
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
+
+.video-audio-only-row.is-disabled .video-audio-only-toggle {
+  color: #8c959f;
+  cursor: not-allowed;
+}
+
+.video-audio-only-row.is-disabled .video-audio-only-toggle input {
+  cursor: not-allowed;
+}
+
+.video-audio-only-reason {
+  color: #8c959f;
+  font-size: 11px;
+}
+
 .video-edit-filename {
   border: 1px solid #d0d7de;
   background: #f6f8fa;

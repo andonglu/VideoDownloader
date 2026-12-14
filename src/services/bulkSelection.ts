@@ -45,6 +45,8 @@ export interface BulkItemContext {
   filenameDrafts: ReadonlyMap<string, string>;
   selectedVariants: ReadonlyMap<string, string>;
   selectedRepresentations: ReadonlyMap<string, string>;
+  /** 用户开启了「仅音频（原格式）」的资源 URL（C-E）。 */
+  audioOnlyUrls?: ReadonlySet<string>;
 }
 
 /** 卡片展示层的直播判定窗口：最后一个分片的节目时间落在 10 分钟内。 */
@@ -113,7 +115,7 @@ export function createBulkDraft(
   };
 }
 
-/** 把选择项折算成 C-B 请求条目；不写 `audioOnly`（FE-5 未解锁）。 */
+/** 把选择项折算成 C-B 请求条目；`live` 忽略 `audioOnly`（C-E 第 3 条）。 */
 export function bulkItemFromDraft(
   draft: BulkDraft,
   context: BulkItemContext
@@ -122,6 +124,8 @@ export function bulkItemFromDraft(
   const filenameStem =
     context.filenameDrafts.get(video.url)?.trim() ||
     suggestedFilenameStem(video);
+  const audioOnly =
+    draft.kind !== "live" && context.audioOnlyUrls?.has(video.url) === true;
 
   if (draft.kind === "hls" || draft.kind === "live") {
     const selected = context.selectedVariants.get(video.url);
@@ -133,8 +137,13 @@ export function bulkItemFromDraft(
       kind: draft.kind,
       filenameStem,
       // 直播沿用卡片行为带上自动变体；普通 HLS 沿用单条下载的 null（后台自动）。
-      variantUri:
-        draft.kind === "live" ? selected ?? autoUri ?? null : selected ?? null,
+      // 仅音频时变体不再参与，显式置空交由 EXT-X-MEDIA 音轨决定。
+      variantUri: audioOnly
+        ? null
+        : draft.kind === "live"
+          ? selected ?? autoUri ?? null
+          : selected ?? null,
+      ...(audioOnly ? { audioOnly: true } : {}),
     };
   }
 
@@ -143,10 +152,21 @@ export function bulkItemFromDraft(
       url: video.url,
       kind: "dash",
       filenameStem,
-      videoRepresentationId:
-        context.selectedRepresentations.get(`${video.url}|video`) ?? null,
+      videoRepresentationId: audioOnly
+        ? null
+        : context.selectedRepresentations.get(`${video.url}|video`) ?? null,
       audioRepresentationId:
         context.selectedRepresentations.get(`${video.url}|audio`) ?? null,
+      ...(audioOnly ? { audioOnly: true } : {}),
+    };
+  }
+
+  if (draft.kind === "mse") {
+    return {
+      url: video.url,
+      kind: "mse",
+      filenameStem,
+      ...(audioOnly ? { audioOnly: true } : {}),
     };
   }
 

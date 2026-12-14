@@ -72,7 +72,7 @@ interface Props {
   ) => void;
   downloadTasks: Map<string, HlsDownloadTask>;
   downloadingId: string | null;
-  onDownload: (tabId: number, video: DetectedVideo, filenameStem: string) => void;
+  onDownload: (tabId: number, video: DetectedVideo, filenameStem: string, audioOnly: boolean) => void;
   onTaskAction: HlsTaskActionHandler;
   liveTasks: Map<string, LiveRecordingTask>;
   onLiveRecord: (
@@ -94,6 +94,10 @@ interface Props {
   onOpenTab?: (tabId: number) => void;
   allTabsResetNotice?: boolean;
   allTabsLoading?: boolean;
+
+  /** —— 仅音频（原格式，FE-5）—— */
+  audioOnlyUrls?: ReadonlySet<string>;
+  onAudioOnlyChange?: (url: string, next: boolean) => void;
 
   /** —— 多选与批量操作（FE-2 / FE-6）—— */
   selectedKeys?: ReadonlySet<string>;
@@ -160,6 +164,8 @@ export function VideoList({
   onOpenTab,
   allTabsResetNotice = false,
   allTabsLoading = false,
+  audioOnlyUrls = EMPTY_KEYS,
+  onAudioOnlyChange,
   selectedKeys = EMPTY_KEYS,
   onToggleSelect,
   onSelectAllVisible,
@@ -220,8 +226,8 @@ export function VideoList({
         }
         downloadTask={tasks.hls.get(video.url)}
         downloading={downloadingId === video.id}
-        onDownload={(item, stem) => {
-          if (cardTabId !== null) onDownload(cardTabId, item, stem);
+        onDownload={(item, stem, audioOnly) => {
+          if (cardTabId !== null) onDownload(cardTabId, item, stem, audioOnly);
         }}
         onTaskAction={onTaskAction}
         liveTask={tasks.live.get(video.url)}
@@ -231,6 +237,12 @@ export function VideoList({
         onLiveAction={onLiveAction}
         licenseTier={licenseTier}
         downloaded={downloadedUrls?.has(video.url) ?? false}
+        audioOnly={audioOnlyUrls.has(video.url)}
+        onAudioOnlyChange={
+          onAudioOnlyChange
+            ? (next) => onAudioOnlyChange(video.url, next)
+            : undefined
+        }
         onDismiss={onDismissVideo ? () => onDismissVideo(video.id) : undefined}
         onToggleSelect={toggleSelect}
         selected={selected}
