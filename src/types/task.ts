@@ -127,6 +127,36 @@ export interface GetAllUnifiedTasksResponse {
   tasks: UnifiedDownloadTask[];
 }
 
+/** 批量下载条目（阶段 1 C-B）。 */
+export interface BulkDownloadItem {
+  url: string;
+  kind: "file" | "hls" | "dash" | "mse" | "unknown";
+  filenameStem: string;
+  /** HLS 选中 Variant */
+  variantUri?: string | null;
+  /** DASH 视频 / 音频 Representation */
+  videoRepresentationId?: string | null;
+  audioRepresentationId?: string | null;
+  /** 仅音频（原格式）；阶段 1 后续批次透传，本批不做轨选择。 */
+  audioOnly?: boolean;
+}
+
+export interface BulkDownloadMessage {
+  type: "BULK_DOWNLOAD";
+  tabId: number;
+  items: BulkDownloadItem[];
+}
+
+export type BulkDownloadResult =
+  | { url: string; ok: true; taskId: string }
+  | { url: string; ok: false; error: string };
+
+export interface BulkDownloadResponse {
+  ok: true;
+  /** 与请求 items 一一对应，逐条独立回执。 */
+  results: BulkDownloadResult[];
+}
+
 /** 从包装后的任务读取共享字段，不修改原对象。 */
 export function unifiedTaskId(item: UnifiedDownloadTask): string {
   return item.task.id;
