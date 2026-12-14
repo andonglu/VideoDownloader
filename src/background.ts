@@ -84,7 +84,7 @@ import {
   DEFAULT_DOWNLOAD_FOLDER,
   DOWNLOAD_FOLDER_STORAGE_KEY,
   NAMING_RULES_STORAGE_KEY,
-  resolveDownloadFolder,
+  resolveNaming,
 } from "./services/namingRules";
 import { buildDownloadPath } from "./services/downloadPath";
 import {
@@ -2975,8 +2975,9 @@ async function startDirectDownload(
   extension?: "flv",
   requestedStem?: unknown
 ): Promise<DirectDownloadTask> {
-  const filename = fileNameFromUrl(sourceUrl, kind, extension, resolveFilenameStem(tabId, sourceUrl, requestedStem));
   await hydrateDownloadTasks();
+  const naming = await resolveTaskNaming(tabId, sourceUrl, requestedStem);
+  const filename = fileNameFromUrl(sourceUrl, kind, extension, naming.stem);
 
   const now = Date.now();
   const task: DirectDownloadTask = {
@@ -2987,7 +2988,7 @@ async function startDirectDownload(
     bytes: 0,
     requestedFilename: filename,
     filename,
-    downloadFolder: await resolveTaskFolder(sourceUrl),
+    downloadFolder: naming.folder,
     startAttemptId: null,
     startedAt: now,
     updatedAt: now,
@@ -3208,7 +3209,8 @@ async function startHlsDownload(
   clearHlsForSource(tabId, sourceUrl);
 
   const now = Date.now();
-  const downloadFolder = await resolveTaskFolder(sourceUrl);
+  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
+  const downloadFolder = naming.folder;
 
   const task: HlsDownloadTask = {
     id: `dl-${now.toString(36)}-${Math.random()
@@ -3216,7 +3218,7 @@ async function startHlsDownload(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
     downloadFolder,
     ...(audioOnly ? { audioOnly: true } : {}),
     url: sourceUrl,
@@ -3237,7 +3239,7 @@ async function startHlsDownload(
         taskId: task.id,
         tabId,
         sourceUrl,
-        filenameStem,
+        filenameStem: naming.stem,
         downloadFolder,
         audioOnly,
         variantUri,
@@ -3256,7 +3258,7 @@ async function startHlsDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
     downloadFolder,
     audioOnly,
     variantUri,
@@ -3292,7 +3294,8 @@ async function startLiveRecording(
   clearLiveForSource(tabId, sourceUrl);
 
   const now = Date.now();
-  const downloadFolder = await resolveTaskFolder(sourceUrl);
+  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
+  const downloadFolder = naming.folder;
 
   const task: LiveRecordingTask = {
     id: `live-${now.toString(36)}-${Math.random()
@@ -3300,7 +3303,7 @@ async function startLiveRecording(
       .slice(2, 8)}`,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
     downloadFolder,
     url: sourceUrl,
     status: "queued",
@@ -3323,7 +3326,7 @@ async function startLiveRecording(
         taskId: task.id,
         tabId,
         sourceUrl,
-        filenameStem,
+        filenameStem: naming.stem,
         downloadFolder,
         variantUri,
         startedAt: now,
@@ -3341,7 +3344,7 @@ async function startLiveRecording(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
+    filenameStem: naming.stem,
     downloadFolder,
     variantUri,
     priority,
@@ -3854,14 +3857,14 @@ async function startDashDownload(
 
   const now = Date.now();
   const taskId = `dash-${crypto.randomUUID()}`;
-  const downloadFolder = await resolveTaskFolder(sourceUrl);
+  const naming = await resolveTaskNaming(tabId, sourceUrl, filenameStem);
 
   const task: DashDownloadTask = {
     id: taskId,
     tabId,
     sourceUrl,
-    filenameStem,
-    downloadFolder,
+    filenameStem: naming.stem,
+    downloadFolder: naming.folder,
     status: "queued",
     videoRepresentationId: videoRepresentationId ?? undefined,
     audioRepresentationId: audioRepresentationId ?? undefined,
@@ -3888,8 +3891,8 @@ async function startDashDownload(
     mode: "start" as const,
     tabId,
     sourceUrl,
-    filenameStem,
-    downloadFolder,
+    filenameStem: naming.stem,
+    downloadFolder: naming.folder,
     audioOnly,
     videoRepresentationId,
     audioRepresentationId,
@@ -3968,12 +3971,18 @@ function safeHostname(url: string): string | undefined {
 }
 
 /**
- * 任务创建时解析一次下载目录（C-F）。
+ * 任务创建时解析一次命名（C-D / CORE-4）。
  *
- * 只影响后续任务：已入队任务的目录随记录持久化，不回溯新设置。
- * 读取失败不阻断下载，回退默认目录。
+ * `pageHost` 取该标签页 `frameId = 0` 的页面 URL；缺失/非 http(s) 时由
+ * CORE-3 自动跳过第一轮。`requestedStem`（用户手改）优先于规则解析结果。
+ * 结果随任务记录持久化，暂停/重启/重新导出不重新匹配。
  */
-async function resolveTaskFolder(sourceUrl: string): Promise<string> {
+async function resolveTaskNaming(
+  tabId: number,
+  sourceUrl: string,
+  requestedStem?: unknown
+): Promise<{ stem: string; folder: string }> {
+  const requested = cleanFilenameStem(requestedStem);
   let rules: unknown;
   let folder: unknown;
   try {
@@ -3984,15 +3993,40 @@ async function resolveTaskFolder(sourceUrl: string): Promise<string> {
     rules = stored[NAMING_RULES_STORAGE_KEY];
     folder = stored[DOWNLOAD_FOLDER_STORAGE_KEY];
   } catch {
-    return DEFAULT_DOWNLOAD_FOLDER;
+    return {
+      stem: requested || resolveFilenameStem(tabId, sourceUrl, undefined),
+      folder: DEFAULT_DOWNLOAD_FOLDER,
+    };
   }
 
-  return resolveDownloadFolder({
-    url: sourceUrl,
-    hostname: safeHostname(sourceUrl),
+  const state = tabMedia.get(tabId);
+  const pageUrl = state?.frames.get(0)?.url;
+  const aggregated = state ? aggregateTabMedia(state) : undefined;
+  const normalized = mediaUrl(sourceUrl);
+  const video = aggregated && normalized
+    ? aggregated.videos.find(
+        (candidate) => mediaUrl(candidate.url) === normalized
+      )
+    : undefined;
+
+  const naming = resolveNaming({
     rules,
-    downloadFolder: folder,
+    pageUrl,
+    mediaUrl: sourceUrl,
+    meta: {
+      videoTitle: video?.videoTitle,
+      // 未命中的资源保持既有「URL 兜底」行为，不把页面标题带进默认命名链。
+      pageTitle: video
+        ? aggregated?.pageTitle || video.filenamePageTitle || video.pageTitle
+        : undefined,
+      downloadFolder: folder,
+    },
   });
+
+  return {
+    stem: requested || naming.stem,
+    folder: naming.folder,
+  };
 }
 
 /** 批量下载去重策略：同批内按 `url + kind` 折叠，已存在的活动任务直接复用。 */
@@ -4066,7 +4100,6 @@ async function bulkDownload(
 ): Promise<BulkDownloadResponse> {
   await hydrateDownloadTasks();
   const media = await getTabMedia(tabId).catch(() => null);
-  const videos = media?.videos ?? [];
 
   const results: BulkDownloadResult[] = [];
   const batch = new Map<string, BulkDownloadResult>();
@@ -4075,6 +4108,8 @@ async function bulkDownload(
     const item = (raw ?? {}) as Partial<BulkDownloadItem>;
     const url = typeof item.url === "string" ? mediaUrl(item.url) : null;
     const kind = item.kind;
+    // 跨标签页批量：逐条归属标签页；缺省继承消息级 tabId（C-B）。
+    const itemTabId = validTabId(item.tabId) ? item.tabId : tabId;
 
     if (!url) {
       results.push({
@@ -4119,37 +4154,42 @@ async function bulkDownload(
     }
 
     try {
-      const detected = videos.find((video) => mediaUrl(video.url) === url);
+      const itemMedia = itemTabId === tabId
+        ? media
+        : await getTabMedia(itemTabId).catch(() => null);
+      const detected = (itemMedia?.videos ?? []).find(
+        (video) => mediaUrl(video.url) === url
+      );
       let taskId: string;
 
       if (kind === "hls") {
         const task = await startHlsDownload(
-          tabId,
+          itemTabId,
           url,
           item.variantUri ? String(item.variantUri) : null,
           0,
-          resolveFilenameStem(tabId, url, item.filenameStem),
+          item.filenameStem ?? "",
           item.audioOnly === true
         );
         taskId = task.id;
       } else if (kind === "dash") {
         const task = await startDashDownload(
-          tabId,
+          itemTabId,
           url,
           item.videoRepresentationId ? String(item.videoRepresentationId) : null,
           item.audioRepresentationId ? String(item.audioRepresentationId) : null,
           0,
-          resolveFilenameStem(tabId, url, item.filenameStem),
+          item.filenameStem ?? "",
           item.audioOnly === true
         );
         taskId = task.taskId;
       } else if (kind === "live") {
         const task = await startLiveRecording(
-          tabId,
+          itemTabId,
           url,
           item.variantUri ? String(item.variantUri) : null,
           0,
-          resolveFilenameStem(tabId, url, item.filenameStem)
+          item.filenameStem ?? ""
         );
         taskId = task.id;
       } else if (kind === "mse") {
@@ -4158,11 +4198,11 @@ async function bulkDownload(
           throw new Error("缺少 MSE 分片大小，请重新检测后再试");
         }
         const task = await startMseDownload(
-          tabId,
+          itemTabId,
           url,
           sizeBytes!,
           0,
-          resolveFilenameStem(tabId, url, item.filenameStem),
+          item.filenameStem ?? "",
           item.audioOnly === true
         );
         taskId = task.taskId;
@@ -4174,7 +4214,7 @@ async function bulkDownload(
           );
         }
         const task = await startDirectDownload(
-          tabId,
+          itemTabId,
           url,
           kind,
           detected?.format === "flv" ? "flv" : undefined,
@@ -5154,7 +5194,7 @@ chrome.runtime.onMessage.addListener(
           sourceUrl,
           variantUri,
           readPriority(message.priority),
-          resolveFilenameStem(tabId, sourceUrl, message.filenameStem)
+          message.filenameStem
         );
         return { ok: true, task };
       })().then(sendResponse, (error) =>
@@ -5305,7 +5345,7 @@ chrome.runtime.onMessage.addListener(
         sourceUrl,
         variantUri,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem),
+        message.filenameStem,
         message.audioOnly === true
       )
         .then((task) => {
@@ -5375,7 +5415,7 @@ chrome.runtime.onMessage.addListener(
         videoRepresentationId,
         audioRepresentationId,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem),
+        message.filenameStem,
         message.audioOnly === true
       )
         .then((result) => {
@@ -5405,7 +5445,7 @@ chrome.runtime.onMessage.addListener(
         sourceUrl,
         sizeBytes,
         readPriority(message.priority),
-        resolveFilenameStem(tabId, sourceUrl, message.filenameStem),
+        message.filenameStem,
         message.audioOnly === true
       )
         .then((result) => {

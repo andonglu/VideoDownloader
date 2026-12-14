@@ -4,9 +4,11 @@
  * 纯函数：不读写 chrome.storage，也不依赖 DOM。Background / 设置面板把
  * `namingRules`、`downloadFolder` 的原始存储值交给本模块解析。
  *
- * 解析顺序（C-D）：最长 hostname 匹配 → 规则 source；未命中 → 现有
- * `suggestedFilenameStem`。结果一律经 `cleanFilenameStem` 清洗，空结果回落
- * `"video"`；目录非法或为空时回落 `downloadFolder`，再回落默认目录。
+ * 解析顺序（C-D）：先用标签页顶层页面域名（`pageHost`）匹配，命中即停；
+ * 未命中再用媒体域名（`mediaHost`）匹配。同轮精确/父域取最长，不跨轮比较
+ * 长度。未命中任何规则 → 现有 `suggestedFilenameStem`。结果一律经
+ * `cleanFilenameStem` 清洗，空结果回落 `"video"`；目录非法或为空时回落
+ * `downloadFolder`，再回落默认目录。
  */
 import {
   cleanFilenameStem,
@@ -55,23 +57,25 @@ export interface NamingRule {
   folder?: string;
 }
 
-export interface NamingContext {
-  url: string;
-  /** 页面 hostname；缺省从 url 推导 */
-  hostname?: string;
+export interface NamingMeta {
   videoTitle?: string | null;
   pageTitle?: string;
   quality?: string | number;
   index?: number;
   /** {date} 的基准时间；缺省 Date.now() */
   now?: number;
+  /** `chrome.storage.local.downloadFolder` 的原始值（规则 folder 未命中时使用） */
+  downloadFolder?: unknown;
 }
 
-export interface ResolveNamingInput extends NamingContext {
+export interface ResolveNamingInput {
   /** `chrome.storage.local.namingRules` 的原始值 */
   rules?: unknown;
-  /** `chrome.storage.local.downloadFolder` 的原始值 */
-  downloadFolder?: unknown;
+  /** 标签页顶层页面 URL；缺失/非 http(s) 时跳过第一轮 */
+  pageUrl?: string | null;
+  /** 媒体资源 URL */
+  mediaUrl: string;
+  meta?: NamingMeta;
 }
 
 export interface NamingResolution {
@@ -147,20 +151,37 @@ export function matchNamingRule(
 }
 
 /**
- * 只解析下载目录（CORE-4 任务创建时调用）。
+ * 两轮匹配（C-D）：pageHost 优先、命中即停；未命中再用 mediaHost。
+ *
+ * 同轮内由 `matchNamingRule` 取最长 hostname；两轮之间不比较长度。
+ */
+export function findNamingRule(input: {
+  rules?: unknown;
+  pageUrl?: string | null;
+  mediaUrl?: string | null;
+}): { rule?: NamingRule; pageHost: string; mediaHost: string } {
+  const rules = normalizeNamingRules(input.rules);
+  const pageHost = httpHostname(input.pageUrl);
+  const mediaHost = httpHostname(input.mediaUrl);
+
+  const pageRule = pageHost ? matchNamingRule(rules, pageHost) : undefined;
+  const rule = pageRule ?? (mediaHost ? matchNamingRule(rules, mediaHost) : undefined);
+
+  return { rule, pageHost, mediaHost };
+}
+
+/**
+ * 只解析下载目录（任务创建时调用）。
  *
  * 规则 `folder` > `downloadFolder` > 默认目录；非法或空值逐级回落。
  */
 export function resolveDownloadFolder(input: {
-  url?: string;
-  hostname?: string;
   rules?: unknown;
+  pageUrl?: string | null;
+  mediaUrl?: string | null;
   downloadFolder?: unknown;
 }): string {
-  const hostname =
-    normalizeHostname(input.hostname) || safeHostname(input.url ?? "");
-  const rule = matchNamingRule(normalizeNamingRules(input.rules), hostname);
-
+  const { rule } = findNamingRule(input);
   return (
     normalizeDownloadFolder(rule?.folder) ??
     normalizeDownloadFolder(input.downloadFolder) ??
@@ -168,9 +189,13 @@ export function resolveDownloadFolder(input: {
   );
 }
 
-function safeHostname(url: string): string {
+/** 只接受 http(s) 页面/媒体地址；其它协议返回空串（跳过该轮）。 */
+function httpHostname(url: unknown): string {
+  if (typeof url !== "string" || !url.trim()) return "";
   try {
-    return new URL(url).hostname;
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return normalizeHostname(parsed.hostname);
   } catch {
     return "";
   }
@@ -195,18 +220,27 @@ function formatDate(now: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+interface NamingContext {
+  mediaUrl: string;
+  pageHost: string;
+  mediaHost: string;
+  meta: NamingMeta;
+}
+
 function templateVariables(context: NamingContext): Record<NamingVariable, string> {
+  const { meta } = context;
   const now =
-    typeof context.now === "number" && Number.isFinite(context.now)
-      ? context.now
+    typeof meta.now === "number" && Number.isFinite(meta.now)
+      ? meta.now
       : Date.now();
   return {
-    title: context.videoTitle ?? "",
-    pageTitle: context.pageTitle ? stripPageTitleSuffix(context.pageTitle) : "",
-    site: normalizeHostname(context.hostname) || safeHostname(context.url),
+    title: meta.videoTitle ?? "",
+    pageTitle: meta.pageTitle ? stripPageTitleSuffix(meta.pageTitle) : "",
+    // {site} 取 pageHost；页面不可用时回退媒体域名。
+    site: context.pageHost || context.mediaHost,
     date: formatDate(now),
-    quality: context.quality === undefined ? "" : String(context.quality),
-    index: Number.isInteger(context.index) ? String(context.index) : "",
+    quality: meta.quality === undefined ? "" : String(meta.quality),
+    index: Number.isInteger(meta.index) ? String(meta.index) : "",
   };
 }
 
@@ -224,11 +258,13 @@ export function applyNamingTemplate(
 function ruleStem(rule: NamingRule, context: NamingContext): string {
   switch (rule.source) {
     case "video-title":
-      return cleanFilenameStem(context.videoTitle);
+      return cleanFilenameStem(context.meta.videoTitle);
     case "page-title":
-      return cleanFilenameStem(stripPageTitleSuffix(context.pageTitle ?? ""));
+      return cleanFilenameStem(
+        stripPageTitleSuffix(context.meta.pageTitle ?? "")
+      );
     case "url":
-      return cleanFilenameStem(urlBasename(context.url));
+      return cleanFilenameStem(urlBasename(context.mediaUrl));
     case "template":
       return cleanFilenameStem(
         applyNamingTemplate(rule.template ?? "", templateVariables(context))
@@ -238,22 +274,29 @@ function ruleStem(rule: NamingRule, context: NamingContext): string {
 
 /** 解析文件名主体与下载目录；命中规则后不再借用默认命名链。 */
 export function resolveNaming(input: ResolveNamingInput): NamingResolution {
-  const hostname = normalizeHostname(input.hostname) || safeHostname(input.url);
-  const rule = matchNamingRule(normalizeNamingRules(input.rules), hostname);
+  const mediaUrl =
+    typeof input.mediaUrl === "string" ? input.mediaUrl.trim() : "";
+  const meta = input.meta ?? {};
+  const { rule, pageHost, mediaHost } = findNamingRule({
+    rules: input.rules,
+    pageUrl: input.pageUrl,
+    mediaUrl,
+  });
 
+  const context: NamingContext = { mediaUrl, pageHost, mediaHost, meta };
   const rawStem = rule
-    ? ruleStem(rule, input)
+    ? ruleStem(rule, context)
     : suggestedFilenameStem({
-        url: input.url,
-        videoTitle: input.videoTitle,
-        filenamePageTitle: input.pageTitle,
+        url: mediaUrl,
+        videoTitle: meta.videoTitle,
+        filenamePageTitle: meta.pageTitle,
       });
 
   return {
     stem: cleanFilenameStem(rawStem) || DEFAULT_FILENAME_STEM,
     folder:
       normalizeDownloadFolder(rule?.folder) ??
-      normalizeDownloadFolder(input.downloadFolder) ??
+      normalizeDownloadFolder(meta.downloadFolder) ??
       DEFAULT_DOWNLOAD_FOLDER,
   };
 }

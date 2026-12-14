@@ -135,6 +135,8 @@ export interface BulkDownloadItem {
   url: string;
   kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
+  /** 归属标签页；缺省继承消息级 tabId（供 C-D 解析 pageHost）。 */
+  tabId?: number;
   /** HLS / live（录制变体） */
   variantUri?: string | null;
   /** DASH 视频 / 音频 Representation */

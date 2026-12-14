@@ -141,8 +141,7 @@ import {
   resetLicenseStateForTests,
   resetPersistedHydrateStateForTests,
   upsertNetworkMedia,
-} from "./background";
-import { LICENSE_STORAGE_KEY, VOD_CONCURRENCY_STORAGE_KEY } from "./services/license";
+} from "./background";import { LICENSE_STORAGE_KEY, VOD_CONCURRENCY_STORAGE_KEY } from "./services/license";
 import type { DetectedVideo, GetAllTabMediaResponse, VideoQueryResponse } from "./types/video";
 import {
   closeHlsStorage,
@@ -603,6 +602,115 @@ describe("后台媒体聚合", () => {
       audioOnly: true,
       downloadFolder: "VideoDownloader",
     }));
+  });
+
+  it("CORE-4 按 pageHost 解析并冻结命名，改设置后重启不重算", async () => {
+    await seedLicenseTier("member");
+    mockQueueOffscreen();
+    const page = frame(0, "yt-doc", "https://www.youtube.com/watch?v=1");
+    env.frames.set(tabId, [page]);
+    env.chromeMock.storage.local._data.namingRules = [
+      { hostname: "www.youtube.com", source: "page-title", folder: "Site/Shows" },
+      { hostname: "googlevideo.com", source: "video-title", folder: "CDN" },
+    ];
+    const media = "https://rr1---sn-xx.googlevideo.com/videoplayback.m3u8";
+
+    try {
+      await push(page, report(page, [video(media)], "页面标题 - YouTube"));
+
+      const started = await send({
+        type: "START_HLS_DOWNLOAD",
+        tabId,
+        url: media,
+        filenameStem: "",
+      }) as { ok: boolean; task: { id: string; filenameStem?: string; downloadFolder?: string } };
+
+      expect(started.ok).toBe(true);
+      expect(started.task).toMatchObject({
+        filenameStem: "页面标题",
+        downloadFolder: "Site/Shows",
+      });
+      expect(await getTask(started.task.id)).toMatchObject({
+        filenameStem: "页面标题",
+        downloadFolder: "Site/Shows",
+      });
+
+      // 修改规则后暂停/重启：任务记录中的命名不重新匹配。
+      env.chromeMock.storage.local._data.namingRules = [
+        { hostname: "www.youtube.com", source: "video-title", folder: "Changed" },
+      ];
+      await send({ type: "PAUSE_HLS_DOWNLOAD", tabId, taskId: started.task.id });
+
+      await resetPersistedHydrateStateForTests({ clearIdb: false });
+      resetDefaultTaskQueue({ vodConcurrency: 1 });
+      const listed = await send({ type: "GET_ALL_DOWNLOAD_TASKS" }) as {
+        tasks?: Array<{ id: string; filenameStem?: string; downloadFolder?: string }>;
+      };
+      expect(listed.tasks?.find((task) => task.id === started.task.id)).toMatchObject({
+        filenameStem: "页面标题",
+        downloadFolder: "Site/Shows",
+      });
+    } finally {
+      delete env.chromeMock.storage.local._data.namingRules;
+    }
+  });
+
+  it("C-B 跨标签页批量逐条按 item.tabId 解析 pageHost", async () => {
+    await seedLicenseTier("member", { vodConcurrency: 2 });
+    mockQueueOffscreen();
+
+    const tabA = 910;
+    const tabB = 911;
+    const pageA = frame(0, "a-doc", "https://a-site.test/watch");
+    const pageB = frame(0, "b-doc", "https://b-site.test/watch");
+    env.frames.set(tabA, [pageA]);
+    env.frames.set(tabB, [pageB]);
+    env.chromeMock.storage.local._data.namingRules = [
+      { hostname: "a-site.test", source: "template", template: "{site}", folder: "A" },
+      { hostname: "b-site.test", source: "template", template: "{site}", folder: "B" },
+    ];
+
+    try {
+      for (const [tab, page, suffix] of [
+        [tabA, pageA, "a"],
+        [tabB, pageB, "b"],
+      ] as const) {
+        await upsertNetworkMedia(
+          { tabId: tab, frameId: 0, documentId: page.documentId },
+          video(`https://cdn-${suffix}.test/${suffix}.m3u8`)
+        );
+      }
+
+      const response = await send({
+        type: "BULK_DOWNLOAD",
+        tabId: tabA,
+        items: [
+          { url: `https://cdn-a.test/a.m3u8`, kind: "hls", filenameStem: "", tabId: tabA },
+          { url: `https://cdn-b.test/b.m3u8`, kind: "hls", filenameStem: "", tabId: tabB },
+          // 缺省继承消息级 tabId（tabA）
+          { url: `https://cdn-a.test/inherit.m3u8`, kind: "hls", filenameStem: "" },
+        ],
+      }) as { ok: boolean; results: Array<{ ok: boolean; taskId?: string }> };
+
+      expect(response.ok).toBe(true);
+      expect(response.results.every((item) => item.ok)).toBe(true);
+
+      const listed = await send({ type: "GET_ALL_DOWNLOAD_TASKS" }) as {
+        tasks?: Array<{ id: string; filenameStem?: string; downloadFolder?: string }>;
+      };
+      const byId = new Map((listed.tasks ?? []).map((task) => [task.id, task]));
+
+      const [a, b, inherited] = response.results.map((item) => byId.get(item.taskId!));
+      expect(a).toMatchObject({ filenameStem: "a-site.test", downloadFolder: "A" });
+      expect(b).toMatchObject({ filenameStem: "b-site.test", downloadFolder: "B" });
+      expect(inherited).toMatchObject({ filenameStem: "a-site.test", downloadFolder: "A" });
+    } finally {
+      delete env.chromeMock.storage.local._data.namingRules;
+      env.frames.delete(tabA);
+      env.frames.delete(tabB);
+      env.tabRemoved[0](tabA);
+      env.tabRemoved[0](tabB);
+    }
   });
 
   it("重查时按文档寻址，部分帧不可注入仍返回活动帧结果", async () => {

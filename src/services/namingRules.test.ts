@@ -147,22 +147,21 @@ describe("resolveNaming", () => {
     expect(
       resolveNaming({
         rules,
-        url: "https://other.test/movie.m3u8",
-        videoTitle: "Video Title",
-        pageTitle: "Page - YouTube",
+        mediaUrl: "https://other.test/movie.m3u8",
+        meta: { videoTitle: "Video Title", pageTitle: "Page - YouTube" },
       }).stem
     ).toBe("Video Title");
 
     expect(
       resolveNaming({
         rules,
-        url: "https://other.test/movie.m3u8",
-        pageTitle: "Page - YouTube",
+        mediaUrl: "https://other.test/movie.m3u8",
+        meta: { pageTitle: "Page - YouTube" },
       }).stem
     ).toBe("Page");
 
     expect(
-      resolveNaming({ rules, url: "https://other.test/movie.m3u8" }).stem
+      resolveNaming({ rules, mediaUrl: "https://other.test/movie.m3u8" }).stem
     ).toBe("movie");
   });
 
@@ -170,11 +169,8 @@ describe("resolveNaming", () => {
     expect(
       resolveNaming({
         rules,
-        url: "https://x.a.example.com/watch",
-        videoTitle: "Ep 1",
-        quality: "720p",
-        index: 3,
-        now: NOW,
+        mediaUrl: "https://x.a.example.com/watch",
+        meta: { videoTitle: "Ep 1", quality: "720p", index: 3, now: NOW },
       })
     ).toEqual({ stem: `Ep 1-720p-3-${TODAY}`, folder: "Shows" });
   });
@@ -183,23 +179,23 @@ describe("resolveNaming", () => {
     expect(
       resolveNaming({
         rules,
-        url: "https://example.com/watch",
-        videoTitle: "  My: Video  ",
+        mediaUrl: "https://example.com/watch",
+        meta: { videoTitle: "  My: Video  " },
       }).stem
     ).toBe("My_ Video");
 
     expect(
       resolveNaming({
         rules: [{ hostname: "example.com", source: "page-title" }],
-        url: "https://example.com/watch",
-        pageTitle: "Show - YouTube",
+        mediaUrl: "https://example.com/watch",
+        meta: { pageTitle: "Show - YouTube" },
       }).stem
     ).toBe("Show");
 
     expect(
       resolveNaming({
         rules: [{ hostname: "example.com", source: "url" }],
-        url: "https://example.com/path/My%20Clip.mp4?quality=1",
+        mediaUrl: "https://example.com/path/My%20Clip.mp4?quality=1",
       }).stem
     ).toBe("My Clip");
   });
@@ -208,23 +204,23 @@ describe("resolveNaming", () => {
     expect(
       resolveNaming({
         rules: [{ hostname: "example.com", source: "template", template: "{title}{quality}" }],
-        url: "https://example.com/watch",
+        mediaUrl: "https://example.com/watch",
       }).stem
     ).toBe("video");
 
     expect(
       resolveNaming({
         rules,
-        url: "https://example.com/watch",
-        videoTitle: "a".repeat(200),
+        mediaUrl: "https://example.com/watch",
+        meta: { videoTitle: "a".repeat(200) },
       }).stem
     ).toHaveLength(180);
 
     expect(
       resolveNaming({
         rules,
-        url: "https://example.com/watch",
-        videoTitle: "CON",
+        mediaUrl: "https://example.com/watch",
+        meta: { videoTitle: "CON" },
       }).stem
     ).toBe("_CON");
   });
@@ -233,24 +229,24 @@ describe("resolveNaming", () => {
     expect(
       resolveNaming({
         rules: [{ hostname: "example.com", source: "url", folder: "RuleDir" }],
-        downloadFolder: "SettingDir",
-        url: "https://example.com/a.mp4",
+        mediaUrl: "https://example.com/a.mp4",
+        meta: { downloadFolder: "SettingDir" },
       }).folder
     ).toBe("RuleDir");
 
     expect(
       resolveNaming({
         rules: [{ hostname: "example.com", source: "url", folder: ".." }],
-        downloadFolder: " SettingDir ",
-        url: "https://example.com/a.mp4",
+        mediaUrl: "https://example.com/a.mp4",
+        meta: { downloadFolder: " SettingDir " },
       }).folder
     ).toBe("SettingDir");
 
     expect(
       resolveNaming({
         rules,
-        downloadFolder: "/abs",
-        url: "https://example.com/a.mp4",
+        mediaUrl: "https://example.com/a.mp4",
+        meta: { downloadFolder: "/abs" },
       }).folder
     ).toBe(DEFAULT_DOWNLOAD_FOLDER);
   });
@@ -262,9 +258,99 @@ describe("resolveNaming", () => {
           { hostname: "", source: "video-title" },
           { hostname: "example.com", source: "unknown" },
         ],
-        url: "https://example.com/path/clip.webm",
+        mediaUrl: "https://example.com/path/clip.webm",
       }).stem
     ).toBe("clip");
+  });
+});
+
+describe("两轮 hostname 匹配（C-D 定稿）", () => {
+  const page = "https://www.youtube.com/watch?v=1";
+  const media = "https://rr1---sn-xx.googlevideo.com/videoplayback.m3u8";
+
+  it("页面规则压过 CDN 规则，不跨轮比较长度", () => {
+    const both = resolveNaming({
+      rules: [
+        { hostname: "googlevideo.com", source: "video-title" },
+        { hostname: "youtube.com", source: "page-title" },
+      ],
+      pageUrl: page,
+      mediaUrl: media,
+      meta: { videoTitle: "视频标题", pageTitle: "页面标题 - YouTube" },
+    });
+
+    expect(both).toEqual({ stem: "页面标题", folder: DEFAULT_DOWNLOAD_FOLDER });
+  });
+
+  it("页面规则未命中时才用媒体域名规则", () => {
+    expect(
+      resolveNaming({
+        rules: [{ hostname: "googlevideo.com", source: "video-title" }],
+        pageUrl: page,
+        mediaUrl: media,
+        meta: { videoTitle: "CDN 标题" },
+      }).stem
+    ).toBe("CDN 标题");
+  });
+
+  it("同轮取最长 hostname", () => {
+    expect(
+      resolveNaming({
+        rules: [
+          { hostname: "youtube.com", source: "page-title" },
+          { hostname: "www.youtube.com", source: "video-title" },
+        ],
+        pageUrl: page,
+        mediaUrl: media,
+        meta: { videoTitle: "最长命中", pageTitle: "较短命中" },
+      }).stem
+    ).toBe("最长命中");
+  });
+
+  it("pageUrl 缺失或非 http(s) 时跳过第一轮", () => {
+    const rules = [
+      { hostname: "youtube.com", source: "page-title" },
+      { hostname: "googlevideo.com", source: "video-title" },
+    ];
+
+    for (const pageUrl of [undefined, "", "about:blank", "chrome://extensions", "not-a-url"]) {
+      expect(
+        resolveNaming({
+          rules,
+          pageUrl,
+          mediaUrl: media,
+          meta: { videoTitle: "媒体标题", pageTitle: "页面标题" },
+        }).stem
+      ).toBe("媒体标题");
+    }
+  });
+
+  it("模板 {site} 取 pageHost，页面不可用时取 mediaHost", () => {
+    const pageTemplate = [{ hostname: "youtube.com", source: "template" as const, template: "{site}" }];
+    const mediaTemplate = [{ hostname: "googlevideo.com", source: "template" as const, template: "{site}" }];
+
+    expect(
+      resolveNaming({ rules: pageTemplate, pageUrl: page, mediaUrl: media }).stem
+    ).toBe("www.youtube.com");
+
+    expect(
+      resolveNaming({ rules: mediaTemplate, mediaUrl: media }).stem
+    ).toBe("rr1---sn-xx.googlevideo.com");
+  });
+
+  it("同轮规则数字与顺序不影响命中（取最长而非首个）", () => {
+    expect(
+      resolveNaming({
+        rules: [
+          { hostname: "www.youtube.com", source: "video-title" },
+          { hostname: "youtube.com", source: "page-title" },
+          { hostname: "m.youtube.com", source: "url" },
+        ],
+        pageUrl: "https://m.youtube.com/watch?v=1",
+        mediaUrl: media,
+        meta: { videoTitle: "视频", pageTitle: "页面" },
+      }).stem
+    ).toBe("videoplayback");
   });
 });
 
@@ -274,7 +360,7 @@ describe("resolveDownloadFolder（CORE-4）", () => {
       resolveDownloadFolder({
         rules: [{ hostname: "example.com", source: "url", folder: "RuleDir" }],
         downloadFolder: "SettingDir",
-        url: "https://www.example.com/a.mp4",
+        mediaUrl: "https://www.example.com/a.mp4",
       })
     ).toBe("RuleDir");
 
@@ -282,7 +368,7 @@ describe("resolveDownloadFolder（CORE-4）", () => {
       resolveDownloadFolder({
         rules: [{ hostname: "example.com", source: "url", folder: ".." }],
         downloadFolder: " SettingDir ",
-        url: "https://www.example.com/a.mp4",
+        mediaUrl: "https://www.example.com/a.mp4",
       })
     ).toBe("SettingDir");
 
@@ -290,26 +376,31 @@ describe("resolveDownloadFolder（CORE-4）", () => {
       resolveDownloadFolder({
         rules: [],
         downloadFolder: "/abs",
-        url: "https://www.example.com/a.mp4",
+        mediaUrl: "https://www.example.com/a.mp4",
       })
     ).toBe(DEFAULT_DOWNLOAD_FOLDER);
   });
 
-  it("只解析目录，不需要文件名来源字段", () => {
+  it("页面域名规则优先于媒体域名规则", () => {
     expect(
       resolveDownloadFolder({
-        rules: [{ hostname: "example.com", source: "template", folder: "T" }],
-        url: "https://example.com/a.mp4",
+        rules: [
+          { hostname: "googlevideo.com", source: "url", folder: "CDN" },
+          { hostname: "youtube.com", source: "url", folder: "Site" },
+        ],
+        pageUrl: "https://www.youtube.com/watch",
+        mediaUrl: "https://rr1.googlevideo.com/a.m3u8",
       })
-    ).toBe("T");
+    ).toBe("Site");
   });
 
-  it("非法 hostname / url 回落 downloadFolder", () => {
+  it("页面 URL 非法时回落媒体域名与 downloadFolder", () => {
     expect(
       resolveDownloadFolder({
         rules: [{ hostname: "example.com", source: "url", folder: "RuleDir" }],
         downloadFolder: "SettingDir",
-        url: "not-a-url",
+        pageUrl: "chrome://extensions",
+        mediaUrl: "not-a-url",
       })
     ).toBe("SettingDir");
   });
