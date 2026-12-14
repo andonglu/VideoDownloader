@@ -130,12 +130,15 @@ interface NamingRule {
 - 任务记录：HLS/DASH/Direct 任务增加可选 `audioOnly?: boolean`，缺省即现有行为；**不升 IndexedDB 版本**。
 - **导出后缀（按模式区分，终稿）**：
 
-| 场景 | fMP4 音轨 | TS 音轨 | 裸 AAC 分片 |
+| 场景（判定键：本次导出是否会产生视频产物） | fMP4 音轨 | TS 音轨 | 裸 AAC 分片 |
 | --- | --- | --- | --- |
-| `audioOnly: true`（仅音频，无视频产物） | `<stem>.m4a` | `<stem>.audio.ts` | `<stem>.aac` |
-| 双轨下载但未复用、音轨单独另存（`audioOnly` 未开启） | `<stem>.audio.m4a`（**保持既有**） | `<stem>.audio.ts`（保持既有） | — |
+| 无视频产物：`audioOnly: true` | `<stem>.m4a` | `<stem>.audio.ts` | `<stem>.aac` |
+| 无视频产物：源本身纯音频（如 DASH 仅有 audio AdaptationSet），未显式开启 `audioOnly` | `<stem>.m4a` | `<stem>.audio.ts` | `<stem>.aac` |
+| 有视频产物且音轨单独另存（双轨未复用、`audioOnly` 未开启） | `<stem>.audio.m4a`（**保持既有**） | `<stem>.audio.ts`（保持既有） | `<stem>.audio.aac`（确认沿用） |
 
   规则理由：`.m4a` 自身即纯音频容器语义，无需再挂 `.audio`；`.ts` 不能自证是音轨，保留 `.audio` 标记避免与视频 TS 混淆。双轨回退会产生同名视频产物（`.ts`/`.mp4`），`.audio` 标记是防撞名手段，必须保留。
+- **裸 AAC 双轨另存为 `.audio.aac`（逐字确认）**：此处 `.audio` 是**模式标记**（让「仅音频」与「双轨另存」在文件名上可区分），不是防撞名——视频产物不会产出 `.aac`。取舍上「双轨另存一律带 `.audio`」的一致性优先于「能省则省」，也避免改动既有落盘名。
+- **DASH 纯音频清单自动落 `.m4a`（逐字确认）**：源本身无视频轨时，即便 `audioOnly` 为 `false`，也按「无视频产物」命名 `<stem>.m4a`。UI 需标注为「纯音频源」，不得暗示用户开启了「仅音频」开关；任务记录可保持 `audioOnly: false`，后缀只由产物维度决定。
 - **e2e 影响**：`e2e/v025c.mjs` C2 属「双轨未复用、音轨另存」场景，`podcast.audio.m4a` 断言**不在本次改动范围**，红线无例外；若实现把双轨回退也改成了 `.m4a`，属实现偏差，需回退。
 - 文案：统一「仅音频（原格式）」，不得出现 `.mp3` 承诺。
 
@@ -386,15 +389,16 @@ M4 收尾
 
 #### MED-4 导出后缀与完整性
 
-- **目标**：按 C-E 两模式规则确定后缀：仅音频为 `.m4a` / `.audio.ts` / `.aac`；双轨回退保持 `.audio.m4a` / `.audio.ts` 不变。同时保证完整性校验与单次保存语义不变。
+- **目标**：按 C-E 规则（判定键＝是否产生视频产物）确定后缀：无视频产物为 `.m4a` / `.audio.ts` / `.aac`；有视频产物且音轨另存为 `.audio.m4a` / `.audio.ts` / `.audio.aac` 不变。同时保证完整性校验与单次保存语义不变。
 - **涉及**：`src/services/downloadPath.ts`（与 CORE-4 共用）、`src/offscreen.ts`、`src/services/exportReconcile.ts`。
 - **接口**：C-E、C-F。
 - **依赖**：CORE-3、CORE-4。
 - **规模**：S。
 - **验收**：
   - `audioOnly: true` 的 fMP4 音轨导出为 `<stem>.m4a`；TS 音轨 `.audio.ts`；裸 AAC `.aac`。
-  - **双轨回退不变**：视频 + 独立音轨分别导出时仍为 `<stem>.audio.m4a` / `<stem>.audio.ts`，`e2e/v025c.mjs` 的 `podcast.audio.m4a` 断言原样通过。
-  - 后缀只由「是否仅音频 + 源容器」决定，不受命名规则、目录设置影响。
+  - **双轨回退不变**：视频 + 独立音轨分别导出时仍为 `<stem>.audio.m4a` / `<stem>.audio.ts` / `<stem>.audio.aac`（裸 AAC 保留 `.audio` 模式标记），`e2e/v025c.mjs` 的 `podcast.audio.m4a` 断言原样通过。
+  - **纯音频源**：DASH 仅有 audio AdaptationSet 时，`audioOnly: false` 也落 `<stem>.m4a`；任务记录仍为 `audioOnly: false`，UI 标注「纯音频源」。
+  - 后缀只由「是否产生视频产物 + 源容器」决定，不受命名规则、目录设置影响。
   - 同一任务重复导出不产生第二个文件；保存待确认时仍不自动重存。
   - 音频产物同样校验字节数与哈希（沿用现有导出记录字段）。
 
@@ -434,7 +438,8 @@ M4 收尾
 - **规模**：L。
 - **验收**：
   - 网络请求中无视频分片；产物 FFprobe 仅含音频流、可解码。
-  - 后缀按 C-E 两模式：仅音频 fMP4 → `<stem>.m4a`、TS → `.audio.ts`、裸 AAC → `.aac`；**双轨回退仍为 `<stem>.audio.m4a` / `.audio.ts`**。
+  - 后缀按 C-E（判定键＝是否产生视频产物）：无视频产物 fMP4 → `<stem>.m4a`、TS → `.audio.ts`、裸 AAC → `.aac`；**有视频产物且音轨另存仍为 `<stem>.audio.m4a` / `.audio.ts` / `.audio.aac`**。
+  - **纯音频源用例**：DASH 仅 audio AdaptationSet 且未开 `audioOnly` 时，产物为 `<stem>.m4a`，UI 显示「纯音频源」而非「仅音频已开启」。
   - **基线回归**：`e2e/v025c.mjs` 的 `podcast.audio.m4a` 断言原样通过，未作任何修改（本阶段不设 e2e 例外）。
   - 只产生 1 次原生下载；重启后继续仍为仅音频。
   - 文案与商店描述无 `.mp3` 承诺。
