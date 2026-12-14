@@ -56,6 +56,9 @@ export interface DirectDownloadTask {
   /** 首次派发所请求的名称，不随浏览器重名编号变化。 */
   requestedFilename?: string;
 
+  /** 任务创建时解析的下载目录；旧记录缺省即默认目录。 */
+  downloadFolder?: string;
+
   filename?: string;
 
   error?: string;

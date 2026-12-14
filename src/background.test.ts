@@ -104,7 +104,14 @@ const env = vi.hoisted(() => {
     storage: {
       local: {
         _data: {} as Record<string, unknown>,
-        async get(key: string) { return { [key]: structuredClone(this._data[key]) }; },
+        async get(key: string | string[]) {
+          if (Array.isArray(key)) {
+            const result: Record<string, unknown> = {};
+            for (const name of key) result[name] = structuredClone(this._data[name]);
+            return result;
+          }
+          return { [key]: structuredClone(this._data[key]) };
+        },
         async set(items: Record<string, unknown>) { Object.assign(this._data, items); },
         async remove(key: string) { delete this._data[key]; },
       },
@@ -143,12 +150,14 @@ import {
   deleteTaskData,
   getDashTask,
   getDirectTask,
+  getTask,
   putDirectTask,
   putDashTask,
   putTask,
   saveSegments,
 } from "./services/hlsStorage";
 import { recordFromDashTask } from "./types/dashStorage";
+import { queuedHlsStorageTask } from "./services/queuedTaskRecords";
 import { concatBytes, ftyp, sidx, videoMoov } from "./services/fmp4Fixtures";
 import { mseRuleId } from "./services/mseHeaders";
 import {
@@ -470,6 +479,130 @@ describe("后台媒体聚合", () => {
     } finally {
       await resetDirectDownloadStateForTests();
     }
+  });
+
+  it("CORE-4 直链下载使用配置目录，非法目录回落默认目录", async () => {
+    const downloads = env.chromeMock.downloads;
+    mockQueueOffscreen();
+    resetDefaultTaskQueue({ vodConcurrency: 2 });
+    try {
+      env.chromeMock.storage.local._data.downloadFolder = "Shows/2026";
+      downloads.download.mockResolvedValueOnce(70);
+      downloads.search.mockResolvedValueOnce([]);
+      const first = await send({
+        type: "DOWNLOAD_VIDEO",
+        tabId,
+        url: `${BASE}/folder-clip.mp4`,
+        kind: "file",
+        filenameStem: "标题",
+      }) as { ok: boolean; taskId: string };
+
+      expect(first.ok).toBe(true);
+      expect(downloads.download).toHaveBeenLastCalledWith(expect.objectContaining({
+        filename: "Shows/2026/标题.mp4",
+      }));
+      expect(await getDirectTask(first.taskId)).toMatchObject({
+        downloadFolder: "Shows/2026",
+      });
+
+      env.chromeMock.storage.local._data.downloadFolder = "../escape";
+      downloads.download.mockResolvedValueOnce(71);
+      downloads.search.mockResolvedValueOnce([]);
+      await send({
+        type: "DOWNLOAD_VIDEO",
+        tabId,
+        url: `${BASE}/fallback-clip.mp4`,
+        kind: "file",
+        filenameStem: "回退",
+      });
+
+      expect(downloads.download).toHaveBeenLastCalledWith(expect.objectContaining({
+        filename: "VideoDownloader/回退.mp4",
+      }));
+    } finally {
+      delete env.chromeMock.storage.local._data.downloadFolder;
+      await resetDirectDownloadStateForTests();
+    }
+  });
+
+  it("CORE-6 HLS audioOnly 与目录随任务持久化并下发", async () => {
+    await seedLicenseTier("member");
+    mockQueueOffscreen();
+    env.chromeMock.storage.local._data.downloadFolder = "Shows";
+    try {
+      const response = await send({
+        type: "START_HLS_DOWNLOAD",
+        tabId: 32,
+        url: `${BASE}/audio-only.m3u8`,
+        filenameStem: "仅音频",
+        audioOnly: true,
+      }) as { ok: boolean; task: { id: string; audioOnly?: boolean; downloadFolder?: string } };
+
+      expect(response.ok).toBe(true);
+      expect(response.task).toMatchObject({ audioOnly: true, downloadFolder: "Shows" });
+      expect(await getTask(response.task.id)).toMatchObject({
+        audioOnly: true,
+        downloadFolder: "Shows",
+      });
+      expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        type: "OFFSCREEN_START_TASK",
+        audioOnly: true,
+        downloadFolder: "Shows",
+      }));
+    } finally {
+      delete env.chromeMock.storage.local._data.downloadFolder;
+    }
+  });
+
+  it("CORE-6 恢复排队中的 audioOnly 记录时沿用目录与仅音频标记", async () => {
+    await seedLicenseTier("member", { vodConcurrency: 1 });
+    mockQueueOffscreen();
+
+    await putTask(queuedHlsStorageTask({
+      taskId: "core6-recover",
+      tabId: 33,
+      sourceUrl: `${BASE}/core6-recover.m3u8`,
+      filenameStem: "恢复音频",
+      downloadFolder: "Shows",
+      audioOnly: true,
+      startedAt: 1,
+    }));
+
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.sendMessage.mockClear();
+    await getAllUnifiedTasks();
+
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "OFFSCREEN_START_TASK",
+      taskId: "core6-recover",
+      audioOnly: true,
+      downloadFolder: "Shows",
+    }));
+  });
+
+  it("CORE-6 DASH 启动透传 audioOnly 并持久化目录", async () => {
+    await seedLicenseTier("member");
+    mockQueueOffscreen();
+
+    const response = await send({
+      type: "START_DASH_DOWNLOAD",
+      tabId: 34,
+      url: `${BASE}/core6-audio.mpd`,
+      filenameStem: "DASH 音频",
+      audioOnly: true,
+    }) as { ok: boolean; taskId: string };
+
+    expect(response.ok).toBe(true);
+    expect(await getDashTask(response.taskId)).toMatchObject({
+      audioOnly: true,
+      downloadFolder: "VideoDownloader",
+    });
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "OFFSCREEN_START_DASH_TASK",
+      audioOnly: true,
+      downloadFolder: "VideoDownloader",
+    }));
   });
 
   it("重查时按文档寻址，部分帧不可注入仍返回活动帧结果", async () => {

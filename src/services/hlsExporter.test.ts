@@ -114,6 +114,32 @@ describe("导出文件名", () => {
       buildExportFilename("", "fmp4", "abc123", "audio")
     ).toBe("VideoDownloader/audio-abc123.audio.m4a");
   });
+
+  it("使用任务记录的下载目录（C-F）", () => {
+    expect(
+      buildExportFilename(
+        "https://host/path/movie.m3u8",
+        "fmp4",
+        "task-1",
+        "audio",
+        "标题",
+        "Shows/2026"
+      )
+    ).toBe("Shows/2026/标题.audio.m4a");
+  });
+
+  it("目录非法时回落默认目录", () => {
+    expect(
+      buildExportFilename(
+        "https://host/path/movie.m3u8",
+        "ts",
+        "task-1",
+        "video",
+        "标题",
+        "../escape"
+      )
+    ).toBe("VideoDownloader/标题.ts");
+  });
 });
 
 describe("容器完整性校验", () => {

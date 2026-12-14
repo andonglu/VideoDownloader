@@ -173,6 +173,13 @@ export interface HlsDownloadTask {
   /** 启动时确定的下载文件基名 */
   filenameStem?: string;
 
+  /**
+   * 任务创建时解析的下载目录（C-F）。
+   *
+   * 旧记录缺省时按默认目录导出；恢复时沿用，不回溯读取新设置。
+   */
+  downloadFolder?: string;
+
   /** 实际下载分片的媒体播放列表地址 */
   url: string;
 
@@ -403,6 +410,12 @@ export interface HlsStorageTask {
   /** 卡片上展示的原始播放列表地址（恢复用；旧记录缺失） */
   sourceUrl?: string;
   filenameStem?: string;
+
+  /** 仅音频（原格式）任务；旧记录缺省即按视频轨处理。 */
+  audioOnly?: boolean;
+
+  /** 任务创建时解析的下载目录；旧记录缺省即默认目录。 */
+  downloadFolder?: string;
 
   /** 用户手动选择的 Variant URI（恢复用；旧记录缺失） */
   variantUri?: string | null;

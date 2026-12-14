@@ -640,7 +640,8 @@ describe("V0.3.3-H3 DASH 恢复完成后再处理控制消息", () => {
 function startAudioOnlyTask(
   taskId: string,
   sourceUrl: string,
-  filenameStem?: string
+  filenameStem?: string,
+  downloadFolder?: string
 ): void {
   listener()(
     {
@@ -649,6 +650,7 @@ function startAudioOnlyTask(
       tabId: 1,
       sourceUrl,
       filenameStem,
+      downloadFolder,
       variantUri: null,
       audioOnly: true,
     } as never,
@@ -776,7 +778,7 @@ describe("MED-1 HLS 仅音频", () => {
       segmentBytes: ts,
     });
 
-    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`, "仅音频标题");
+    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`, "仅音频标题", "Shows/2026");
     const completed = await waitForTerminal(taskId);
     expect(completed.status).toBe("completed");
 
@@ -802,7 +804,7 @@ describe("MED-1 HLS 仅音频", () => {
     );
 
     expect(exportMessage?.filename).toBe(
-      "VideoDownloader/仅音频标题.audio.ts"
+      "Shows/2026/仅音频标题.audio.ts"
     );
     expect(taskUpdates(taskId).at(-1)?.export?.status).toBe("saved");
   });

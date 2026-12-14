@@ -13,10 +13,16 @@ import {
   suggestedFilenameStem,
   stripPageTitleSuffix,
 } from "../types/video";
+import {
+  DEFAULT_DOWNLOAD_FOLDER,
+  normalizeDownloadFolder,
+} from "./downloadPath";
+
+// 目录归一化与默认目录与 CORE-4 的统一下载路径共用同一份实现。
+export { DEFAULT_DOWNLOAD_FOLDER, normalizeDownloadFolder };
 
 export const NAMING_RULES_STORAGE_KEY = "namingRules";
 export const DOWNLOAD_FOLDER_STORAGE_KEY = "downloadFolder";
-export const DEFAULT_DOWNLOAD_FOLDER = "VideoDownloader";
 export const DEFAULT_FILENAME_STEM = "video";
 
 export const NAMING_SOURCES = [
@@ -73,11 +79,7 @@ export interface NamingResolution {
   folder: string;
 }
 
-const ILLEGAL_FOLDER_CHARS = /[<>:"|?*\u0000-\u001f\u007f]/;
-
 const TEMPLATE_PATTERN = /\{(title|pageTitle|site|date|quality|index)\}/g;
-
-const MAX_FOLDER_LENGTH = 512;
 
 /** 归一化 hostname：小写、去端口/首尾点；非法值返回空串。 */
 export function normalizeHostname(value: unknown): string {
@@ -145,26 +147,25 @@ export function matchNamingRule(
 }
 
 /**
- * 目录归一化：仅接受 Downloads 下的相对子目录。
- * 绝对路径、盘符、`..`、非法字符与空值返回 null（由调用方回落默认目录）。
+ * 只解析下载目录（CORE-4 任务创建时调用）。
+ *
+ * 规则 `folder` > `downloadFolder` > 默认目录；非法或空值逐级回落。
  */
-export function normalizeDownloadFolder(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed === "." || trimmed === "..") return null;
-  if (/^[\\/]/.test(trimmed) || /^[a-zA-Z]:/.test(trimmed)) return null;
-  if (ILLEGAL_FOLDER_CHARS.test(trimmed)) return null;
+export function resolveDownloadFolder(input: {
+  url?: string;
+  hostname?: string;
+  rules?: unknown;
+  downloadFolder?: unknown;
+}): string {
+  const hostname =
+    normalizeHostname(input.hostname) || safeHostname(input.url ?? "");
+  const rule = matchNamingRule(normalizeNamingRules(input.rules), hostname);
 
-  const segments = trimmed.split(/[\\/]+/);
-  const cleaned: string[] = [];
-  for (const segment of segments) {
-    const part = segment.trim().replace(/^[. ]+/, "").replace(/[. ]+$/, "");
-    if (!part || part === "." || part === "..") return null;
-    cleaned.push(part);
-  }
-
-  const folder = cleaned.join("/");
-  return folder.length > MAX_FOLDER_LENGTH ? null : folder;
+  return (
+    normalizeDownloadFolder(rule?.folder) ??
+    normalizeDownloadFolder(input.downloadFolder) ??
+    DEFAULT_DOWNLOAD_FOLDER
+  );
 }
 
 function safeHostname(url: string): string {

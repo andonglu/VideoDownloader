@@ -179,6 +179,7 @@ interface StartTaskMessage {
   tabId: number;
   sourceUrl: string;
   filenameStem?: string;
+  downloadFolder?: string;
   variantUri: string | null;
 
   /** 仅音频（原格式）：只解析并下载 EXT-X-MEDIA:TYPE=AUDIO 的 rendition 清单 */
@@ -880,6 +881,8 @@ async function writeSummary(
     tabId: task?.tabId,
     sourceUrl: task?.sourceUrl,
     filenameStem: task?.filenameStem,
+    ...(task?.audioOnly ? { audioOnly: true } : {}),
+    ...(task?.downloadFolder ? { downloadFolder: task.downloadFolder } : {}),
     variantUri: runtime.variantUri,
     playlistUrl: runtime.playlistUrl,
     status,
@@ -1321,6 +1324,7 @@ async function startTask(message: StartTaskMessage) {
     tabId: message.tabId,
     sourceUrl: message.sourceUrl,
     filenameStem: message.filenameStem,
+    downloadFolder: message.downloadFolder,
     url: message.sourceUrl,
     status: "downloading",
     total: 0,
@@ -2105,7 +2109,7 @@ async function exportTrack(
   const exportProduct = nameKind === "audio" && product.format === "fmp4" && product.mimeType !== "audio/mp4"
     ? { ...product, mimeType: "audio/mp4", blob: product.blob.slice(0, product.bytes, "audio/mp4") }
     : product;
-  const filename = buildExportFilename(task.sourceUrl, product.format, "download", nameKind, task.filenameStem);
+  const filename = buildExportFilename(task.sourceUrl, product.format, "download", nameKind, task.filenameStem, task.downloadFolder);
   return saveMergedProduct(taskId, task.tabId, exportProduct, filename, priorAttempt,
     (state, fallback) => setExportState(taskId, kind, state, fallback), tsAttempt);
 }
@@ -2237,7 +2241,7 @@ async function streamOriginalTsCore(taskId: string, engine: TsExportEngine, form
       // OPFS File 的默认 MIME 可能是 text/plain；用 Blob 切片指定容器 MIME，不读取媒体字节。
       const url = URL.createObjectURL(file.slice(0, file.size, mime));
       streamUrls.set(stage, url);
-      const filename = buildExportFilename(task.sourceUrl, format === "ts" ? "ts" : "fmp4", engine === "hls" ? "download" : "live", kind, task.filenameStem);
+      const filename = buildExportFilename(task.sourceUrl, format === "ts" ? "ts" : "fmp4", engine === "hls" ? "download" : "live", kind, task.filenameStem, task.downloadFolder);
       const startedAt = Date.now();
       const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
       await persist(intent);
@@ -2532,6 +2536,7 @@ interface StartDashTaskMessage {
   tabId: number;
   sourceUrl: string;
   filenameStem?: string;
+  downloadFolder?: string;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
   /** 仅音频（原格式）：只规划音频 Representation，没有音轨即报错 */
@@ -2936,6 +2941,7 @@ async function startDashTask(
       tabId: message.tabId,
       sourceUrl: message.sourceUrl,
       filenameStem: message.filenameStem,
+      downloadFolder: message.downloadFolder,
       status: "downloading",
       video: { total: 0, completed: 0, failed: 0, bytes: 0 },
       videoRepresentationId: message.videoRepresentationId ?? undefined,
@@ -3223,7 +3229,8 @@ async function exportDashTaskCore(
     product.format,
     "download",
     product.kind,
-    runtime.task.filenameStem
+    runtime.task.filenameStem,
+    runtime.task.downloadFolder
   );
 
   const error = await saveMergedProduct(taskId, runtime.task.tabId, product, filename,
@@ -3303,7 +3310,7 @@ async function streamDashFmp4Core(taskId: string): Promise<{ ok: boolean; error?
     const url = URL.createObjectURL(file.slice(0, file.size, record.video.total > 0 ? "video/mp4" : "audio/mp4"));
     streamUrls.set(stage, url);
     const kind = record.video.total > 0 ? "video" : "audio";
-    const filename = buildExportFilename(task.sourceUrl, "fmp4", "download", kind, task.filenameStem);
+    const filename = buildExportFilename(task.sourceUrl, "fmp4", "download", kind, task.filenameStem, task.downloadFolder);
     const startedAt = Date.now();
     const intent: DashExportState = {
       ...staging, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt,
@@ -3350,6 +3357,7 @@ interface StartLiveMessage {
   tabId: number;
   sourceUrl: string;
   filenameStem?: string;
+  downloadFolder?: string;
   variantUri: string | null;
   /** 由 Worker 读取 chrome.storage 后下发（Offscreen 文档无 chrome.storage）。 */
   volumeSettings?: LiveVolumeSettings;
@@ -3466,6 +3474,7 @@ function liveTaskRecord(
     tabId: task.tabId,
     sourceUrl: task.sourceUrl,
     filenameStem: task.filenameStem,
+    downloadFolder: task.downloadFolder,
     playlistUrl: runtime.video.playlistUrl,
     variantUri: runtime.variantUri,
     status: task.status,
@@ -3955,6 +3964,7 @@ async function startLiveTask(
     tabId: message.tabId,
     sourceUrl: message.sourceUrl,
     filenameStem: message.filenameStem,
+    downloadFolder: message.downloadFolder,
     url: message.sourceUrl,
     status: "starting",
     kind: "undetermined",
@@ -4661,7 +4671,7 @@ async function saveLiveVolumeCore(
     const url = URL.createObjectURL(file.slice(0, file.size, mime));
     streamUrls.set(stage, url);
     const filename = liveVolumeFilename(
-      buildExportFilename(task.sourceUrl, format, "live", "video", task.filenameStem), ordinal);
+      buildExportFilename(task.sourceUrl, format, "live", "video", task.filenameStem, task.downloadFolder), ordinal);
     const startedAt = Date.now();
     const intent: HlsExportState = { ...staging, failureStage: undefined, filename, startedAt, attemptUrl: url, bytes: file.size, updatedAt: startedAt };
     await persist(intent);
@@ -4948,7 +4958,7 @@ async function exportLiveTrack(
     return message;
   }
 
-  const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem);
+  const filename = buildExportFilename(task.sourceUrl, product.format, "download", kind, task.filenameStem, task.downloadFolder);
   return saveMergedProduct(taskId, task.tabId, product, filename, priorAttempt,
     (state, fallback) => setLiveExportState(taskId, kind, state, fallback), tsAttempt);
 }

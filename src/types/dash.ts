@@ -210,6 +210,9 @@ export interface DashDownloadTask {
   /** 启动时确定的下载文件基名 */
   filenameStem?: string;
 
+  /** 任务创建时解析的下载目录；旧记录缺省即默认目录。 */
+  downloadFolder?: string;
+
   status: DashDownloadStatus;
 
   /** 当前下载的视频 Representation */

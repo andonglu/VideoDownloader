@@ -7,6 +7,7 @@ import {
   normalizeDownloadFolder,
   normalizeHostname,
   normalizeNamingRules,
+  resolveDownloadFolder,
   resolveNaming,
   type NamingRule,
 } from "./namingRules";
@@ -264,5 +265,52 @@ describe("resolveNaming", () => {
         url: "https://example.com/path/clip.webm",
       }).stem
     ).toBe("clip");
+  });
+});
+
+describe("resolveDownloadFolder（CORE-4）", () => {
+  it("规则 folder > downloadFolder > 默认目录", () => {
+    expect(
+      resolveDownloadFolder({
+        rules: [{ hostname: "example.com", source: "url", folder: "RuleDir" }],
+        downloadFolder: "SettingDir",
+        url: "https://www.example.com/a.mp4",
+      })
+    ).toBe("RuleDir");
+
+    expect(
+      resolveDownloadFolder({
+        rules: [{ hostname: "example.com", source: "url", folder: ".." }],
+        downloadFolder: " SettingDir ",
+        url: "https://www.example.com/a.mp4",
+      })
+    ).toBe("SettingDir");
+
+    expect(
+      resolveDownloadFolder({
+        rules: [],
+        downloadFolder: "/abs",
+        url: "https://www.example.com/a.mp4",
+      })
+    ).toBe(DEFAULT_DOWNLOAD_FOLDER);
+  });
+
+  it("只解析目录，不需要文件名来源字段", () => {
+    expect(
+      resolveDownloadFolder({
+        rules: [{ hostname: "example.com", source: "template", folder: "T" }],
+        url: "https://example.com/a.mp4",
+      })
+    ).toBe("T");
+  });
+
+  it("非法 hostname / url 回落 downloadFolder", () => {
+    expect(
+      resolveDownloadFolder({
+        rules: [{ hostname: "example.com", source: "url", folder: "RuleDir" }],
+        downloadFolder: "SettingDir",
+        url: "not-a-url",
+      })
+    ).toBe("SettingDir");
   });
 });

@@ -11,9 +11,7 @@
  */
 
 import { cleanFilenameStem } from "../types/video";
-
-/** 下载目录下的子目录，避免测试产物与用户文件混杂 */
-const DOWNLOAD_DIR = "VideoDownloader";
+import { buildDownloadPath } from "./downloadPath";
 
 /** 读取容器签名所需的头部字节数 */
 const SIGNATURE_BYTES = 8;
@@ -23,10 +21,13 @@ export type HlsExportKind = "video" | "audio";
 
 /**
  * 依据来源地址生成落盘文件名，例如
- * `https://host/path/movie.m3u8` + ts → `VideoDownloader/movie.ts`。
+ * `https://host/path/movie.m3u8` + ts → `<folder>/movie.ts`。
  *
  * 音轨与视频共用同一基名，并以 `.audio` 区分，例如
- * `VideoDownloader/movie.audio.m4a`，便于两个文件相邻存放。
+ * `<folder>/movie.audio.m4a`，便于两个文件相邻存放。
+ *
+ * `folder` 由 Background 在任务创建时解析（规则 folder > downloadFolder >
+ * 默认目录），非法或为空时由 `buildDownloadPath` 回落默认目录。
  *
  * 无法从地址解析出名称时回退为任务 ID，保证文件名始终可用。
  */
@@ -35,7 +36,8 @@ export function buildExportFilename(
   format: "ts" | "fmp4",
   fallbackId: string,
   kind: HlsExportKind = "video",
-  filenameStem?: string
+  filenameStem?: string,
+  folder?: string
 ): string {
   let base = "";
 
@@ -70,7 +72,11 @@ export function buildExportFilename(
   const suffix = kind === "audio" ? ".audio" : "";
 
   // 任务基名已由后台清洗；不按 URL 规则重写用户输入或丢掉中文。
-  return `${DOWNLOAD_DIR}/${filenameStem || base}${suffix}.${ext}`;
+  return buildDownloadPath({
+    folder,
+    stem: `${filenameStem || base}${suffix}`,
+    ext,
+  });
 }
 
 /**
