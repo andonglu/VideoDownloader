@@ -451,6 +451,8 @@ export function rebuildTaskSnapshot(
     tabId: record.tabId ?? -1,
     sourceUrl: record.sourceUrl ?? record.playlistUrl ?? "",
     filenameStem: record.filenameStem,
+    ...(record.audioOnly ? { audioOnly: true } : {}),
+    ...(record.downloadFolder ? { downloadFolder: record.downloadFolder } : {}),
     url: record.playlistUrl ?? record.sourceUrl ?? "",
     status,
     total,

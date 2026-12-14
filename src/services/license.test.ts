@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   LICENSE_OFFLINE_GRACE_MS,
+  TIER_VOD_CONCURRENCY,
+  clampVodConcurrency,
   effectiveTier,
   licenseApiBase,
   licenseGateError,
@@ -147,6 +149,26 @@ describe("trackMergeLimitBytes", () => {
     expect(trackMergeLimitBytes("free")).toBe(512 * 1024 * 1024);
     expect(trackMergeLimitBytes("member")).toBe(2 * 1024 * 1024 * 1024);
     expect(trackMergeLimitBytes("premium")).toBe(4 * 1024 * 1024 * 1024);
+  });
+});
+
+describe("clampVodConcurrency", () => {
+  it("用户值夹紧到 [1, 档位上限]", () => {
+    expect(clampVodConcurrency(3, "free")).toBe(1);
+    expect(clampVodConcurrency(3, "member")).toBe(2);
+    expect(clampVodConcurrency(3, "premium")).toBe(TIER_VOD_CONCURRENCY.premium);
+    expect(clampVodConcurrency(0, "premium")).toBe(1);
+    expect(clampVodConcurrency(-5, "member")).toBe(1);
+    expect(clampVodConcurrency(1, "premium")).toBe(1);
+    expect(clampVodConcurrency(2.9, "premium")).toBe(2);
+  });
+
+  it("未设置随档位上限（免费 1 / 会员 2 / 高级 3），非法值同样回落上限", () => {
+    expect(clampVodConcurrency(undefined, "free")).toBe(1);
+    expect(clampVodConcurrency(undefined, "member")).toBe(2);
+    expect(clampVodConcurrency(undefined, "premium")).toBe(3);
+    expect(clampVodConcurrency(Number.NaN, "member")).toBe(2);
+    expect(clampVodConcurrency("3", "premium")).toBe(3);
   });
 });
 

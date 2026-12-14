@@ -28,6 +28,10 @@ export interface TaskQueueItem {
   variantUri?: string | null;
   videoRepresentationId?: string | null;
   audioRepresentationId?: string | null;
+  /** 仅音频（C-E）；直播忽略该字段。 */
+  audioOnly?: boolean;
+  /** 任务创建时解析的下载目录（C-F）。 */
+  downloadFolder?: string;
 }
 
 export type TaskQueueRequest = Omit<

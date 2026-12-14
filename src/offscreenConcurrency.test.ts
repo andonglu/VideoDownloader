@@ -806,7 +806,7 @@ describe("Offscreen 派发 ACK 与冷恢复", () => {
     ]);
     expect(lastDash(taskId)).toMatchObject({
       status: "completed", video: NO_VIDEO, audio: { total: 2, completed: 2 },
-      audioRepresentationId: "a", export: { filename: "VideoDownloader/manifest.audio.m4a" },
+      audioRepresentationId: "a", export: { filename: "VideoDownloader/manifest.m4a" },
     });
     expect((await hlsStorage.getSegments(taskId)).map(({ type }) => type).sort())
       .toEqual(["audio", "audio", "audio-init"]);
@@ -831,7 +831,7 @@ describe("Offscreen 派发 ACK 与冷恢复", () => {
 
   it("冷启动重试纯音频保存时重新合并，不请求清单或分片", async () => {
     const taskId = "dash-audio-cold-export";
-    const filename = "VideoDownloader/manifest.audio.m4a";
+    const filename = "VideoDownloader/manifest.m4a";
     await hlsStorage.putDashTask(recordFromDashTask({
       id: taskId, tabId: 5, sourceUrl: `${BASE}/dash/manifest.mpd`, status: "completed", audioRepresentationId: "a",
       video: NO_VIDEO, audio: { total: 1, completed: 1, failed: 0, bytes: 100 },
@@ -2782,7 +2782,7 @@ describe("DASH 单轨流式导出的容器 MIME", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it.each([
-    { kind: "audio", mpd: AUDIO_MPD, init: "a", filename: "VideoDownloader/manifest.audio.m4a", mime: "audio/mp4" },
+    { kind: "audio", mpd: AUDIO_MPD, init: "a", filename: "VideoDownloader/manifest.m4a", mime: "audio/mp4" },
     { kind: "video", mpd: MINI_MPD, init: "v", filename: "VideoDownloader/manifest.mp4", mime: "video/mp4" },
   ])("纯 $kind 轨：Blob 为 $mime，派发文件名 $filename", async ({ kind, mpd, init, filename, mime }) => {
     // Chromium 会按 Blob MIME 校正下载扩展名；纯音频若标成 video/mp4 会落盘为 .mp4。

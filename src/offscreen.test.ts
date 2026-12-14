@@ -28,12 +28,15 @@ import {
 import { VideoCard } from "./components/VideoCard";
 import { countSegments, getSegments, putDashTask } from "./services/hlsStorage";
 import { recordFromDashTask } from "./types/dashStorage";
+import type { DashDownloadTask } from "./types/dash";
 import type { HlsDownloadTask } from "./types/download";
+import { audioMoov, concatBytes, ftyp } from "./services/fmp4Fixtures";
 
 interface BroadcastMessage {
   type?: string;
   task?: HlsDownloadTask;
   documentId?: string;
+  filename?: string;
 }
 
 type MessageListener = (
@@ -145,6 +148,8 @@ interface FetchPlan {
   segmentDelayMs?: (url: string) => number;
   /** 每次请求媒体分片时回调，用于统计下载次数 */
   onSegment?: (url: string) => void;
+  /** 媒体分片字节；缺省为占位内容（TS 容器校验用的用例需自带 0x47 同步字节） */
+  segmentBytes?: Uint8Array;
 }
 
 function installFetch(plan: FetchPlan): void {
@@ -170,10 +175,11 @@ function installFetch(plan: FetchPlan): void {
 
       plan.onSegment?.(url);
 
-      return new Response(
-        new Blob(["x".repeat(SEGMENT_BYTES)]),
-        { status: 200 }
-      );
+      const body: BlobPart = plan.segmentBytes
+        ? (plan.segmentBytes.buffer as ArrayBuffer)
+        : "x".repeat(SEGMENT_BYTES);
+
+      return new Response(new Blob([body]), { status: 200 });
     }
   );
 
@@ -624,5 +630,487 @@ describe("V0.3.3-H3 DASH 恢复完成后再处理控制消息", () => {
     expect(String(result?.error ?? "")).toContain("DASH 任务恢复失败");
     expect(String(result?.error ?? "")).toContain("idb listDashTasks failed");
     expect(String(result?.error ?? "")).not.toContain("任务不存在");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MED-1：HLS 仅音频（只解析 EXT-X-MEDIA:TYPE=AUDIO，跳过视频 Variant）
+// ---------------------------------------------------------------------------
+
+function startAudioOnlyTask(
+  taskId: string,
+  sourceUrl: string,
+  filenameStem?: string,
+  downloadFolder?: string
+): void {
+  listener()(
+    {
+      type: "OFFSCREEN_START_TASK",
+      taskId,
+      tabId: 1,
+      sourceUrl,
+      filenameStem,
+      downloadFolder,
+      variantUri: null,
+      audioOnly: true,
+    } as never,
+    {},
+    () => {}
+  );
+}
+
+/**
+ * 重新安装 chrome.runtime.sendMessage 替身。
+ *
+ * `saved` 时对 EXPORT_MERGED_BLOB 返回浏览器落盘成功的回执，
+ * 用于验证导出文件名；缺省与文件级替身一致（无回执）。
+ */
+function installSendMock(exportOutcome: "pending" | "saved"): void {
+  vi.mocked(chrome.runtime.sendMessage).mockImplementation((async (
+    message: unknown
+  ) => {
+    env.sent.push(message as BroadcastMessage);
+
+    const type = (message as BroadcastMessage)?.type;
+
+    if (type === "OFFSCREEN_RUNTIME_READY") {
+      return { ok: true, documentId: "offscreen-test" };
+    }
+
+    if (type === "EXPORT_MERGED_BLOB" && exportOutcome === "saved") {
+      return {
+        ok: true,
+        actualFilename: (message as BroadcastMessage).filename,
+      };
+    }
+
+    return undefined;
+  }) as typeof chrome.runtime.sendMessage);
+}
+
+describe("MED-1 HLS 仅音频", () => {
+  it("只解析音轨清单并下载音轨分片，不请求任何视频分片", async () => {
+    const taskId = "med1-audio-only";
+    const fetched: string[] = [];
+
+    installFetch({
+      playlists: {
+        [`${BASE}/master.m3u8`]: masterWithAudio("audio.m3u8"),
+        [`${BASE}/video.m3u8`]: tsMedia(["v0.ts", "v1.ts"]),
+        [`${BASE}/audio.m3u8`]: tsMedia(["a0.ts", "a1.ts"]),
+      },
+      onSegment: (url) => fetched.push(url),
+    });
+
+    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`);
+    const task = await waitForTerminal(taskId);
+
+    expect(task.status).toBe("completed");
+    expect(task.audioOnly).toBe(true);
+    // 音轨作为唯一下载目标，不再产生独立的音轨状态
+    expect(task.audio).toBeUndefined();
+    expect(task.url).toBe(`${BASE}/audio.m3u8`);
+    expect(task.total).toBe(2);
+
+    expect(fetched.filter((url) => url.includes("/v")).length).toBe(0);
+    expect([...fetched].sort()).toEqual([
+      `${BASE}/a0.ts`,
+      `${BASE}/a1.ts`,
+    ]);
+  });
+
+  it("主清单没有 EXT-X-MEDIA 音轨时明确失败，不降级下载视频", async () => {
+    const taskId = "med1-no-audio";
+    const fetched: string[] = [];
+
+    installFetch({
+      playlists: {
+        [`${BASE}/master.m3u8`]: [
+          "#EXTM3U",
+          "#EXT-X-VERSION:3",
+          "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360",
+          "video.m3u8",
+        ].join("\n"),
+        [`${BASE}/video.m3u8`]: tsMedia(["v0.ts"]),
+      },
+      onSegment: (url) => fetched.push(url),
+    });
+
+    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`);
+    const task = await waitForTerminal(taskId);
+
+    expect(task.status).toBe("failed");
+    expect(task.error).toContain("没有独立音轨");
+    expect(fetched).toHaveLength(0);
+    expect(await countSegments(taskId)).toBe(0);
+  });
+
+  it("直接给媒体播放列表时拒绝，无法确认是否为纯音频", async () => {
+    const taskId = "med1-media-playlist";
+    const fetched: string[] = [];
+
+    installFetch({
+      playlists: {
+        [`${BASE}/audio.m3u8`]: tsMedia(["a0.ts"]),
+      },
+      onSegment: (url) => fetched.push(url),
+    });
+
+    startAudioOnlyTask(taskId, `${BASE}/audio.m3u8`);
+    const task = await waitForTerminal(taskId);
+
+    expect(task.status).toBe("failed");
+    expect(task.error).toContain("主播放列表");
+    expect(fetched).toHaveLength(0);
+  });
+
+  it("导出音轨产物使用 .audio.ts 文件名", async () => {
+    const taskId = "med1-export";
+    const ts = new Uint8Array(188);
+    ts[0] = 0x47;
+
+    installFetch({
+      playlists: {
+        [`${BASE}/master.m3u8`]: masterWithAudio("audio.m3u8"),
+        [`${BASE}/video.m3u8`]: tsMedia(["v0.ts"]),
+        [`${BASE}/audio.m3u8`]: tsMedia(["a0.ts"]),
+      },
+      segmentBytes: ts,
+    });
+
+    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`, "仅音频标题", "Shows/2026");
+    const completed = await waitForTerminal(taskId);
+    expect(completed.status).toBe("completed");
+
+    // 原生保存回执：模拟浏览器按请求的文件名落盘
+    installSendMock("saved");
+
+    try {
+      await new Promise((resolve) => {
+        const handled = listener()(
+          { type: "OFFSCREEN_MERGE_TASK", taskId },
+          {},
+          resolve
+        );
+
+        if (!handled) resolve(undefined);
+      });
+    } finally {
+      installSendMock("pending");
+    }
+
+    const exportMessage = env.sent.find(
+      (message) => message.type === "EXPORT_MERGED_BLOB"
+    );
+
+    expect(exportMessage?.filename).toBe(
+      "Shows/2026/仅音频标题.audio.ts"
+    );
+    expect(taskUpdates(taskId).at(-1)?.export?.status).toBe("saved");
+  });
+
+  it("裸 AAC 音轨按 ADTS 同步字识别并导出 .aac", async () => {
+    const taskId = "med4-aac";
+    const adts = new Uint8Array(256);
+    adts[0] = 0xff;
+    adts[1] = 0xf1;
+
+    installFetch({
+      playlists: {
+        [`${BASE}/master.m3u8`]: masterWithAudio("audio.m3u8"),
+        [`${BASE}/video.m3u8`]: tsMedia(["v0.ts"]),
+        [`${BASE}/audio.m3u8`]: tsMedia(["a0.aac", "a1.aac"]),
+      },
+      segmentBytes: adts,
+    });
+
+    startAudioOnlyTask(taskId, `${BASE}/master.m3u8`, "裸AAC标题");
+    const completed = await waitForTerminal(taskId);
+    expect(completed.status).toBe("completed");
+    expect(completed.total).toBe(2);
+
+    installSendMock("saved");
+
+    try {
+      await new Promise((resolve) => {
+        const handled = listener()(
+          { type: "OFFSCREEN_MERGE_TASK", taskId },
+          {},
+          resolve
+        );
+
+        if (!handled) resolve(undefined);
+      });
+    } finally {
+      installSendMock("pending");
+    }
+
+    const exportMessage = env.sent.find(
+      (message) => message.type === "EXPORT_MERGED_BLOB"
+    );
+
+    expect(exportMessage?.filename).toBe(
+      "VideoDownloader/裸AAC标题.aac"
+    );
+    const saved = taskUpdates(taskId).at(-1)?.export;
+    expect(saved?.status).toBe("saved");
+    expect(saved?.integrity).toBe("AAC ADTS 同步字 0xFFF");
+    // 音频产物同样记录字节数，供导出对账比对
+    expect(saved?.bytes).toBe(512);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MED-2 / MED-3：DASH 与 MSE 仅音频（只下载 audio Representation）
+// ---------------------------------------------------------------------------
+
+const DASH_AUDIO_MPD = `<MPD mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+        initialization="$RepresentationID$/init.mp4"
+        media="$RepresentationID$/seg-$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+        initialization="$RepresentationID$/init.mp4"
+        media="$RepresentationID$/seg-$Number$.m4s"/>
+      <Representation id="a128" bandwidth="128000"/>
+      <Representation id="a256" bandwidth="256000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+function dashTaskUpdates(taskId: string): DashDownloadTask[] {
+  return env.sent
+    .filter(
+      (message) =>
+        message.type === "DASH_DOWNLOAD_UPDATED" &&
+        (message as { task?: DashDownloadTask }).task?.id === taskId
+    )
+    .map(
+      (message) =>
+        (message as unknown as { task: DashDownloadTask }).task
+    );
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 4_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  throw new Error(`条件未在 ${timeoutMs} ms 内满足`);
+}
+
+describe("MED-2/MED-3 DASH 与 MSE 仅音频", () => {
+  it("只请求最高码率音频 Representation 的分片并导出音频产物", async () => {
+    const taskId = "med2-audio-only";
+    const requested: string[] = [];
+    const init = concatBytes([ftyp(), audioMoov()]);
+
+    (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(
+      async (input: unknown): Promise<Response> => {
+        const url = String(input);
+        requested.push(url);
+
+        if (url.endsWith(".mpd")) {
+          return new Response(DASH_AUDIO_MPD, { status: 200 });
+        }
+
+        if (url.endsWith("/init.mp4")) {
+          return new Response(
+            new Blob([init.buffer as ArrayBuffer]),
+            { status: 200 }
+          );
+        }
+
+        return new Response(
+          new Blob([new Uint8Array(16).fill(9)]),
+          { status: 200 }
+        );
+      }
+    );
+
+    installSendMock("saved");
+
+    try {
+      listener()(
+        {
+          type: "OFFSCREEN_START_DASH_TASK",
+          taskId,
+          tabId: 1,
+          sourceUrl: `${BASE}/dash/manifest.mpd`,
+          filenameStem: "dash 仅音频",
+          videoRepresentationId: null,
+          audioRepresentationId: null,
+          audioOnly: true,
+        },
+        {},
+        () => {}
+      );
+
+      await waitFor(
+        () =>
+          dashTaskUpdates(taskId).some(
+            (task) => task.export?.status === "saved"
+          )
+      );
+    } finally {
+      installSendMock("pending");
+    }
+
+    const task = dashTaskUpdates(taskId).at(-1)!;
+
+    expect(task.status).toBe("completed");
+    expect(task.video.total).toBe(0);
+    expect(task.audio?.total).toBe(2);
+    expect(task.audioRepresentationId).toBe("a256");
+    // 视频 Representation 与低码率音频分片都不应被请求
+    expect(requested.filter((url) => url.includes("/v0/"))).toEqual([]);
+    expect(requested.filter((url) => url.includes("/a128/"))).toEqual([]);
+
+    const exportMessage = env.sent.find(
+      (message) => message.type === "EXPORT_MERGED_BLOB"
+    );
+
+    expect(exportMessage?.filename).toBe(
+      "VideoDownloader/dash 仅音频.m4a"
+    );
+  });
+
+  it("DASH 清单仅 audio AdaptationSet 时按仅音频命名 .m4a（无需显式 audioOnly）", async () => {
+    const taskId = "med4-dash-pure-audio";
+    const init = concatBytes([ftyp(), audioMoov()]);
+    const pureAudioMpd = `<MPD mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+        initialization="$RepresentationID$/init.mp4"
+        media="$RepresentationID$/seg-$Number$.m4s"/>
+      <Representation id="a128" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+
+    (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(
+      async (input: unknown): Promise<Response> => {
+        const url = String(input);
+
+        if (url.endsWith(".mpd")) {
+          return new Response(pureAudioMpd, { status: 200 });
+        }
+
+        if (url.endsWith("/init.mp4")) {
+          return new Response(
+            new Blob([init.buffer as ArrayBuffer]),
+            { status: 200 }
+          );
+        }
+
+        return new Response(
+          new Blob([new Uint8Array(16).fill(9)]),
+          { status: 200 }
+        );
+      }
+    );
+
+    installSendMock("saved");
+
+    try {
+      listener()(
+        {
+          type: "OFFSCREEN_START_DASH_TASK",
+          taskId,
+          tabId: 1,
+          sourceUrl: `${BASE}/dash/audio-only.mpd`,
+          filenameStem: "dash 纯音频",
+          videoRepresentationId: null,
+          audioRepresentationId: null,
+          // 不传 audioOnly：纯音频清单也按「本次导出无视频产物」命名
+        },
+        {},
+        () => {}
+      );
+
+      await waitFor(
+        () =>
+          dashTaskUpdates(taskId).some(
+            (task) => task.export?.status === "saved"
+          )
+      );
+    } finally {
+      installSendMock("pending");
+    }
+
+    const task = dashTaskUpdates(taskId).at(-1)!;
+
+    expect(task.status).toBe("completed");
+    expect(task.audioOnly).toBeUndefined();
+    expect(task.video.total).toBe(0);
+    expect(task.audio?.total).toBe(2);
+
+    const exportMessage = env.sent
+      .filter((message) => message.type === "EXPORT_MERGED_BLOB")
+      .at(-1);
+
+    expect(exportMessage?.filename).toBe(
+      "VideoDownloader/dash 纯音频.m4a"
+    );
+  });
+
+  it("没有音频轨的清单在仅音频模式下直接失败，不请求视频分片", async () => {
+    const taskId = "med2-no-audio";
+    const requested: string[] = [];
+
+    (globalThis as unknown as { fetch: unknown }).fetch = vi.fn(
+      async (input: unknown): Promise<Response> => {
+        requested.push(String(input));
+
+        return new Response(
+          `<MPD mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" media="v-$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`,
+          { status: 200 }
+        );
+      }
+    );
+
+    listener()(
+      {
+        type: "OFFSCREEN_START_DASH_TASK",
+        taskId,
+        tabId: 1,
+        sourceUrl: `${BASE}/dash/video-only.mpd`,
+        videoRepresentationId: null,
+        audioRepresentationId: null,
+        audioOnly: true,
+      },
+      {},
+      () => {}
+    );
+
+    await waitFor(
+      () =>
+        dashTaskUpdates(taskId).some(
+          (task) => task.status === "failed"
+        )
+    );
+
+    const task = dashTaskUpdates(taskId).at(-1)!;
+
+    expect(task.error).toContain("没有音频轨");
+    expect(requested).toEqual([`${BASE}/dash/video-only.mpd`]);
   });
 });

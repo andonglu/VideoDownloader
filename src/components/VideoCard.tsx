@@ -52,6 +52,7 @@ import {
 } from "../services/taskHistory";
 
 import { pickAutoVariant } from "../services/hlsSelection";
+import { pickAudioOnlyRendition } from "../services/hlsAudio";
 import {
   findTrack,
   isEncryptedManifest,
@@ -85,7 +86,7 @@ interface Props {
   directTask?: DirectDownloadTask;
   onDirectTaskAction?: DirectTaskActionHandler;
   downloading: boolean;
-  onDownload: (video: DetectedVideo, filenameStem: string) => void;
+  onDownload: (video: DetectedVideo, filenameStem: string, audioOnly: boolean) => void;
   hlsResults: Map<string, HlsFetchResult>;
   selectedVariantUri: string | null;
   onSelectVariant: (uri: string | null) => void;
@@ -114,6 +115,12 @@ interface Props {
   onDismiss?: () => void;
   /** 该资源已成功保存到磁盘（对应任务记录里已完成且产物确认保存）。 */
   downloaded?: boolean;
+  /** 批量选择（FE-2）：提供时渲染复选框；选中态由父级维护。 */
+  onToggleSelect?: () => void;
+  selected?: boolean;
+  /** 仅音频（原格式，C-E）：是否已开启，以及切换回调。 */
+  audioOnly?: boolean;
+  onAudioOnlyChange?: (next: boolean) => void;
 }
 
 function formatDuration(seconds?: number): string | null {
@@ -1746,6 +1753,10 @@ export function VideoCard({
   licenseTier,
   downloaded = false,
   onDismiss,
+  onToggleSelect,
+  selected = false,
+  audioOnly = false,
+  onAudioOnlyChange,
 }: Props) {
   const liveAllowed = meetsTier(licenseTier, "member");
   const hlsResult =
@@ -1777,8 +1788,9 @@ export function VideoCard({
   // DASH：卡片头部信息来自清单（页面侧拿不到 MPD 的媒体参数）
   const dashManifest = dashResult?.ok ? dashResult.manifest : undefined;
   const dashVideoTrack = dashManifest ? findTrack(dashManifest, "video") : undefined;
+  const dashAudioTrack = dashManifest ? findTrack(dashManifest, "audio") : undefined;
   const dashAudioOnly = video.kind === "dash" && (dashManifest
-    ? !dashVideoTrack && !!findTrack(dashManifest, "audio")
+    ? !dashVideoTrack && !!dashAudioTrack
     : !!dashTask && isAudioOnlyDashTask(dashTask));
 
   const dashAutoRepresentation = dashVideoTrack
@@ -1915,6 +1927,52 @@ export function VideoCard({
     isLiveStream &&
     !liveActive && !liveTask?.tsExportAttempt && !liveStreamPending;
 
+  const directActive =
+    directTask?.status === "queued" ||
+    directTask?.status === "downloading" ||
+    directTask?.status === "paused";
+
+  // 仅音频（原格式，C-E）：HLS 独立音轨 / DASH audio Representation / MSE 音频轨。
+  const supportsAudioOnly =
+    video.kind === "hls" || video.kind === "dash" || video.kind === "mse";
+  const hlsAudioRendition =
+    hlsResult?.playlist?.type === "master"
+      ? pickAudioOnlyRendition(hlsResult.playlist)
+      : undefined;
+  const hasDashAudioTrack =
+    !!dashAudioTrack && dashAudioTrack.representations.length > 0;
+  const hasMseAudioTrack =
+    video.kind === "mse" && video.mseTrack === "audio" && !video.mseError;
+  const hasAudioTrack = !!hlsAudioRendition || hasDashAudioTrack || hasMseAudioTrack;
+  const audioOnlyBlockedReason = !hasAudioTrack
+    ? video.kind === "hls"
+      ? isLiveStream
+        ? t("直播录制不支持仅音频")
+        : t("未发现独立音轨")
+      : video.kind === "dash"
+        ? t("清单中没有音频轨")
+        : t("该分片没有独立音频轨")
+    : isLiveStream
+      ? t("直播录制不支持仅音频")
+      : downloading || taskActive || dashActive || liveActive
+        ? t("任务进行中，暂不可切换")
+        : undefined;
+  const audioOnlyEnabled =
+    supportsAudioOnly &&
+    hasAudioTrack &&
+    !isLiveStream &&
+    audioOnly === true;
+
+  // 批量勾选：不支持下载或已有在途任务时禁用，避免重复入队（FE-2）。
+  const selectBlockedReason =
+    downloading ? t("下载中…")
+      : !supported ? t("暂不支持下载")
+        : taskActive || dashActive || liveActive || directActive
+          ? t("任务进行中，不能重复选择")
+          : downloadStreamPending || liveStreamPending
+            ? t("正在保存，暂不可选择")
+            : undefined;
+
   const suggestedStem = suggestedFilenameStem(video);
   const filenameStem = filenameDraft?.trim() || suggestedStem;
 
@@ -1936,6 +1994,10 @@ export function VideoCard({
     video.url;
 
   const formatOptions: { value: string; label: string }[] = (() => {
+    if (audioOnlyEnabled) {
+      // C-E：产物后缀随源音轨容器（.m4a / .audio.ts / .aac），这里不做格式承诺。
+      return [{ value: "native", label: t("原音频") }];
+    }
     if (video.kind === "hls") {
       return [
         { value: "hls", label: "HLS" },
@@ -1958,6 +2020,21 @@ export function VideoCard({
     hlsResult?.playlist?.type === "master" ? hlsResult.playlist.variants : [];
 
   const resolutionOptions: { value: string; label: string }[] = (() => {
+    if (audioOnlyEnabled && video.kind === "hls") {
+      return [{
+        value: "native",
+        label: hlsAudioRendition?.name || t("独立音轨"),
+      }];
+    }
+    if (audioOnlyEnabled && video.kind === "dash" && dashAudioTrack) {
+      return [
+        { value: "", label: t("自动") },
+        ...dashAudioTrack.representations.map((representation) => ({
+          value: representation.id,
+          label: `${Math.round(representation.bandwidth / 1000)} kbps`,
+        })),
+      ];
+    }
     if (video.kind === "hls" && hlsVariants.length > 0) {
       const autoHeight = autoVariant?.resolution?.height;
       const autoLabel = autoHeight ? `${autoHeight}p` : t("自动");
@@ -1993,9 +2070,13 @@ export function VideoCard({
 
   const selectedResolutionValue =
     video.kind === "hls"
-      ? selectedVariantUri ?? ""
+      ? audioOnlyEnabled
+        ? "native"
+        : selectedVariantUri ?? ""
       : video.kind === "dash"
-        ? selectedRepresentations.get(`${video.url}|video`) ?? ""
+        ? audioOnlyEnabled
+          ? selectedRepresentations.get(`${video.url}|audio`) ?? ""
+          : selectedRepresentations.get(`${video.url}|video`) ?? ""
         : "native";
 
   const isLiveBadge = isLiveStream;
@@ -2005,8 +2086,22 @@ export function VideoCard({
     : clockDuration || duration || t("时长未知");
 
   return (
-    <div className="video-card">
+    <div className={`video-card${selected ? " is-selected" : ""}`}>
       <div className="video-card-row">
+        {onToggleSelect && (
+          <label
+            className={`video-card-select${selected ? " is-selected" : ""}`}
+            title={selectBlockedReason ?? t("选择此条目以便批量下载")}
+          >
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={!!selectBlockedReason}
+              aria-label={t("选择此条目以便批量下载")}
+              onChange={onToggleSelect}
+            />
+          </label>
+        )}
         <div className="video-thumb" aria-hidden="true">
           {video.thumbnailUrl ? (
             <img
@@ -2090,6 +2185,35 @@ export function VideoCard({
             <div className="size-hint">{t("文件大小为估算值")}</div>
           )}
 
+          {supportsAudioOnly && (
+            <div
+              className={`video-audio-only-row${audioOnlyBlockedReason ? " is-disabled" : ""}`}
+              data-audio-only={audioOnlyEnabled ? "on" : "off"}
+            >
+              <label
+                className="video-audio-only-toggle"
+                title={
+                  audioOnlyBlockedReason ??
+                  t("只保留音轨，保持源音频格式，不做转码。")
+                }
+              >
+                <input
+                  type="checkbox"
+                  checked={audioOnlyEnabled}
+                  disabled={!!audioOnlyBlockedReason || !onAudioOnlyChange}
+                  aria-label={t("仅音频（原格式）")}
+                  onChange={(event) =>
+                    onAudioOnlyChange?.(event.currentTarget.checked)
+                  }
+                />
+                <span>{t("仅音频（原格式）")}</span>
+              </label>
+              <span className="video-audio-only-reason">
+                {audioOnlyBlockedReason ?? t("只保留音轨，保持源音频格式")}
+              </span>
+            </div>
+          )}
+
           <div className="video-card-controls">
             {supported && onFilenameDraftChange && (
               <>
@@ -2150,7 +2274,10 @@ export function VideoCard({
                   return;
                 }
                 if (video.kind === "dash") {
-                  onSelectRepresentation("video", next ? next : null);
+                  onSelectRepresentation(
+                    audioOnlyEnabled ? "audio" : "video",
+                    next ? next : null
+                  );
                 }
               }}
             >
@@ -2171,7 +2298,7 @@ export function VideoCard({
                 downloadStreamPending ||
                 dashActive
               }
-              onClick={() => onDownload(video, filenameStem)}
+              onClick={() => onDownload(video, filenameStem, audioOnlyEnabled)}
             >
               {!supported
                 ? t("暂不支持下载")
@@ -2181,7 +2308,9 @@ export function VideoCard({
                     ? t("已暂停")
                     : taskActive || dashActive
                       ? t("下载中…")
-                      : t("下载")}
+                      : audioOnlyEnabled
+                        ? t("下载仅音频")
+                        : t("下载")}
             </button>
           </div>
 
