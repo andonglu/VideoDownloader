@@ -69,4 +69,30 @@ describe("buildMseManifest", () => {
     });
     expect(plan.audio?.segmentBase).toBeDefined();
   });
+
+  it("audioOnly 只保留音频轨，不会走双轨复用", () => {
+    const located = locateSegmentBase(probeFmp4Prefix(concatBytes([ftyp(), audioMoov(), sidx([{ size: 100, duration: 3000 }])])));
+    expect(located.ok).toBe(true);
+    if (!located.ok) return;
+    const manifest = buildMseManifest("https://cdn.example.com/audio.m4s", located.base);
+    // MSE 任务把轨道 id 放在视频参数位，仅音频模式下也不再依赖它
+    const plan = buildDashPlan(manifest, MSE_REPRESENTATION_ID.audio, null, { audioOnly: true });
+    expect(plan.video).toBeUndefined();
+    expect(plan.audio).toMatchObject({
+      representationId: MSE_REPRESENTATION_ID.audio,
+      kind: "audio",
+    });
+    expect(plan.audio?.segmentBase).toBeDefined();
+  });
+
+  it("audioOnly 遇到纯视频 MSE 分片时明确拒绝，不放宽探测规则", () => {
+    const located = locateSegmentBase(probeFmp4Prefix(concatBytes([ftyp(), videoMoov(), sidx([{ size: 100, duration: 3000 }])])));
+    expect(located.ok).toBe(true);
+    if (!located.ok) return;
+    const manifest = buildMseManifest("https://cdn.example.com/video.m4s", located.base);
+
+    expect(() =>
+      buildDashPlan(manifest, MSE_REPRESENTATION_ID.video, null, { audioOnly: true })
+    ).toThrow(/没有音频轨/);
+  });
 });

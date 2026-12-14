@@ -13,6 +13,7 @@ import {
   filterTaskManagementTasks,
   getTaskManagementStatus,
   latestDirectTasksForTab,
+  latestTasksForTab,
   listBindingKeys,
   unifiedStatusHeadline,
   unifiedTaskBindingKey,
@@ -137,8 +138,38 @@ describe("当前标签页的直链绑定", () => {
   });
 });
 
-describe("acceptUnifiedTasks", () => {
-  it("接受 GET_ALL_UNIFIED_TASKS 形状的判别联合数组，并按 updatedAt 降序", () => {
+describe("跨标签页卡片任务绑定", () => {
+  it("按标签页分别取 HLS / DASH / 直播 / 直链的每个 URL 最新任务", () => {
+    const hlsOld = wrapHlsTask(hlsTask({ id: "hls-old", updatedAt: 1_000 }));
+    const hlsNew = wrapHlsTask(hlsTask({ id: "hls-new", updatedAt: 5_000 }));
+    const dash = wrapDashTask(dashTask());
+    const live = wrapLiveTask(liveTask());
+    const direct = wrapDirectTask({
+      id: "file-1", tabId: 3, sourceUrl: "https://cdn.test/a.mp4",
+      status: "downloading", bytes: 1, startedAt: 1, updatedAt: 2,
+    });
+    const otherTab = wrapHlsTask(hlsTask({
+      id: "hls-other", tabId: 8, sourceUrl: "https://cdn.test/other.m3u8",
+    }));
+
+    const maps = latestTasksForTab(
+      [hlsOld, dash, live, direct, hlsNew, otherTab],
+      3
+    );
+
+    expect(maps.hls.get(hlsNew.task.sourceUrl)?.id).toBe("hls-new");
+    expect(maps.dash.size).toBe(1);
+    expect(maps.live.size).toBe(0);
+    expect(maps.direct.get("https://cdn.test/a.mp4")?.id).toBe("file-1");
+
+    const other = latestTasksForTab([hlsOld, live, otherTab], 8);
+    expect(other.hls.get("https://cdn.test/other.m3u8")?.id).toBe("hls-other");
+    expect(other.live.get(live.task.sourceUrl)?.id).toBe(live.task.id);
+    expect(latestTasksForTab([hlsOld], null).hls.size).toBe(0);
+  });
+});
+
+describe("acceptUnifiedTasks", () => {  it("接受 GET_ALL_UNIFIED_TASKS 形状的判别联合数组，并按 updatedAt 降序", () => {
     const hls = wrapHlsTask(hlsTask({ updatedAt: 10 }));
     const live = wrapLiveTask(liveTask({ updatedAt: 30 }));
     const dash = wrapDashTask(dashTask({ updatedAt: 20 }));

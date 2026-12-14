@@ -5,6 +5,7 @@
  * 供下载器直接消费。纯函数，不发请求、不写存储。
  */
 import type {
+  DashAdaptationSet,
   DashByteRange,
   DashManifest,
   DashRepresentation,
@@ -50,6 +51,15 @@ export interface DashDownloadPlan {
 
   /** 清单没有独立音轨时缺省（音频复用封装在视频轨内的情况暂不支持） */
   audio?: DashTrackPlan;
+}
+
+export interface DashPlanOptions {
+  /**
+   * 仅音频：只规划音频 Representation，绝不把视频轨当作降级目标。
+   *
+   * 清单没有可用音轨、音轨不是 fMP4 或缺少初始化段时直接报错。
+   */
+  audioOnly?: boolean;
 }
 
 function planTrack(
@@ -103,17 +113,59 @@ function planTrack(
 }
 
 /**
+ * 规划唯一的音频轨（纯音频清单或仅音频下载）。
+ *
+ * 导出必须是 fMP4（初始化段 + 分片），否则无法合并为 `.m4a`。
+ */
+function planAudioOnly(
+  audioTrack: DashAdaptationSet | undefined,
+  audioRepresentationId?: string | null
+): DashTrackPlan {
+  const representation = audioTrack && resolveRepresentation(audioTrack, audioRepresentationId);
+
+  if (!representation) {
+    throw new DashPlanError("音频轨道没有可用的 Representation");
+  }
+
+  const audio = planTrack("audio", representation);
+
+  if (!audio.init) {
+    throw new DashPlanError("纯音频 DASH 缺少初始化段，无法合并为 fMP4");
+  }
+
+  const mimeType = (representation.mimeType ?? audioTrack?.mimeType)
+    ?.split(";")[0].trim().toLowerCase();
+
+  if (mimeType && mimeType !== "audio/mp4" && mimeType !== "application/mp4") {
+    throw new DashPlanError(`纯音频 DASH 不支持 ${mimeType}，仅支持 fMP4`);
+  }
+
+  return audio;
+}
+
+/**
  * 生成下载计划。
  *
- * 只有清单不存在视频轨时才允许生成纯音频计划。
+ * 只有清单不存在视频轨时才允许生成纯音频计划；
+ * `options.audioOnly` 则主动跳过视频轨，仅规划音频 Representation。
  */
 export function buildDashPlan(
   manifest: DashManifest,
   videoRepresentationId?: string | null,
-  audioRepresentationId?: string | null
+  audioRepresentationId?: string | null,
+  options?: DashPlanOptions
 ): DashDownloadPlan {
-  const videoTrack = findTrack(manifest, "video");
   const audioTrack = findTrack(manifest, "audio");
+
+  if (options?.audioOnly) {
+    if (!audioTrack) {
+      throw new DashPlanError("清单中没有音频轨，无法仅下载音频（不会降级下载视频）");
+    }
+
+    return { audio: planAudioOnly(audioTrack, audioRepresentationId) };
+  }
+
+  const videoTrack = findTrack(manifest, "video");
 
   if (!videoTrack) {
     // 选轨按 AdaptationSet 分类；仅在 Representation 声明的视频也不能被静默丢弃。
@@ -122,21 +174,12 @@ export function buildDashPlan(
     )) {
       throw new DashPlanError("清单中存在无法识别的视频轨道，不能降级为纯音频");
     }
-    const representation = audioTrack && resolveRepresentation(audioTrack, audioRepresentationId);
-    if (!representation) {
+
+    if (!audioTrack) {
       throw new DashPlanError("清单中没有可用的音视频轨道");
     }
 
-    const audio = planTrack("audio", representation);
-    if (!audio.init) {
-      throw new DashPlanError("纯音频 DASH 缺少初始化段，无法合并为 fMP4");
-    }
-    const mimeType = (representation.mimeType ?? audioTrack?.mimeType)
-      ?.split(";")[0].trim().toLowerCase();
-    if (mimeType && mimeType !== "audio/mp4" && mimeType !== "application/mp4") {
-      throw new DashPlanError(`纯音频 DASH 不支持 ${mimeType}，仅支持 fMP4`);
-    }
-    return { audio };
+    return { audio: planAudioOnly(audioTrack, audioRepresentationId) };
   }
 
   const videoRepresentation = resolveRepresentation(

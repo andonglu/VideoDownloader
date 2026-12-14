@@ -152,6 +152,15 @@ export interface HlsDownloadTask {
   tsExportAttempt?: TsExportAttempt;
   sourceFormat?: "ts" | "fmp4";
   outputFormat?: HlsOutputFormat;
+
+  /**
+   * 仅音频（原格式）任务。
+   *
+   * `audioOnly` 时下载目标就是 EXT-X-MEDIA:TYPE=AUDIO 的 rendition 清单，
+   * 视频 Variant 完全跳过；导出按音轨命名（`.audio.ts` / `.audio.m4a`）。
+   */
+  audioOnly?: boolean;
+
   /** 任务 ID */
   id: string;
 

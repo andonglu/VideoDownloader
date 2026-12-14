@@ -26,6 +26,22 @@ export const TIER_VOD_CONCURRENCY: Record<LicenseTier, number> = {
   premium: 3,
 };
 
+/** 用户未设置 `vodConcurrency` 时随档位上限（C-C 缺省 undefined）。 */
+export const VOD_CONCURRENCY_STORAGE_KEY = "vodConcurrency";
+
+/**
+ * 有效点播并发：未设置时等于档位上限；显式设置只夹紧到 `[1, 档位上限]`，
+ * 不回写存储（恢复默认由 UI 删除该键完成）。
+ */
+export function clampVodConcurrency(value: unknown, tier: LicenseTier): number {
+  const cap = TIER_VOD_CONCURRENCY[tier] ?? TIER_VOD_CONCURRENCY.free;
+  const desired =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.floor(value)
+      : cap;
+  return Math.min(Math.max(desired, 1), cap);
+}
+
 /** 无清单音视频合并的输出体积上限（字节）：免费 512 MiB、会员 2 GiB、高级 4 GiB。 */
 export const TRACK_MERGE_LIMITS: Record<LicenseTier, number> = {
   free: 512 * 1024 * 1024,
