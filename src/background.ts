@@ -3809,6 +3809,8 @@ async function controlHlsDownload(
       tabId: task.tabId,
       sourceUrl: task.sourceUrl,
       filenameStem: task.filenameStem ?? saved?.filenameStem,
+      downloadFolder: task.downloadFolder ?? saved?.downloadFolder,
+      audioOnly: task.audioOnly === true || saved?.audioOnly === true,
       variantUri:
         saved?.variantUri ??
         (await getTask(taskId).catch(() => undefined))?.variantUri ??
@@ -4340,6 +4342,8 @@ async function controlDashDownload(
       tabId: local.tabId,
       sourceUrl: local.sourceUrl,
       filenameStem: local.filenameStem ?? saved?.filenameStem,
+      downloadFolder: local.downloadFolder ?? saved?.downloadFolder,
+      audioOnly: local.audioOnly === true || saved?.audioOnly === true,
       videoRepresentationId:
         saved?.videoRepresentationId ??
         local.videoRepresentationId ??

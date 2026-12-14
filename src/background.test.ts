@@ -553,6 +553,52 @@ describe("后台媒体聚合", () => {
     }
   });
 
+  it("CORE-6 仅音频 HLS 任务重启后仍按 audioOnly 恢复并派发", async () => {
+    await seedLicenseTier("member", { vodConcurrency: 1 });
+    mockQueueOffscreen();
+
+    const created = (await send({
+      type: "START_HLS_DOWNLOAD",
+      tabId: 35,
+      url: `${BASE}/audio-only-restart.m3u8`,
+      filenameStem: "重启音频",
+      audioOnly: true,
+    })) as { ok: boolean; task: { id: string } };
+    expect(created.ok).toBe(true);
+    const taskId = created.task.id;
+
+    // 创建时已写入 HLS 记录（audioOnly 随记录持久化）。
+    expect(await getTask(taskId)).toMatchObject({
+      audioOnly: true,
+      filenameStem: "重启音频",
+    });
+
+    // 模拟整机重启：内存态清空、IndexedDB 保留。
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.sendMessage.mockClear();
+
+    const listed = await getAllUnifiedTasks();
+    expect(
+      listed.find((item) => item.task.id === taskId)?.task
+    ).toMatchObject({ audioOnly: true });
+
+    // 重启后继续：恢复出的 audioOnly 必须随 START 派发回 Offscreen，
+    // 否则导出会按视频轨命名。
+    const resumed = (await send({
+      type: "RESUME_HLS_DOWNLOAD",
+      taskId,
+      tabId: 35,
+    })) as { ok: boolean };
+    expect(resumed.ok).toBe(true);
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "OFFSCREEN_START_TASK",
+      taskId,
+      audioOnly: true,
+      filenameStem: "重启音频",
+    }));
+  });
+
   it("CORE-6 恢复排队中的 audioOnly 记录时沿用目录与仅音频标记", async () => {
     await seedLicenseTier("member", { vodConcurrency: 1 });
     mockQueueOffscreen();
@@ -601,6 +647,24 @@ describe("后台媒体聚合", () => {
       type: "OFFSCREEN_START_DASH_TASK",
       audioOnly: true,
       downloadFolder: "VideoDownloader",
+    }));
+
+    // 模拟整机重启后继续：audioOnly 同样不能丢。
+    await resetPersistedHydrateStateForTests({ clearIdb: false });
+    resetDefaultTaskQueue({ vodConcurrency: 1 });
+    env.sendMessage.mockClear();
+    await getAllUnifiedTasks();
+
+    const resumed = (await send({
+      type: "RESUME_DASH_DOWNLOAD",
+      taskId: response.taskId,
+      tabId: 34,
+    })) as { ok: boolean };
+    expect(resumed.ok).toBe(true);
+    expect(env.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "OFFSCREEN_START_DASH_TASK",
+      taskId: response.taskId,
+      audioOnly: true,
     }));
   });
 
