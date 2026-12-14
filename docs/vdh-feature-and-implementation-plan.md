@@ -395,13 +395,13 @@ Offscreen（媒体运行时，无 UI）
 **目标**：一次为多条已检测媒体创建任务，行为与逐条点击一致。
 
 - **交互**：卡片左侧多选框；列表顶部出现「已选 N 条」操作条（下载所选 / 取消选择）；全选仅作用于当前筛选结果。
-- **编排**：新增 `BULK_DOWNLOAD` 消息，参数 `{ tabId, items: [{ url, kind, filenameStem, variantUri?, representationIds? }] }`。Background 顺序调用既有 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload`，逐条返回 `{ ok, taskId | error }`，聚合成汇总回包。
-- **队列**：不改 [taskQueue.ts](../src/services/taskQueue.ts) 语义。超出池上限的自动排队，文案沿用「等待下载空位…」。
+- **编排**：新增 `BULK_DOWNLOAD` 消息，参数 `{ tabId, items: [{ url, kind, filenameStem, variantUri?, representationIds?, audioOnly? }] }`。`kind` 支持 `file/hls/dash/mse/unknown/live`：`live` 路由到 `startLiveRecording` 并占**直播池**，其余走 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload` 并占点播池；逐条返回 `{ ok, taskId | error, code? }` 聚合成汇总回包。
+- **队列**：不改 [taskQueue.ts](../src/services/taskQueue.ts) 语义。超出池上限的自动排队，文案沿用「等待下载空位…」；直播条目不得被降级为点播。
 - **涉及文件**：`src/App.tsx`（选择态、汇总提示）、`src/components/VideoList.tsx`、`src/components/VideoCard.tsx`（复选框）、`src/background.ts`（消息与顺序编排）、`src/services/taskListView.ts`（汇总展示）。
 - **风险**：
   - 部分失败（某条清单解析失败）必须逐条可见，不能整体回滚已入队任务。
-  - 批量触发时的许可证门控要逐条判断（直播录制需 member），不能一条失败阻断全部。
-- **验收**：选 5 条（3 直链 + 2 HLS）→ 点播池最多 2 个运行、其余排队；取消其中 2 条不影响其余；刷新弹窗后选择态清空但任务在列表。
+  - 批量触发时的许可证门控要逐条判断（直播录制需 member），不能一条失败阻断全部；直播条目失败返回 `LICENSE_REQUIRED`，同批其余条目照常入队。
+- **验收**：选 5 条（3 直链 + 2 HLS）→ 点播池最多 2 个运行、其余排队；混合批次含 1 条直播时，非会员该条被逐条拒绝而其余成功；取消其中 2 条不影响其余；刷新弹窗后选择态清空但任务在列表。
 
 ### 5.3 跨标签页媒体视图
 
@@ -438,7 +438,7 @@ interface NamingRule {
 
 ### 5.5 并发与队列设置
 
-- 现有 [taskQueue.ts](../src/services/taskQueue.ts) 已支持 `setVodConcurrency`，且 `license.ts` 给出 `TIER_VOD_CONCURRENCY`（1/2/3）。新增用户设置 `vodConcurrency`，读取后夹紧到 `[1, 档位上限]`。
+- 现有 [taskQueue.ts](../src/services/taskQueue.ts) 已支持 `setVodConcurrency`，且 `license.ts` 给出 `TIER_VOD_CONCURRENCY`（1/2/3）。新增用户设置 `vodConcurrency`，解析规则为 `effective = clamp(stored ?? 档位上限, 1, 档位上限)`：**未设置时等于档位上限**（免费 1 / 会员 2 / 高级 3），显式设置后才夹紧；「恢复默认」删除该键。不得以固定 2 作为缺省，否则高级档会从 3 降为 2。
 - 直播池保持固定 2（录制是长任务，放开并发会放大带宽与失败面）；若要放开，需先补直播槽位的容量测试。
 - 设置变更只影响后续准入，不打断在途任务（与 VDH「最大并发」语义一致）。
 - **涉及文件**：`src/App.tsx`（设置项）、`src/background.ts`（启动时与变更时 `setVodConcurrency`）、`src/services/license.ts`（上限常量复用）。
@@ -735,6 +735,15 @@ PoC 结论（通过/降级/需要哪些妥协）回填本文档 §8 并与测试
 | 降级方案 C | Firefox 仅支持直链 + 无加密单轨 HLS 拼接，不支持 DASH/直播/转封装/分卷；需在商店描述与功能矩阵中明示 |
 | 红线口径 | 双 manifest 与 API 适配层**不得改动 Chromium 端 `manifest.json` 权限清单**；Firefox 侧权限按能力探测逐项映射，缺失即降级不崩溃 |
 | 影响范围 | §4.4 阶段 2「Firefox 预研」、§5.10；PoC 结论回填本节 |
+
+### D3 · 阶段 1 两项契约定稿（2026-12-14 已定稿）
+
+| 契约 | 定稿结论 |
+| --- | --- |
+| C-C `vodConcurrency` | 缺省值改为「未设置」，生效值 = `clamp(stored ?? 档位上限, 1, 档位上限)`；未设置时免费 1 / 会员 2 / 高级 3，与既有行为一致。**不得以固定 2 为缺省**，避免高级档从 3 降为 2；「恢复默认」删除该键。核心侧若已把 `background.test.ts` 两处旧断言 3→2，需回退为 3 |
+| C-B `BulkItem.kind` | 增加 `"live"`，由 `BULK_DOWNLOAD` 路由到 `START_LIVE_RECORDING` 并占直播池；逐条返回 `LICENSE_REQUIRED`，同批其余条目照常入队；直播不得被静默降级为点播或整批拒绝 |
+
+影响：上游 §5.2、§5.5 与[阶段 1 实施任务书](./phase1-implementation-task-book.md) C-B、C-C、C-G、FE-2、FE-4、CORE-2、CORE-5 已同步。
 
 ### 决策变更流程
 

@@ -56,22 +56,27 @@
 
 interface BulkItem {
   url: string;
-  kind: "file" | "hls" | "dash" | "mse" | "unknown";
+  kind: "file" | "hls" | "dash" | "mse" | "unknown" | "live";
   filenameStem: string;
-  variantUri?: string | null;             // HLS
+  variantUri?: string | null;             // HLS / live（录制变体）
   videoRepresentationId?: string | null;  // DASH
   audioRepresentationId?: string | null;  // DASH
-  audioOnly?: boolean;                    // 见 C-E
+  audioOnly?: boolean;                    // 见 C-E；kind 为 live 时忽略
 }
 
 // 响应
 { ok: true; results: Array<
   { url: string; ok: true; taskId: string } |
-  { url: string; ok: false; error: string }
+  { url: string; ok: false; error: string; code?: "LICENSE_REQUIRED" }
 > }
 ```
 
-约束：逐条独立创建任务，不整体回滚；许可证门控逐条判断；入队一律经 `TaskQueue`，不得绕过准入。
+约束：
+
+1. 逐条独立创建任务，不整体回滚；许可证门控逐条判断，**单条门控失败不得中断整批**。
+2. `kind: "live"` 路由到 `START_LIVE_RECORDING`，占**直播池**（上限 2），与 Direct/HLS/DASH 共用的点播池互不影响；不得为凑批量把直播静默降级为点播或直接拒绝整批。
+3. `audioOnly` 仅对 file/hls/dash/mse 生效；`kind: "live"` 时忽略该字段（不报错、不录制纯音频）。
+4. 混合批次按 `items` 顺序逐条派发；「顺序一致」只约束同一池内的准入顺序，两池之间不保证先后。
 
 ### C-C 设置键（`chrome.storage.local`）
 
@@ -79,7 +84,7 @@ interface BulkItem {
 | --- | --- | --- | --- |
 | `namingRules` | `NamingRule[]` | `[]` | 按域名命名规则 |
 | `downloadFolder` | `string` | `"VideoDownloader"` | 相对浏览器下载目录的子目录 |
-| `vodConcurrency` | `number` | `2` | 用户期望并发，读取后夹紧到档位上限 |
+| `vodConcurrency` | `number \| undefined` | `undefined`（未设置） | 未设置时使用**档位上限**（免费 1 / 会员 2 / 高级 3）；用户显式设置后夹紧到 `[1, 档位上限]`。**不得以固定值 2 作为缺省**，否则高级档会从 3 被降为 2 |
 
 沿用既有键：`mediaListView`、`mediaBlacklistDomains`、`autoNetworkDetection`、`liveVolumeSettings`、`licenseState`、`uiLang`。
 
@@ -121,7 +126,11 @@ buildDownloadPath(input: {
 
 设置统一由 Popup 写 `chrome.storage.local`，Background 监听 `storage.onChanged` 生效：
 
-- `vodConcurrency` → `getDefaultTaskQueue().setVodConcurrency(clamp(value, 1, TIER_VOD_CONCURRENCY[tier]))`，只影响后续准入。
+- **并发（`vodConcurrency`）**：`tierCap = TIER_VOD_CONCURRENCY[tier]`；`effective = clamp(stored ?? tierCap, 1, tierCap)`。
+  - **未设置（`undefined`）→ 等于档位上限**，与当前行为一致（免费 1 / 会员 2 / 高级 3），不得写入默认值、不得把 2 当缺省。
+  - 显式设置后只夹紧、不静默改写存储；用户在 UI 点「恢复默认」时**删除该键**，回到随档位上限。
+  - 档位变化（激活/到期/降级）时重新解析：未设置者自动跟随新上限；已设置者按新上限夹紧。
+  - 只影响后续准入，不打断在途任务。
 - `namingRules` / `downloadFolder` → 下一次任务创建时读取，不回溯改已入队任务。
 
 ## 3. 里程碑与依赖
@@ -168,8 +177,9 @@ M4 收尾
 - **依赖**：CORE-2。
 - **规模**：M。
 - **验收**：
-  - 选择 5 条混合类型提交后，逐条回执可见，失败条目仍保持选中可重试。
-  - 下载中的卡片不可重复勾选；直播录制在非会员时提交即被逐条拒绝并给出文案。
+  - 选择 5 条混合类型（含至少 1 条 `live`）提交后，逐条回执可见，失败条目仍保持选中可重试。
+  - 非会员批量含直播时，直播条目单独返回 `LICENSE_REQUIRED` 与文案，**同批其余条目照常入队**，不得整批失败或静默剔除直播。
+  - 下载中的卡片不可重复勾选；直播条目计入直播池而非点播池的「已选 N 条」计数说明中需分别呈现。
   - 刷新弹窗后选择态清空，任务在「其他下载任务」中仍在。
 
 #### FE-3 命名与目录设置
@@ -186,14 +196,16 @@ M4 收尾
 
 #### FE-4 并发设置项
 
-- **目标**：设置面板新增并发任务数（1–N）；非会员上限为 1，会员 2，高级 3；超上限自动夹紧并提示。
+- **目标**：设置面板新增并发任务数（1..档位上限）。**未设置时显示档位上限并标注「默认（随档位）」**，不写入存储；用户可显式设置，「恢复默认」删除该键。非会员上限 1、会员 2、高级 3；超上限自动夹紧并提示。
 - **涉及**：`src/App.tsx`、`src/services/license.ts`（复用常量）、`src/index.css`。
 - **接口**：C-C、C-G。
 - **依赖**：CORE-5。
 - **规模**：S。
 - **验收**：
-  - 免费用户选择 3 时保存为 1 并提示原因；会员切换档位后上限实时更新。
-  - 修改后不打断在途任务，下一次准入生效。
+  - 高级档首次打开显示 3（**不是 2**），会员 2，免费 1；此时 `chrome.storage.local` 中不存在 `vodConcurrency`。
+  - 免费用户显式选 3 → 生效值 1 并提示，但存储保留用户选择（不改写）；升级为高级后自动恢复为 3。
+  - 「恢复默认」删除该键，显示与生效值回到档位上限。
+  - 档位升降时上限与当前值实时更新；修改不打断在途任务，下一次准入生效。
 
 #### FE-5 卡片「仅音频（原格式）」
 
@@ -230,14 +242,16 @@ M4 收尾
 
 #### CORE-2 批量下载编排
 
-- **目标**：新增 `BULK_DOWNLOAD`，顺序调用 `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload`，逐条返回回执。
+- **目标**：新增 `BULK_DOWNLOAD`，按 `items` 顺序逐条路由：`kind: "live"` → `startLiveRecording`（直播池），其余 → `startHlsDownload` / `startDashDownload` / `startDirectChromeDownload`（点播池），逐条返回回执。
 - **涉及**：`src/background.ts`、`src/services/taskQueue.ts`（只读复用准入）、`src/types/task.ts`（如需类型）。
-- **接口**：C-B。
+- **接口**：C-B（含 `live`）。
 - **依赖**：无（可与 CORE-1 并行）。
 - **规模**：M。
 - **验收**：
-  - 5 条提交后点播池不超上限，其余进入 `queued`；顺序与 `items` 顺序一致。
-  - 单条清单解析失败只影响该条；已入队任务不被回滚；许可证不足的条目返回明确错误码与文案。
+  - 5 条提交后点播池不超上限，其余进入 `queued`；点播池内准入顺序与 `items` 相对顺序一致。
+  - `kind: "live"` 占直播池、不占点播槽；非会员的直播条目返回 `LICENSE_REQUIRED`，同批其它条目照常创建。
+  - 单条清单解析失败只影响该条；已入队任务不被回滚；错误码与文案明确。
+  - 直播条目不会被静默转成点播、也不会因门控失败被静默丢弃。
   - 重复提交同一批不产生重复任务（按 `url + kind` 去重或复用已有活动任务，策略需在实现前定稿并写入单测）。
 
 #### CORE-3 命名规则解析服务
@@ -265,14 +279,17 @@ M4 收尾
 
 #### CORE-5 并发设置生效
 
-- **目标**：监听 `vodConcurrency` 变化并夹紧到档位上限；直播池保持 2。
-- **涉及**：`src/background.ts`（`storage.onChanged`）、`src/services/license.ts`（上限常量）。
+- **目标**：`vodConcurrency` 未设置时直接使用档位上限（免费 1 / 会员 2 / 高级 3），**不写入默认值**；显式设置时夹紧；监听 `storage.onChanged` 与档位变化重新解析。直播池保持 2。
+- **涉及**：`src/background.ts`（`storage.onChanged`、启动时解析）、`src/services/license.ts`（上限常量）。
 - **接口**：C-C、C-G。
 - **依赖**：无。
 - **规模**：S。
 - **验收**：
-  - 免费档设 3 → 实际 1；会员设 3 → 实际 2；高级设 3 → 实际 3。
+  - 无存储键时：免费 1、会员 2、高级 3（**高级必须为 3，不得回落为 2**）。
+  - 高级显式设 3 → 3；免费显式设 3 → 生效 1，但存储仍保留 3；升级后自动生效 3。
+  - 删除键（恢复默认）→ 生效值回到档位上限。
   - 调整不改变已运行任务与等待队列顺序；档位降级后在途任务不被打断。
+  - **回归要求**：第 1 批若已把 `src/background.test.ts` 中两处「3 → 2」的旧断言改掉（按旧契约缺省 2），需回退为 3，并在用例注释写明「未设置时使用档位上限」。若尚未改动则保持 3，不得新增「缺省 2」的断言。
 
 #### CORE-6 `audioOnly` 透传与持久化
 
